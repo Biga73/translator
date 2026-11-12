@@ -21,6 +21,7 @@ translator translate data\input\book.epub --to ru --limit-chapters 1 --dry-run
 translator eval
 translator eval --dry-run
 translator eval --model gemma4:31b --tests T01,T04
+translator eval --model gemma4:31b --no-think
 pytest -q
 ```
 
@@ -72,6 +73,10 @@ src/translator/
    перефразируют исходник, поэтому словесные совпадения занижены. Высокий
    `заимств.` (доля 8-словных n-грамм, совпавших с эталоном) означает
    воспроизведение по памяти, а не перевод — такие прогоны не считать качеством.
+9. **`gemma4:31b` оценивать и запускать с `--no-think`.** Thinking даёт +0.4 chrF
+   (шум), но замедляет вчетверо (376 c против 88 c на корпусе эталонов). Модель
+   занимает 24.1 ГБ VRAM из 24.5 — расширять `num_ctx` и грузить GPU параллельно
+   нельзя, иначе слои уедут на CPU.
 
 ## Проверка изменений
 

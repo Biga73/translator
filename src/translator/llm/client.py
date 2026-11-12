@@ -31,12 +31,14 @@ class OllamaClient:
         num_ctx: int = 8192,
         temperature: float = 0.2,
         timeout: float = 900.0,
+        think: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.num_ctx = num_ctx
         self.temperature = temperature
         self.timeout = timeout
+        self.think = think
 
     def _request(self, path: str, payload: dict | None = None, timeout: float | None = None) -> dict:
         url = f"{self.base_url}{path}"
@@ -77,6 +79,8 @@ class OllamaClient:
                 "num_ctx": self.num_ctx,
             },
         }
+        if self.think is not None:
+            payload["think"] = self.think
         started = time.perf_counter()
         data = self._request("/api/chat", payload)
         elapsed = time.perf_counter() - started

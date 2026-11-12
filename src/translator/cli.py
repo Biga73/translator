@@ -37,6 +37,9 @@ def _build_parser() -> argparse.ArgumentParser:
     translate.add_argument("--limit-chapters", type=int, help="перевести только первые N глав")
     translate.add_argument("--dry-run", action="store_true", help="только извлечь и посчитать, без LLM")
     translate.add_argument("--no-tm", action="store_true", help="не использовать память переводов")
+    translate.add_argument(
+        "--no-think", action="store_true", help="отключить рассуждения модели (think: false)"
+    )
 
     evaluate = sub.add_parser("eval", help="оценить перевод на эталонных текстах")
     evaluate.add_argument("--testbooks", help="каталог с manifest.json и Txx_*.txt")
@@ -47,6 +50,9 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--max-blocks", type=int, help="максимум блоков в чанке")
     evaluate.add_argument(
         "--dry-run", action="store_true", help="только сверить корпус с манифестом, без LLM"
+    )
+    evaluate.add_argument(
+        "--no-think", action="store_true", help="отключить рассуждения модели (think: false)"
     )
 
     sub.add_parser("check", help="проверить Ollama и модель")
@@ -124,6 +130,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         num_ctx=cfg.num_ctx,
         temperature=cfg.temperature,
         timeout=cfg.timeout,
+        think=False if args.no_think else None,
     )
     if not client.has_model():
         print(
@@ -176,6 +183,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         num_ctx=cfg.num_ctx,
         temperature=cfg.temperature,
         timeout=cfg.timeout,
+        think=False if args.no_think else None,
     )
     if not client.has_model():
         print(
