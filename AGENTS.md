@@ -18,6 +18,9 @@ translator check
 translator models
 translator translate data\input\book.epub --to ru
 translator translate data\input\book.epub --to ru --limit-chapters 1 --dry-run
+translator eval
+translator eval --dry-run
+translator eval --model gemma4:31b --tests T01,T04
 pytest -q
 ```
 
@@ -25,7 +28,7 @@ pytest -q
 
 ```
 src/translator/
-  cli.py            — argparse-интерфейс (translate / check / models)
+  cli.py            — argparse-интерфейс (translate / eval / check / models)
   config.py         — загрузка configs/default.yaml + CLI-оверрайды
   llm/client.py     — HTTP-клиент Ollama (/api/chat, /api/tags)
   llm/prompts.py    — системный промпт и формат чанка
@@ -36,6 +39,9 @@ src/translator/
   tm/store.py       — SQLite-память переводов (ключ: sha256 источника + языки)
   glossary/loader.py — YAML-глоссарий, подмешивается в промпт по чанку
   quality/qa.py     — проверки пустых/непереведённых/аномальных сегментов
+  evaluation/corpus.py — эталоны из testbooks/manifest.json, группы выравнивания
+  evaluation/metrics.py — chrF, BLEU, латиница, числа, реплики, заимствование n-грамм
+  evaluation/runner.py — прогон модели по эталонам, сводка и markdown-отчёт
 ```
 
 ## Инварианты (не ломать)
@@ -58,6 +64,14 @@ src/translator/
    в отчёт пишется issue `inline-разметка не сохранена`, но текст не теряется.
 6. **Ничего не писать в `D:\Book-translator` и `D:\Book-translator2`** — это старые
    проекты, не трогать.
+7. **Эталоны `testbooks/` не коммитятся** (опубликованные переводы, авторское право)
+   и не подаются модели вместе с исходником. Единица сравнения — не абзац, а
+   `alignment_groups` из `manifest.json`: индексы там абсолютные, смещение —
+   `en_start_index` / `ru_start_index`. Оценка идёт без TM и без глоссария.
+8. **chrF — основная метрика, BLEU справочная.** Опубликованные переводы
+   перефразируют исходник, поэтому словесные совпадения занижены. Высокий
+   `заимств.` (доля 8-словных n-грамм, совпавших с эталоном) означает
+   воспроизведение по памяти, а не перевод — такие прогоны не считать качеством.
 
 ## Проверка изменений
 
@@ -65,6 +79,8 @@ src/translator/
 - E2E: `translator translate <fixture.epub> --limit-chapters 1` на маленьком файле,
   сравнить число блоков и непустоту переводов в QA-отчёте.
 - После изменений в чанкере или парсере — отдельно проверить `[[n]]`-roundtrip.
+- После изменений в извлечении блоков — `translator eval --dry-run`: число блоков
+  должно совпадать с манифестом (13 / 14 / 24 / 38).
 
 ## Стиль
 

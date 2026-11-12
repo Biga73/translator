@@ -3,8 +3,11 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+testbooks/
 data/input/*
 data/output/*
+data/eval/*
 data/*.sqlite3
 !data/input/.gitkeep
 !data/output/.gitkeep
+!data/eval/.gitkeep

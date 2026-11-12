@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from .config import PROJECT_ROOT, Config, load_config, resolve_path
 from .documents.epub import EpubDocument
+from .evaluation.corpus import load_testbooks
+from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
 from .glossary.loader import load_glossary
 from .llm.client import OllamaClient, OllamaError
 from .pipeline.runner import Stats, translate_chapters
@@ -33,6 +37,17 @@ def _build_parser() -> argparse.ArgumentParser:
     translate.add_argument("--limit-chapters", type=int, help="перевести только первые N глав")
     translate.add_argument("--dry-run", action="store_true", help="только извлечь и посчитать, без LLM")
     translate.add_argument("--no-tm", action="store_true", help="не использовать память переводов")
+
+    evaluate = sub.add_parser("eval", help="оценить перевод на эталонных текстах")
+    evaluate.add_argument("--testbooks", help="каталог с manifest.json и Txx_*.txt")
+    evaluate.add_argument("--tests", help="ID тестов через запятую, например T01,T03")
+    evaluate.add_argument("--model", help="модель Ollama")
+    evaluate.add_argument("--out", help="каталог для отчётов (по умолчанию data/eval)")
+    evaluate.add_argument("--max-chars", type=int, help="максимум символов в чанке")
+    evaluate.add_argument("--max-blocks", type=int, help="максимум блоков в чанке")
+    evaluate.add_argument(
+        "--dry-run", action="store_true", help="только сверить корпус с манифестом, без LLM"
+    )
 
     sub.add_parser("check", help="проверить Ollama и модель")
     sub.add_parser("models", help="список локальных моделей")
@@ -140,6 +155,54 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
+    directory = Path(args.testbooks) if args.testbooks else PROJECT_ROOT / "testbooks"
+    only = [item.strip().upper() for item in args.tests.split(",")] if args.tests else None
+    cases = load_testbooks(directory, only)
+    print(f"Эталоны: {directory}, тестов: {len(cases)}")
+
+    if args.dry_run:
+        for case in cases:
+            print(
+                f"  {case.id}: {len(case.en_blocks)} блоков EN, {len(case.ru_blocks)} блоков RU, "
+                f"{len(case.groups)} групп"
+            )
+        return 0
+
+    client = OllamaClient(
+        base_url=cfg.ollama_url,
+        model=cfg.model,
+        num_ctx=cfg.num_ctx,
+        temperature=cfg.temperature,
+        timeout=cfg.timeout,
+    )
+    if not client.has_model():
+        print(
+            f"Ошибка: модель '{cfg.model}' не найдена в Ollama. "
+            f"Скачайте её: ollama pull {cfg.model}",
+            file=sys.stderr,
+        )
+        return 1
+
+    report = run_eval(cases, cfg, client)
+    print()
+    print(format_report(report))
+
+    out_dir = resolve_path(args.out or "data/eval")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = cfg.model.replace(":", "_").replace("/", "_")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    md_path = out_dir / f"{slug}_{stamp}.md"
+    json_path = out_dir / f"{slug}_{stamp}.json"
+    md_path.write_text(markdown_report(report), encoding="utf-8")
+    json_path.write_text(
+        json.dumps(report_dict(report), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"Отчёт: {md_path}")
+    return 0
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config) if args.config else None)
     client = OllamaClient(cfg.ollama_url, cfg.model)
@@ -173,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "translate":
             return _cmd_translate(args)
+        if args.command == "eval":
+            return _cmd_eval(args)
         if args.command == "check":
             return _cmd_check(args)
         if args.command == "models":
