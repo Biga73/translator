@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+LANG_NAMES = {
+    "en": "English",
+    "ru": "Russian",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "uk": "Ukrainian",
+}
+
+
+def lang_name(code: str) -> str:
+    return LANG_NAMES.get(code.lower(), code)
+
+
+def system_prompt(source_lang: str, target_lang: str) -> str:
+    return (
+        f"You are a professional literary translator working from {lang_name(source_lang)} "
+        f"into {lang_name(target_lang)}.\n"
+        "Translate faithfully and naturally, preserving the author's tone.\n"
+        "Rules:\n"
+        "- Never add, omit, merge, split, explain or summarize content.\n"
+        "- Preserve names, numbers, dates, units and punctuation.\n"
+        "- Keep the block structure: one translated block per source block.\n"
+        "- Output only translations, without notes, preambles or commentary."
+    )
+
+
+def chunk_user_prompt(marked_text: str, target_lang: str, glossary: str = "") -> str:
+    parts = [
+        f"Translate the numbered blocks below into {lang_name(target_lang)}.",
+        "Keep every marker exactly as written, in order: [[1]], [[2]], ...",
+    ]
+    if glossary:
+        parts.append(glossary)
+    parts.append("")
+    parts.append(marked_text)
+    return "\n".join(parts)
+
+
+def single_user_prompt(text: str, target_lang: str, glossary: str = "") -> str:
+    parts = [f"Translate the following text into {lang_name(target_lang)}."]
+    if glossary:
+        parts.append(glossary)
+    parts.append("Output only the translation.")
+    parts.append("")
+    parts.append(text)
+    return "\n".join(parts)

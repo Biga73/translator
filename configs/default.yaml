@@ -1,0 +1,11 @@
+# Параметры по умолчанию. CLI-флаги переопределяют эти значения.
+ollama_url: http://127.0.0.1:11434
+model: translategemma:27b
+num_ctx: 8192
+temperature: 0.2
+max_chars: 3000
+max_blocks: 24
+timeout: 900
+source_lang: en
+target_lang: ru
+tm_path: data/tm.sqlite3

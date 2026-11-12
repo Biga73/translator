@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class Glossary:
+    terms: dict[str, str] = field(default_factory=dict)
+    keep: list[str] = field(default_factory=list)
+
+    def prompt_block(self, text: str) -> str:
+        lowered = text.lower()
+        lines: list[str] = []
+        terms = {source: target for source, target in self.terms.items() if source.lower() in lowered}
+        if terms:
+            lines.append("Use these fixed translations:")
+            lines.extend(f"- {source} → {target}" for source, target in terms.items())
+        kept = [name for name in self.keep if name.lower() in lowered]
+        if kept:
+            lines.append("Do not translate these names: " + ", ".join(kept))
+        return "\n".join(lines)
+
+
+def load_glossary(path: str | Path | None) -> Glossary | None:
+    if not path:
+        return None
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    terms = {str(source): str(target) for source, target in (data.get("terms") or {}).items()}
+    keep = [str(name) for name in (data.get("keep") or [])]
+    if not terms and not keep:
+        return None
+    return Glossary(terms=terms, keep=keep)

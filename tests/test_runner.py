@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import re
+
+from translator.config import Config
+from translator.documents.epub import EpubDocument
+from translator.llm.client import ChatResult
+from translator.pipeline.runner import translate_chapters
+from translator.tm.store import TranslationMemory
+
+
+class FakeClient:
+    def __init__(self, mode: str = "chunk") -> None:
+        self.mode = mode
+        self.calls = 0
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        self.calls += 1
+        if self.mode == "chunk" and "[[" in user:
+            markers = re.findall(r"\[\[(\d+)\]\]\s*(.+)", user)
+            text = "\n".join(f"[[{number}]] RU:{content}" for number, content in markers)
+        elif self.mode == "garbage" and "[[" in user:
+            text = "Извините, не могу."
+        else:
+            text = "RU:" + user.strip().splitlines()[-1]
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+class ExplodingClient:
+    def chat(self, system: str, user: str) -> ChatResult:
+        raise AssertionError("TM должна была отдать переводы без вызова модели")
+
+
+def make_config(tmp_path) -> Config:
+    return Config(
+        max_chars=10000,
+        max_blocks=10,
+        tm_path=str(tmp_path / "tm.sqlite3"),
+    )
+
+
+def test_translates_all_segments(sample_epub, tmp_path):
+    document = EpubDocument(sample_epub)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path), client=FakeClient(), tm=tm
+    )
+    flat = [text for chapter in targets for text in chapter]
+    assert len(flat) == stats.segments
+    assert all(text.startswith("RU:") for text in flat)
+    assert stats.cached == 0
+    assert tm.count() == stats.segments
+    tm.close()
+
+
+def test_second_run_uses_tm(sample_epub, tmp_path):
+    document = EpubDocument(sample_epub)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    translate_chapters(document.chapters, cfg, client=FakeClient(), tm=tm)
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=ExplodingClient(), tm=tm
+    )
+    assert stats.cached == stats.segments
+    assert stats.translated == 0
+    tm.close()
+
+
+def test_fallback_when_markers_broken(sample_epub, tmp_path):
+    document = EpubDocument(sample_epub)
+    stats, targets = translate_chapters(
+        document.chapters,
+        make_config(tmp_path),
+        client=FakeClient(mode="garbage"),
+        tm=None,
+    )
+    assert stats.fallbacks == stats.segments
+    flat = [text for chapter in targets for text in chapter]
+    assert all(text.startswith("RU:") for text in flat)
