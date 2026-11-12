@@ -9,21 +9,50 @@ def test_extracts_chapters_and_blocks(sample_epub):
     document = EpubDocument(sample_epub)
     assert len(document.chapters) == 2
     first = document.chapters[0]
-    assert len(first.elements) == 3
-    assert first.texts() == ["Chapter One", "Hello world.", "Second paragraph."]
+    assert len(first.elements) == 4
+    assert first.texts() == [
+        "Chapter One",
+        "Hello ⟦1⟧world⟦/1⟧.",
+        "Visit ⟦1⟧the site⟦/1⟧ now.",
+        "Second paragraph.",
+    ]
     assert len(document.chapters[1].elements) == 3
 
 
 def test_apply_and_save_roundtrip(sample_epub, tmp_path):
     document = EpubDocument(sample_epub)
     chapter = document.chapters[0]
-    chapter.apply(["Глава первая", "Привет, мир.", "Второй абзац."])
+    chapter.apply(
+        [
+            "Глава первая",
+            "Привет, ⟦1⟧мир⟦/1⟧.",
+            "Зайдите на ⟦1⟧сайт⟦/1⟧ сейчас.",
+            "Второй абзац.",
+        ]
+    )
     output = document.save(tmp_path / "out.epub")
 
     reloaded = EpubDocument(output)
     assert len(reloaded.chapters) == 2
-    assert reloaded.chapters[0].texts() == ["Глава первая", "Привет, мир.", "Второй абзац."]
-    assert len(reloaded.chapters[0].elements) == 3
+    assert reloaded.chapters[0].texts() == [
+        "Глава первая",
+        "Привет, ⟦1⟧мир⟦/1⟧.",
+        "Зайдите на ⟦1⟧сайт⟦/1⟧ сейчас.",
+        "Второй абзац.",
+    ]
+    assert reloaded.chapters[0].elements[1].find("em").get_text() == "мир"
+    link = reloaded.chapters[0].elements[2].find("a")
+    assert link.get_text() == "сайт"
+    assert link["href"] == "https://example.com/x"
+
+
+def test_apply_without_tokens_drops_markup(sample_epub):
+    document = EpubDocument(sample_epub)
+    chapter = document.chapters[0]
+    chapter.apply(["Глава", "Привет, мир.", "Зайдите на сайт.", "Абзац."])
+    paragraph = chapter.elements[1]
+    assert paragraph.find("em") is None
+    assert paragraph.get_text() == "Привет, мир."
 
 
 def test_apply_rejects_wrong_count(sample_epub):
@@ -31,7 +60,7 @@ def test_apply_rejects_wrong_count(sample_epub):
     try:
         document.chapters[0].apply(["only one"])
     except ValueError as exc:
-        assert "ожидалось 3" in str(exc)
+        assert "ожидалось 4" in str(exc)
     else:
         raise AssertionError("ожидался ValueError")
 

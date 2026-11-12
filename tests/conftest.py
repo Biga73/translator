@@ -15,6 +15,7 @@ def sample_epub(tmp_path):
     first.content = (
         "<h1>Chapter One</h1>"
         "<p>Hello <em>world</em>.</p>"
+        "<p>Visit <a href=\"https://example.com/x\">the site</a> now.</p>"
         "<p>Second paragraph.</p>"
     )
     second = epub.EpubHtml(title="Chapter Two", file_name="ch2.xhtml", lang="en")

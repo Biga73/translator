@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from ebooklib import ITEM_DOCUMENT, epub
+
+from .inline import InlineMismatch, Template, build_template, rebuild, strip_tokens
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
@@ -38,18 +40,24 @@ class Chapter:
     soup: BeautifulSoup
     elements: list
     item: object
+    templates: list[Template] = field(default_factory=list)
 
     def texts(self) -> list[str]:
-        return [_clean(element.get_text()) for element in self.elements]
+        return [template.text for template in self.templates]
 
     def apply(self, translations: list[str]) -> None:
         if len(translations) != len(self.elements):
             raise ValueError(
                 f"{self.name}: ожидалось {len(self.elements)} переводов, получено {len(translations)}"
             )
-        for element, text in zip(self.elements, translations):
+        for element, template, translated in zip(self.elements, self.templates, translations):
+            try:
+                nodes = rebuild(translated, template, self.soup)
+            except InlineMismatch:
+                nodes = [strip_tokens(translated)]
             element.clear()
-            element.append(text)
+            for node in nodes:
+                element.append(node)
 
 
 class EpubDocument:
@@ -76,6 +84,7 @@ class EpubDocument:
                     soup=soup,
                     elements=elements,
                     item=item,
+                    templates=[build_template(element) for element in elements],
                 )
             )
 

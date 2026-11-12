@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .inline import Template
 
 _MARKER = re.compile(r"\[\[(\d+)\]\]")
 
@@ -11,6 +15,7 @@ class Segment:
     chapter: int
     block: int
     text: str
+    template: "Template | None" = None
 
 
 def chunk_indices(

@@ -7,9 +7,9 @@ from ebooklib import epub
 
 CHAPTER_ONE = """
 <h1>The Lighthouse</h1>
-<p>The wind had been rising since noon, and by evening it was pressing against the windows as if it wanted to come inside.</p>
-<p>Mara stood at the door of the lighthouse and watched the sea turn from grey to iron. She had seen this colour before, on the night her father did not come home.</p>
-<p>"You should sleep," said the keeper. "Nothing good ever happens on a night like this."</p>
+<p>The wind had been rising since noon, and by evening it was <em>pressing</em> against the windows as if it wanted to come inside.</p>
+<p>Mara stood at the door of the lighthouse and watched the sea turn from grey to iron. She had seen this colour before, on the night her father <a href="letter.xhtml#p1">did not come home</a>.</p>
+<p>"You should sleep," said the <strong>keeper</strong>. "Nothing good ever happens on a night like this."</p>
 """
 
 CHAPTER_TWO = """

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from ..config import Config
 from ..documents.chunker import Segment, chunk_indices, format_chunk, parse_marked
 from ..documents.epub import Chapter
+from ..documents.inline import strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
 from ..llm.client import OllamaClient, OllamaError
@@ -60,7 +61,9 @@ def translate_chapters(
     segments: list[Segment] = []
     for chapter_index, chapter in enumerate(selected):
         for block_index, text in enumerate(chapter.texts()):
-            segments.append(Segment(chapter_index, block_index, text))
+            segments.append(
+                Segment(chapter_index, block_index, text, template=chapter.templates[block_index])
+            )
     stats.segments = len(segments)
 
     targets: list[str | None] = [None] * len(segments)
@@ -68,6 +71,8 @@ def translate_chapters(
     for index, segment in enumerate(segments):
         cached = tm.get(segment.text, cfg.source_lang, cfg.target_lang) if tm else None
         if cached:
+            if segment.template is not None and not segment.template.is_valid(cached):
+                cached = strip_tokens(cached)
             targets[index] = cached
             stats.cached += 1
         else:
@@ -115,6 +120,12 @@ def translate_chapters(
                     stats.issues.append(Issue(segment.chapter, segment.block, f"нет перевода: {exc}"))
 
         for index, translation in zip(indices, parsed):
+            segment = segments[index]
+            if segment.template is not None and not segment.template.is_valid(translation):
+                stats.issues.append(
+                    Issue(segment.chapter, segment.block, "inline-разметка не сохранена")
+                )
+                translation = strip_tokens(translation)
             targets[index] = translation
             stats.translated += 1
             if tm:

@@ -24,6 +24,8 @@ def system_prompt(source_lang: str, target_lang: str) -> str:
         "- Never add, omit, merge, split, explain or summarize content.\n"
         "- Preserve names, numbers, dates, units and punctuation.\n"
         "- Keep the block structure: one translated block per source block.\n"
+        "- Preserve inline markers such as ⟦1⟧ and ⟦/1⟧ exactly: never translate,\n"
+        "  delete, duplicate or reorder them, and keep the text inside the same pair.\n"
         "- Output only translations, without notes, preambles or commentary."
     )
 
