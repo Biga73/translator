@@ -1,0 +1,273 @@
+export type Tone = 'green' | 'red' | 'amber' | 'blue' | 'violet' | 'teal' | 'gray'
+
+export type AuditSummary = {
+  errors: number
+  warnings: number
+  checked_blocks: number
+  source_blocks: number
+  output_blocks: number
+  source_chapters: number
+  glossary_coverage: number
+  time?: string | null
+}
+
+export type RunStats = {
+  chapters?: number
+  segments?: number
+  cached?: number
+  translated?: number
+  pending?: number
+  fallbacks?: number
+  failed?: number
+  seconds?: number
+  prompt_tokens?: number
+  eval_tokens?: number
+  issues?: number
+  cancelled?: boolean
+}
+
+export type RunSummary = {
+  output?: string | null
+  model?: string | null
+  think?: boolean | null
+  source_lang?: string | null
+  target_lang?: string | null
+  started?: string | null
+  finished?: string | null
+  stats?: RunStats
+  limit_chapters?: number | null
+  cancelled?: boolean
+}
+
+export type MemorySummary = {
+  path: string
+  characters: number
+  terms: number
+  style: number
+  dialogue: number
+  created_at?: string | null
+  model?: string | null
+  sha256?: string | null
+  file_time?: string | null
+  edited?: boolean
+  source_changed?: boolean
+}
+
+export type Book = {
+  id: string
+  path: string
+  group: 'input' | 'testbooks'
+  title: string
+  author: string
+  size: number
+  source_lang: string
+  target_lang: string
+  output: string | null
+  output_size: number
+  output_time: number | null
+  audit: AuditSummary | null
+  run: RunSummary | null
+  memory: MemorySummary | null
+  fixes: Record<string, unknown>[]
+  status: 'new' | 'translated' | 'attention' | 'partial'
+  chapters: number | null
+  blocks: number | null
+}
+
+export type Finding = {
+  chapter: number
+  block: number
+  kind: string
+  detail: string
+  severity: 'error' | 'warning'
+  source: string
+  target: string
+}
+
+export type GlossaryStat = {
+  original: string
+  translation: string
+  kind: string
+  mentioned: number
+  matched: number
+  missed: number
+}
+
+export type AuditReport = {
+  source: string
+  output: string
+  source_chapters: number
+  source_blocks: number
+  output_chapters: number
+  output_blocks: number
+  checked_blocks: number
+  findings: Finding[]
+  glossary: GlossaryStat[]
+  errors: number
+  warnings: number
+  glossary_coverage: number
+}
+
+export type JobLine = { i: number; t: string; tone: 'info' | 'ok' | 'warn' | 'error' }
+
+export type Job = {
+  id: string
+  kind: 'translate' | 'audit' | 'fix' | 'memory'
+  book_id: string
+  book_title: string
+  status: 'queued' | 'running' | 'stopping' | 'done' | 'cancelled' | 'error'
+  created: number
+  started: number | null
+  finished: number | null
+  elapsed: number
+  progress: {
+    done?: number
+    total?: number
+    base?: number
+    chunk?: number
+    chunks?: number
+    eta?: number | null
+    elapsed?: number
+    updated?: number
+  }
+  result: Record<string, any> | null
+  error: string | null
+  lines: JobLine[]
+  next: number
+}
+
+export type ModelInfo = {
+  name: string
+  size: number
+  modified_at: string | null
+  family: string | null
+  parameter_size: string | null
+  quantization: string | null
+}
+
+export type Bootstrap = {
+  config: {
+    model: string
+    glossary_model: string
+    ollama_url: string
+    num_ctx: number
+    temperature: number
+    max_chars: number
+    max_blocks: number
+    source_lang: string
+    target_lang: string
+  }
+  ollama: { online: boolean; models: ModelInfo[]; error: string }
+  paths: Record<string, string>
+  tm_records: number
+  counts: { books: number; translated: number; attention: number; memory: number }
+  active_job: Job | null
+}
+
+export type ChapterInfo = {
+  index: number
+  title: string
+  name: string
+  blocks: number
+  translated: number
+}
+
+export type BookDetail = {
+  book: Book
+  chapters: ChapterInfo[]
+  totals: { chapters: number; blocks: number; translated: number }
+  audit: AuditReport | null
+  memory: MemoryData | null
+  issues_file: string | null
+  output: { path: string | null; size: number; time: number | null }
+  job: Job | null
+}
+
+export type CharacterRow = {
+  name: string
+  translation?: string
+  gender?: string
+  speech?: string
+  aliases?: string[]
+  description?: string
+  count?: number
+}
+
+export type TermRow = {
+  original: string
+  translation?: string
+  notes?: string
+  kind?: string
+  count?: number
+}
+
+export type MemoryData = {
+  path: string
+  source?: string
+  model?: string
+  created_at?: string
+  sha256?: string
+  characters: CharacterRow[]
+  terms: TermRow[]
+  style: string[]
+  dialogue: string[]
+  chapter_summaries: string[]
+  file_time?: string | null
+  edited?: boolean
+  source_changed?: boolean
+}
+
+async function j(response: Response) {
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`
+    try {
+      const body = await response.json()
+      message = body.detail || body.error || message
+    } catch {
+      /* keep the status line */
+    }
+    throw new Error(message)
+  }
+  return response.json()
+}
+
+const get = (url: string) => fetch(url).then(j)
+const send = (url: string, method: string, body?: unknown) =>
+  fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }).then(j)
+
+const bookUrl = (id: string) => `/api/books/${encodeURIComponent(id)}`
+
+export const api = {
+  bootstrap: () => get('/api/bootstrap') as Promise<Bootstrap>,
+  library: () => get('/api/library') as Promise<{ books: Book[]; counts: Bootstrap['counts'] }>,
+  pick: () => send('/api/library/pick', 'POST') as Promise<{ path: string }>,
+  importBook: (path: string) => send('/api/library/import', 'POST', { path }) as Promise<{ book: Book }>,
+
+  book: (id: string) => get(bookUrl(id)) as Promise<BookDetail>,
+  audit: (id: string) => get(`${bookUrl(id)}/audit`) as Promise<AuditReport>,
+  memory: (id: string) => get(`${bookUrl(id)}/memory`) as Promise<{ memory: MemoryData | null; summary: MemorySummary | null }>,
+  openBook: (id: string, target: 'output' | 'source' | 'folder' | 'memory' = 'output') =>
+    send(`${bookUrl(id)}/open`, 'POST', { target }) as Promise<{ opened: string }>,
+
+  translate: (id: string, body: { model: string; chapters: number | null; think: boolean | null; auto_audit: boolean }) =>
+    send(`${bookUrl(id)}/translate`, 'POST', body) as Promise<Job>,
+  runAudit: (id: string) => send(`${bookUrl(id)}/audit`, 'POST') as Promise<Job>,
+  fix: (id: string, body: { keys: string[]; severity?: string; kinds?: string[]; model?: string; think?: boolean | null; dry_run?: boolean; force?: boolean }) =>
+    send(`${bookUrl(id)}/fix`, 'POST', body) as Promise<Job>,
+  buildMemory: (id: string, body: { model?: string; fresh?: boolean; think?: boolean | null }) =>
+    send(`${bookUrl(id)}/memory/build`, 'POST', body) as Promise<Job>,
+
+  job: (id: string, after: number) => get(`/api/jobs/${encodeURIComponent(id)}?after=${after}`) as Promise<Job>,
+  stopJob: (id: string) => send(`/api/jobs/${encodeURIComponent(id)}/stop`, 'POST') as Promise<{ stopped: boolean }>,
+  activeJob: () => get('/api/jobs') as Promise<{ active: Job | null }>,
+}
+
+export function errText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export const coverUrl = (id: string) => `${bookUrl(id)}/cover`

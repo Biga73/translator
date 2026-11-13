@@ -46,6 +46,34 @@ def test_apply_and_save_roundtrip(sample_epub, tmp_path):
     assert link["href"] == "https://example.com/x"
 
 
+def test_save_with_html_comment_keeps_all_items(tmp_path, monkeypatch):
+    import ebooklib.utils
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier("comment-book")
+    book.set_title("Comment Book")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Ch", file_name="ch1.xhtml", lang="en")
+    chapter.content = "<h1>Ch</h1><!-- production note --><p>Text here.</p>"
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    source = tmp_path / "comment.epub"
+    # сам ebooklib 0.21 не может записать книгу с комментарием (баг _get_nav),
+    # поэтому для создания исходника отключаем построение page-list
+    monkeypatch.setattr(ebooklib.utils, "get_pages", lambda item: [])
+    epub.write_epub(str(source), book)
+    monkeypatch.undo()
+
+    document = EpubDocument(source)
+    output = document.save(tmp_path / "out.epub")
+    reloaded = EpubDocument(output)
+    assert [c.texts() for c in reloaded.chapters] == [["Ch", "Text here."]]
+
+
 def test_apply_without_tokens_drops_markup(sample_epub):
     document = EpubDocument(sample_epub)
     chapter = document.chapters[0]

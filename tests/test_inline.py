@@ -67,3 +67,14 @@ def test_lost_marker_is_rejected():
 
 def test_strip_tokens_removes_markers():
     assert strip_tokens("Привет, ⟦1⟧мир⟦/1⟧.") == "Привет, мир."
+
+
+def test_stray_marker_invalidates_template():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert not template.is_valid("Он не мог ⟦1⟧не⟧⟦/1⟧ пойти.")
+    assert template.is_valid("Он не мог ⟦1⟧не⟦/1⟧ пойти.")
+
+
+def test_strip_tokens_removes_stray_markers():
+    assert strip_tokens("Почему бы ⟦1⟧не⟧⟦/1⟧ задержаться?") == "Почему бы не задержаться?"

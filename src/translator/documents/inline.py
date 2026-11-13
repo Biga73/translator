@@ -24,7 +24,14 @@ class Template:
         return [(match.group(1), int(match.group(2))) for match in TOKEN_RE.finditer(translated)]
 
     def is_valid(self, translated: str) -> bool:
+        if _has_stray_markers(translated):
+            return False
         return self.sequence(translated) == self.order
+
+
+def _has_stray_markers(text: str) -> bool:
+    without_tokens = TOKEN_RE.sub("", text)
+    return "⟦" in without_tokens or "⟧" in without_tokens
 
 
 def build_template(element: Tag) -> Template:
@@ -57,7 +64,8 @@ def build_template(element: Tag) -> Template:
 
 
 def strip_tokens(text: str) -> str:
-    return re.sub(r"\s{2,}", " ", TOKEN_RE.sub("", text)).strip()
+    cleaned = TOKEN_RE.sub("", text).replace("⟦", "").replace("⟧", "")
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 def _append(target: Tag | None, nodes: list, item: object) -> None:

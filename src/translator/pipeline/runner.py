@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..config import Config
@@ -10,6 +11,7 @@ from ..documents.inline import strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
 from ..llm.client import OllamaClient, OllamaError
+from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
 from ..tm.store import TranslationMemory
@@ -27,6 +29,7 @@ class Stats:
     seconds: float = 0.0
     prompt_tokens: int = 0
     eval_tokens: int = 0
+    cancelled: bool = False
     issues: list[Issue] = field(default_factory=list)
 
     @property
@@ -46,14 +49,28 @@ def _split_targets(chapters: list[Chapter], targets: list[str]) -> list[list[str
     return result
 
 
+def _add_issue(
+    stats: Stats,
+    on_issue: Callable[[Issue], None] | None,
+    issue: Issue,
+) -> None:
+    stats.issues.append(issue)
+    if on_issue:
+        on_issue(issue)
+
+
 def translate_chapters(
     chapters: list[Chapter],
     cfg: Config,
     client: OllamaClient | None = None,
     tm: TranslationMemory | None = None,
     glossary: Glossary | None = None,
+    memory: BookMemory | None = None,
     limit_chapters: int | None = None,
     progress=print,
+    on_issue: Callable[[Issue], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int, int, int], None] | None = None,
 ) -> tuple[Stats, list[list[str]]]:
     selected = chapters[:limit_chapters] if limit_chapters else chapters
     stats = Stats(chapters=len(selected))
@@ -84,21 +101,42 @@ def translate_chapters(
 
     system = prompts.system_prompt(cfg.source_lang, cfg.target_lang)
     chunks = chunk_indices(pending, segments, cfg.max_chars, cfg.max_blocks)
+    if on_progress:
+        on_progress(stats.cached, stats.segments, 0, len(chunks))
 
     for number, indices in enumerate(chunks, 1):
+        # Остановка мягкая: текущий чанк не начинаем, уже переведённое
+        # остаётся в TM, повторный запуск продолжит с этого места.
+        if should_stop and should_stop():
+            stats.cancelled = True
+            if progress:
+                progress("  остановлено: текущий чанк не начинался")
+            break
         marked = format_chunk(indices, segments)
-        glossary_text = glossary.prompt_block(marked) if glossary else ""
+        plain = strip_tokens(marked)
+        context = "\n\n".join(
+            block
+            for block in (
+                memory.prompt_block(plain) if memory else "",
+                glossary.prompt_block(plain) if glossary else "",
+            )
+            if block
+        )
         parsed: list[str] | None = None
         chunk_started = time.perf_counter()
         try:
-            result = client.chat(system, prompts.chunk_user_prompt(marked, cfg.target_lang, glossary_text))
+            result = client.chat(system, prompts.chunk_user_prompt(marked, cfg.target_lang, context))
             stats.seconds += result.seconds
             stats.prompt_tokens += result.prompt_tokens
             stats.eval_tokens += result.eval_tokens
             parsed = parse_marked(result.text, len(indices))
         except OllamaError as exc:
             first = segments[indices[0]]
-            stats.issues.append(Issue(first.chapter, first.block, f"ошибка модели: {exc}"))
+            _add_issue(
+                stats,
+                on_issue,
+                Issue(first.chapter, first.block, f"ошибка модели: {exc}"),
+            )
 
         if parsed is None:
             stats.fallbacks += len(indices)
@@ -108,7 +146,7 @@ def translate_chapters(
                 try:
                     single = client.chat(
                         system,
-                        prompts.single_user_prompt(segment.text, cfg.target_lang, glossary_text),
+                        prompts.single_user_prompt(segment.text, cfg.target_lang, context),
                     )
                     stats.seconds += single.seconds
                     stats.prompt_tokens += single.prompt_tokens
@@ -117,28 +155,46 @@ def translate_chapters(
                 except OllamaError as exc:
                     parsed.append(segment.text)
                     stats.failed += 1
-                    stats.issues.append(Issue(segment.chapter, segment.block, f"нет перевода: {exc}"))
+                    _add_issue(
+                        stats,
+                        on_issue,
+                        Issue(segment.chapter, segment.block, f"нет перевода: {exc}"),
+                    )
 
         for index, translation in zip(indices, parsed):
             segment = segments[index]
             if segment.template is not None and not segment.template.is_valid(translation):
-                stats.issues.append(
-                    Issue(segment.chapter, segment.block, "inline-разметка не сохранена")
+                _add_issue(
+                    stats,
+                    on_issue,
+                    Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
                 )
                 translation = strip_tokens(translation)
             targets[index] = translation
             stats.translated += 1
             if tm:
                 tm.put(segments[index].text, translation, cfg.source_lang, cfg.target_lang)
+        # Долгая книга может прерваться: сохраняем каждый чанк, чтобы повторный
+        # запуск продолжил с места остановки, а не с нуля.
+        if tm:
+            tm.commit()
 
         if progress:
             elapsed = time.perf_counter() - chunk_started
             progress(
                 f"  чанк {number}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
             )
+        if on_progress:
+            on_progress(stats.cached + stats.translated, stats.segments, number, len(chunks))
 
     if tm:
         tm.commit()
     final_targets = [target if target is not None else "" for target in targets]
-    stats.issues.extend(qa.check(segments, final_targets))
+    if on_progress:
+        on_progress(stats.cached + stats.translated, stats.segments, len(chunks), len(chunks))
+    # При остановке часть блоков намеренно пустая — QA по ним дал бы сотни
+    # ложных замечаний, поэтому проверяем только законченный прогон.
+    if not stats.cancelled:
+        for issue in qa.check(segments, final_targets):
+            _add_issue(stats, on_issue, issue)
     return stats, _split_targets(selected, final_targets)

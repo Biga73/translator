@@ -61,6 +61,13 @@ class TranslationMemory:
             (self.hash_text(source), src_lang, tgt_lang, model or self.model, source, target),
         )
 
+    def delete(self, source: str, src_lang: str, tgt_lang: str) -> int:
+        cursor = self.conn.execute(
+            "DELETE FROM segments WHERE src_hash=? AND src_lang=? AND tgt_lang=?",
+            (self.hash_text(source), src_lang, tgt_lang),
+        )
+        return int(cursor.rowcount)
+
     def commit(self) -> None:
         self.conn.commit()
 

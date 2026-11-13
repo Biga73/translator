@@ -13,6 +13,7 @@ DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "default.yaml"
 class Config:
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "translategemma:27b"
+    glossary_model: str = "gemma4:31b"
     num_ctx: int = 8192
     temperature: float = 0.2
     max_chars: int = 3000

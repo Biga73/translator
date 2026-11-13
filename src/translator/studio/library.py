@@ -1,0 +1,530 @@
+"""Library of source books and their local artifacts.
+
+The Studio never owns a database: the library is a view over the files the
+CLI already produces — sources in ``data/input`` and ``testbooks``, outputs
+in ``data/output``, audit reports in ``data/audit`` and run journals in
+``data/reports``. Deleting an artifact in the Studio therefore stays honest:
+the file is the state.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import warnings
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+from ebooklib import ITEM_IMAGE, epub
+
+from ..config import PROJECT_ROOT, load_config, resolve_path
+from ..documents.epub import EpubDocument
+from ..memory.analyzer import default_memory_path, file_sha256
+from ..quality.runlog import fix_issues_log_path, fixes_log_path, load_json, run_log_path
+from ..tm.store import TranslationMemory
+
+warnings.filterwarnings("ignore")
+
+DATA = PROJECT_ROOT / "data"
+STUDIO_DIR = DATA / "studio"
+COVERS_DIR = STUDIO_DIR / "covers"
+
+
+def book_id(path: str | Path) -> str:
+    resolved = str(Path(path).resolve()).lower()
+    return hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass
+class BookEntry:
+    id: str
+    path: str
+    group: str
+    title: str
+    author: str
+    size: int
+    target_lang: str
+    source_lang: str = "en"
+    output: str | None = None
+    output_size: int = 0
+    output_time: float | None = None
+    audit: dict[str, Any] | None = None
+    run: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
+    fixes: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "new"
+    chapters: int | None = None
+    blocks: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "path": self.path,
+            "group": self.group,
+            "title": self.title,
+            "author": self.author,
+            "size": self.size,
+            "source_lang": self.source_lang,
+            "target_lang": self.target_lang,
+            "output": self.output,
+            "output_size": self.output_size,
+            "output_time": self.output_time,
+            "audit": self.audit,
+            "run": self.run,
+            "memory": self.memory,
+            "fixes": self.fixes,
+            "status": self.status,
+            "chapters": self.chapters,
+            "blocks": self.blocks,
+        }
+
+
+# ------------------------------------------------------------------ scanning
+def _roots() -> list[tuple[str, Path]]:
+    return [
+        ("input", DATA / "input"),
+        ("testbooks", PROJECT_ROOT / "testbooks"),
+    ]
+
+
+def _iter_sources():
+    seen: set[str] = set()
+    for group, root in _roots():
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("*.epub")):
+            key = str(path.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            yield group, path
+
+
+_meta_cache: dict[str, tuple[float, int, tuple[str, str]]] = {}
+
+
+def _metadata(path: Path) -> tuple[str, str]:
+    key = str(path.resolve()).lower()
+    try:
+        stat = path.stat()
+    except OSError:
+        return path.stem, ""
+    cached = _meta_cache.get(key)
+    if cached and cached[:2] == (stat.st_mtime, stat.st_size):
+        return cached[2]
+    try:
+        book = epub.read_epub(str(path))
+    except Exception:
+        return path.stem, ""
+    title = ""
+    author = ""
+    try:
+        values = book.get_metadata("DC", "title")
+        title = str(values[0][0]).strip() if values else ""
+    except Exception:
+        pass
+    try:
+        values = book.get_metadata("DC", "creator")
+        author = str(values[0][0]).strip() if values else ""
+    except Exception:
+        pass
+    if len(title.strip()) < 4:
+        # Some retail EPUBs carry a series marker in DC:title (e.g. "D").
+        # The file name is then a far better label for the library.
+        title = path.stem
+        if author and title.lower().startswith(author.lower() + " - "):
+            title = title[len(author) + 3 :]
+        title = re.sub(r"\s*\((?:retail|retail edition|ebook|calibre)\)\s*$", "", title, flags=re.I)
+        title = re.sub(r"^[A-Za-z]{1,3}\s*-\s+(?=[A-ZА-ЯЁ])", "", title)
+        title = title.strip() or path.stem
+    result = (title or path.stem, author)
+    _meta_cache[key] = (stat.st_mtime, stat.st_size, result)
+    return result
+
+
+def _output_for(path: Path, lang: str) -> Path | None:
+    """The output the CLI would produce, wherever it already exists."""
+    stem = path.stem
+    candidates: list[Path] = []
+    run = load_json(run_log_path(path))
+    if run.get("output"):
+        candidates.append(Path(run["output"]))
+    candidates.append(DATA / "output" / f"{stem}.{lang}.epub")
+    candidates.append(path.with_name(f"{stem}.{lang}.epub"))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _audit_summary(path: Path) -> dict[str, Any] | None:
+    report = load_json(DATA / "audit" / f"{path.stem}.json")
+    if not report:
+        return None
+    findings = report.get("findings") or []
+    return {
+        "errors": report.get("errors", sum(1 for f in findings if f.get("severity") == "error")),
+        "warnings": report.get(
+            "warnings", sum(1 for f in findings if f.get("severity") == "warning")
+        ),
+        "checked_blocks": report.get("checked_blocks", 0),
+        "source_blocks": report.get("source_blocks", 0),
+        "output_blocks": report.get("output_blocks", 0),
+        "source_chapters": report.get("source_chapters", 0),
+        "glossary_coverage": report.get("glossary_coverage", 1.0),
+        "time": _mtime_iso(DATA / "audit" / f"{path.stem}.json"),
+    }
+
+
+def _run_summary(path: Path) -> dict[str, Any] | None:
+    run = load_json(run_log_path(path))
+    if not run:
+        return None
+    return {
+        "output": run.get("output"),
+        "model": run.get("model"),
+        "think": run.get("think"),
+        "target_lang": run.get("target_lang"),
+        "source_lang": run.get("source_lang"),
+        "started": run.get("started"),
+        "finished": run.get("finished"),
+        "stats": run.get("stats") or {},
+        "limit_chapters": run.get("limit_chapters"),
+        "cancelled": run.get("cancelled", False),
+    }
+
+
+def _edited_after_build(memory_path: Path, created_at: Any) -> bool:
+    try:
+        created = datetime.strptime(str(created_at), "%Y-%m-%d %H:%M:%S").timestamp()
+        return memory_path.stat().st_mtime > created + 2
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _memory_summary(path: Path) -> dict[str, Any] | None:
+    memory_path = default_memory_path(path)
+    if not memory_path.exists():
+        return None
+    try:
+        data = yaml.safe_load(memory_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    characters = data.get("characters") or []
+    terms = data.get("terms") or []
+    return {
+        "path": str(memory_path),
+        "characters": len(characters),
+        "terms": len(terms),
+        "style": len(data.get("style") or []),
+        "dialogue": len(data.get("dialogue") or []),
+        "created_at": data.get("created_at"),
+        "model": data.get("model"),
+        "sha256": data.get("sha256"),
+        "file_time": _mtime_iso(memory_path),
+        "edited": _edited_after_build(memory_path, data.get("created_at")),
+    }
+
+
+def _fixes(path: Path) -> list[dict[str, Any]]:
+    log = fixes_log_path(path)
+    if not log.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        for line in log.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            import json
+
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return records[-10:]
+
+
+def _mtime_iso(path: Path) -> str | None:
+    try:
+        from datetime import datetime
+
+        return datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+    except OSError:
+        return None
+
+
+def status_of(entry: BookEntry) -> str:
+    if entry.audit and entry.audit.get("errors", 0) > 0:
+        return "attention"
+    if entry.output:
+        return "translated"
+    if entry.run:
+        return "partial"
+    return "new"
+
+
+def list_books() -> list[BookEntry]:
+    config = load_config()
+    entries: list[BookEntry] = []
+    for group, path in _iter_sources():
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        title, author = _metadata(path)
+        output = _output_for(path, config.target_lang)
+        audit = _audit_summary(path)
+        run = _run_summary(path)
+        memory = _memory_summary(path)
+        entry = BookEntry(
+            id=book_id(path),
+            path=str(path),
+            group=group,
+            title=title,
+            author=author,
+            size=size,
+            target_lang=(run or {}).get("target_lang") or config.target_lang,
+            source_lang=(run or {}).get("source_lang") or config.source_lang,
+            output=str(output) if output else None,
+            output_size=output.stat().st_size if output and output.exists() else 0,
+            output_time=output.stat().st_mtime if output and output.exists() else None,
+            audit=audit,
+            run=run,
+            memory=memory,
+            fixes=_fixes(path),
+            chapters=(audit or {}).get("source_chapters"),
+            blocks=(audit or {}).get("source_blocks")
+            or ((run or {}).get("stats") or {}).get("segments"),
+        )
+        entry.status = status_of(entry)
+        entries.append(entry)
+    entries.sort(key=lambda item: (item.group != "input", item.title.casefold()))
+    return entries
+
+
+def resolve(identifier: str) -> BookEntry | None:
+    for entry in list_books():
+        if entry.id == identifier:
+            return entry
+    return None
+
+
+# ------------------------------------------------------------------- detail
+_detail_cache: dict[str, tuple[float, int, float, dict[str, Any]]] = {}
+
+
+def _tm_coverage(
+    path: Path, chapters, source_lang: str, target_lang: str
+) -> tuple[int, list[int]]:
+    tm_path = resolve_path(load_config().tm_path)
+    if not tm_path.exists():
+        return 0, [0] * len(chapters)
+    tm = TranslationMemory(tm_path)
+    try:
+        total = 0
+        per_chapter: list[int] = []
+        for chapter in chapters:
+            done = 0
+            for text in chapter.texts():
+                if tm.get(text, source_lang, target_lang):
+                    done += 1
+            per_chapter.append(done)
+            total += done
+        return total, per_chapter
+    finally:
+        tm.close()
+
+
+def detail(identifier: str) -> dict[str, Any] | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    source = Path(entry.path)
+    tm_path = resolve_path(load_config().tm_path)
+    tm_mtime = 0.0
+    for candidate in (tm_path, tm_path.with_name(tm_path.name + "-wal")):
+        try:
+            tm_mtime = max(tm_mtime, candidate.stat().st_mtime)
+        except OSError:
+            pass
+    cache_key = str(source.resolve()).lower()
+    cached = _detail_cache.get(cache_key)
+    stat = source.stat()
+    if cached and cached[:3] == (stat.st_mtime, stat.st_size, tm_mtime):
+        payload = cached[3]
+    else:
+        document = EpubDocument(source)
+        translated, per_chapter = _tm_coverage(
+            source, document.chapters, entry.source_lang, entry.target_lang
+        )
+        payload = {
+            "chapters": [
+                {
+                    "index": index,
+                    "title": chapter.title or chapter.name,
+                    "name": chapter.name,
+                    "blocks": len(chapter.elements),
+                    "translated": per_chapter[index],
+                }
+                for index, chapter in enumerate(document.chapters)
+            ],
+            "totals": {
+                "chapters": len(document.chapters),
+                "blocks": sum(len(chapter.elements) for chapter in document.chapters),
+                "translated": translated,
+            },
+            "source_sha256": file_sha256(source),
+        }
+        _detail_cache[cache_key] = (stat.st_mtime, stat.st_size, tm_mtime, payload)
+    book = entry.to_dict()
+    memory = book.get("memory")
+    if memory:
+        if memory.get("sha256") and payload.get("source_sha256"):
+            memory["source_changed"] = memory["sha256"] != payload["source_sha256"]
+        else:
+            memory["source_changed"] = False
+    return {
+        "book": book,
+        "chapters": payload["chapters"],
+        "totals": payload["totals"],
+    }
+
+
+# -------------------------------------------------------------------- audit
+def audit_report(identifier: str) -> dict[str, Any] | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    return load_json(DATA / "audit" / f"{Path(entry.path).stem}.json") or None
+
+
+def memory_data(identifier: str) -> dict[str, Any] | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    path = default_memory_path(entry.path)
+    if not path.exists():
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {
+        "path": str(path),
+        "source": data.get("source"),
+        "model": data.get("model"),
+        "created_at": data.get("created_at"),
+        "sha256": data.get("sha256"),
+        "characters": data.get("characters") or [],
+        "terms": data.get("terms") or [],
+        "style": data.get("style") or [],
+        "dialogue": data.get("dialogue") or [],
+        "chapter_summaries": data.get("chapter_summaries") or [],
+    }
+
+
+def glossary_data() -> dict[str, Any]:
+    path = PROJECT_ROOT / "glossary" / "names.yaml"
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            data = {}
+    terms = data.get("terms") or {} if isinstance(data, dict) else {}
+    keep = data.get("keep") or [] if isinstance(data, dict) else []
+    return {
+        "path": str(path) if path.exists() else None,
+        "terms": [{"original": key, "translation": value} for key, value in terms.items()],
+        "keep": list(keep),
+    }
+
+
+# -------------------------------------------------------------------- cover
+def cover_path(identifier: str) -> Path | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    for existing in COVERS_DIR.glob(f"{entry.id}.*"):
+        return existing
+    source = Path(entry.path)
+    try:
+        book = epub.read_epub(str(source))
+    except Exception:
+        return None
+    candidates = []
+    try:
+        for value, _attrs in book.get_metadata("OPF", "cover"):
+            item = book.get_item_with_id(str(value))
+            if item is not None:
+                candidates.append(item)
+    except Exception:
+        pass
+    for item in book.get_items_of_type(ITEM_IMAGE):
+        name = (item.get_name() or "").lower()
+        if "cover" in name:
+            candidates.append(item)
+    for item in candidates:
+        try:
+            content = item.get_content()
+        except Exception:
+            continue
+        if not content:
+            continue
+        suffix = Path(item.get_name() or "").suffix.lower() or ".jpg"
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+            suffix = ".jpg"
+        target = COVERS_DIR / f"{entry.id}{suffix}"
+        target.write_bytes(content)
+        return target
+    return None
+
+
+def invalidate(identifier: str) -> None:
+    entry = resolve(identifier)
+    if entry is None:
+        return
+    _detail_cache.pop(str(Path(entry.path).resolve()).lower(), None)
+
+
+def import_epub(source: str | Path) -> Path:
+    """Copy a user-picked EPUB into ``data/input`` so it joins the library."""
+    path = Path(source)
+    if not path.is_file() or path.suffix.lower() != ".epub":
+        raise ValueError("Нужен файл EPUB")
+    destination = DATA / "input" / path.name
+    if destination.resolve() == path.resolve():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    index = 1
+    while destination.exists():
+        destination = DATA / "input" / f"{path.stem} ({index}){path.suffix}"
+        index += 1
+    destination.write_bytes(path.read_bytes())
+    return destination
+
+
+def issues_file(identifier: str) -> str | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    path = fix_issues_log_path(entry.path)
+    return str(path) if path.exists() else None
+
+
+def memory_summary(identifier: str) -> dict[str, Any] | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    return _memory_summary(Path(entry.path))

@@ -69,6 +69,26 @@ def test_second_run_uses_tm(sample_epub, tmp_path):
     tm.close()
 
 
+class CountingTM(TranslationMemory):
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.commits = 0
+
+    def commit(self) -> None:
+        self.commits += 1
+        super().commit()
+
+
+def test_tm_is_committed_after_each_chunk(sample_epub, tmp_path):
+    document = EpubDocument(sample_epub)
+    cfg = Config(max_chars=10000, max_blocks=1, tm_path=str(tmp_path / "tm.sqlite3"))
+    tm = CountingTM(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(document.chapters, cfg, client=FakeClient(), tm=tm)
+    assert stats.translated == stats.segments
+    assert tm.commits >= stats.segments
+    tm.close()
+
+
 def test_fallback_when_markers_broken(sample_epub, tmp_path):
     document = EpubDocument(sample_epub)
     stats, targets = translate_chapters(

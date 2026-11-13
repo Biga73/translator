@@ -30,22 +30,22 @@ def system_prompt(source_lang: str, target_lang: str) -> str:
     )
 
 
-def chunk_user_prompt(marked_text: str, target_lang: str, glossary: str = "") -> str:
+def chunk_user_prompt(marked_text: str, target_lang: str, context: str = "") -> str:
     parts = [
         f"Translate the numbered blocks below into {lang_name(target_lang)}.",
         "Keep every marker exactly as written, in order: [[1]], [[2]], ...",
     ]
-    if glossary:
-        parts.append(glossary)
+    if context:
+        parts.append(context)
     parts.append("")
     parts.append(marked_text)
     return "\n".join(parts)
 
 
-def single_user_prompt(text: str, target_lang: str, glossary: str = "") -> str:
+def single_user_prompt(text: str, target_lang: str, context: str = "") -> str:
     parts = [f"Translate the following text into {lang_name(target_lang)}."]
-    if glossary:
-        parts.append(glossary)
+    if context:
+        parts.append(context)
     parts.append("Output only the translation.")
     parts.append("")
     parts.append(text)

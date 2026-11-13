@@ -1,6 +1,8 @@
 # Параметры по умолчанию. CLI-флаги переопределяют эти значения.
 ollama_url: http://127.0.0.1:11434
 model: translategemma:27b
+# Классификация кандидатов в глоссарий: переводческая модель для этого слабее.
+glossary_model: gemma4:31b
 num_ctx: 8192
 temperature: 0.2
 max_chars: 3000

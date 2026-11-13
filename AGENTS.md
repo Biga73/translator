@@ -8,7 +8,9 @@ Windows, Python 3.11 в venv. **Без Docker, без WSL, без облачны
 - GPU: RTX 3090 24 GB. Модель должна целиком помещаться в VRAM.
 - Ollama: `http://127.0.0.1:11434`, модели лежат в `D:\models\ollama` (переменная `OLLAMA_MODELS`).
 - Основная модель по умолчанию: `translategemma:27b` (Q4_K_M, 17 GB, 131k ctx).
-- Альтернативы для сравнения: `gemma4:31b`, `qwen3.8:27b`. Модель не хардкодится в коде — только в `configs/default.yaml`.
+- Альтернативы для сравнения: `gemma4:31b`, `qwen3.8:27b`. Модель не хардкодится
+  в коде — только в `configs/default.yaml` (`model` для перевода, `glossary_model`
+  для классификации глоссария).
 
 ## Команды
 
@@ -18,18 +20,40 @@ translator check
 translator models
 translator translate data\input\book.epub --to ru
 translator translate data\input\book.epub --to ru --limit-chapters 1 --dry-run
+translator memory data\input\book.epub
+translator memory data\input\book.epub --dry-run
+translator memory data\input\book.epub --model gemma4:31b --no-think
+translator index data\input\book.epub
+translator index data\input\book.epub --dry-run --limit 80
+translator glossary data\input\book.epub
+translator glossary data\input\book.epub --limit 40 --fresh
+translator audit data\input\book.epub data\output\book.ru.epub
+translator audit data\input\book.epub data\output\book.ru.epub --chapters 3
+translator fix data\input\book.epub
+translator fix data\input\book.epub --dry-run
+translator fix data\input\book.epub --severity all --kinds числа,длина
 translator eval
 translator eval --dry-run
 translator eval --model gemma4:31b --tests T01,T04
 translator eval --model gemma4:31b --no-think
 pytest -q
+studio.cmd
+```
+
+Студия — только надстройка над пайплайном. Фронтенд собирается отдельно:
+
+```bat
+cd studio
+npm install
+npx tsc --noEmit
+npm run build
 ```
 
 ## Архитектура
 
 ```
 src/translator/
-  cli.py            — argparse-интерфейс (translate / eval / check / models)
+  cli.py            — argparse-интерфейс (translate / eval / memory / index / glossary / audit / fix / check / models)
   config.py         — загрузка configs/default.yaml + CLI-оверрайды
   llm/client.py     — HTTP-клиент Ollama (/api/chat, /api/tags)
   llm/prompts.py    — системный промпт и формат чанка
@@ -39,10 +63,22 @@ src/translator/
   pipeline/runner.py — оркестрация: TM → чанки → LLM → fallback → QA → сборка
   tm/store.py       — SQLite-память переводов (ключ: sha256 источника + языки)
   glossary/loader.py — YAML-глоссарий, подмешивается в промпт по чанку
+  memory/book.py    — Book Memory: персонажи, термины, стиль; YAML, prompt_block
+  memory/analyzer.py — выжимки глав → строгий JSON → Book Memory
+  memory/index.py   — детерминированный поиск кандидатов в глоссарий по всему тексту
+  memory/glossary.py — батч-классификация кандидатов LLM → YAML, checkpoint/resume
   quality/qa.py     — проверки пустых/непереведённых/аномальных сегментов
+  quality/audit.py  — пост-аудит EPUB: блоки, числа, латиница, inline, глоссарий
+  quality/repair.py — выбор замечаний аудита и привязка к исходным блокам
+  quality/runlog.py — журналы прогона, замечаний и правок в data/reports
   evaluation/corpus.py — эталоны из testbooks/manifest.json, группы выравнивания
   evaluation/metrics.py — chrF, BLEU, латиница, числа, реплики, заимствование n-грамм
   evaluation/runner.py — прогон модели по эталонам, сводка и markdown-отчёт
+  studio/server.py   — FastAPI на 127.0.0.1:8765: библиотека, детали книг, задания
+  studio/library.py  — файловое представление книг: вход, выход, аудит, память, обложки
+  studio/jobs.py     — JobManager: один активный перевод, прогресс, мягкая остановка
+  studio/main.py     — окно pywebview и фолбэк на браузер
+studio/              — React 18 + Vite + TypeScript + Tailwind (сборка в studio/dist)
 ```
 
 ## Инварианты (не ломать)
@@ -61,8 +97,9 @@ src/translator/
    содержимым, одиночные — для `br`/`img`/`hr`, `wbr`). Модель обязана вернуть ту
    же последовательность токенов. После ответа последовательность проверяется и
    только потом собирается обратно тем же тегом с теми же атрибутами (в т.ч.
-   `href`). Если модель потеряла/переставила токены — из текста они вычищаются,
-   в отчёт пишется issue `inline-разметка не сохранена`, но текст не теряется.
+   `href`). Если модель потеряла/переставила токены или оставила лишний `⟦`/`⟧`,
+   из текста они вычищаются, в отчёт пишется issue `inline-разметка не сохранена`,
+   но текст не теряется.
 6. **Ничего не писать в `D:\Book-translator` и `D:\Book-translator2`** — это старые
    проекты, не трогать.
 7. **Эталоны `testbooks/` не коммитятся** (опубликованные переводы, авторское право)
@@ -77,6 +114,43 @@ src/translator/
    (шум), но замедляет вчетверо (376 c против 88 c на корпусе эталонов). Модель
    занимает 24.1 ГБ VRAM из 24.5 — расширять `num_ctx` и грузить GPU параллельно
    нельзя, иначе слои уедут на CPU.
+10. **Book Memory — вспомогательный контекст, а не источник знаний модели.** В
+   промпт попадают только записи, встречающиеся в текущем чанке (полный список
+   размывает инструкции); стиль и оформление реплик добавляются всегда. Файл
+   `data/memory/<имя>.yaml` правится руками и не коммитится. Если sha256 книги
+   разошёлся с файлом памяти — предупреждение, но перевод продолжается. Book
+   Memory строится по тексту без inline-токенов. В eval память не подмешивается.
+11. **Индексатор глоссария работает без LLM и по всему тексту.** Он находит
+   заглавные имена, многословные названия, аббревиатуры и притяжательные формы,
+   сливает их по нормализованному ключу. Порог частоты по умолчанию 2. Строчные
+   термины (`heavy water`) ищутся отдельным проходом: n-граммы 2–3 слова без
+   служебных и повествовательных слов, порог 8, не больше 200 штук. Заглавный
+   кандидат приоритетнее строчного дубля.
+12. **Глоссарий собирается автоматически, без ручных правок.** `translator glossary`
+   = индексатор + батчи по 40 кандидатов. Модель возвращает строгий JSON;
+   `original` сверяется со списком (выдуманные записи отбрасываются), пустой
+   перевод превращается в `skip`, битый JSON рекурсивно дробится. Checkpoint
+   пишется после каждого батча; при совпадении sha256 повторный запуск продолжает
+   с места остановки. Кандидаты, по которым модель промолчала, не выдумываются:
+   они попадают в `unanswered` и добираются при следующем запуске. Модель по
+   умолчанию — `glossary_model` (`gemma4:31b`, think выключен, `num_ctx` 8192).
+13. **Правка не переводит книгу заново.** `translator fix` берёт замечания audit
+   (или готовый JSON), по паре «глава/абзац» находит исходный текст, удаляет из
+   TM только эти ключи и перезапускает пайплайн: остальные сегменты приходят из
+   TM без запросов к модели. Структурные расхождения автоматически не чинятся.
+   Правка применяется к уже переведённому EPUB, поэтому главы вне `--chapters`
+   остаются нетронутыми. Если TM пуста или покрывает не все сегменты, команда
+   отказывается работать без `--force` — иначе это был бы полный перевод. Журналы: `data/reports/<имя>.run.json`
+   (последний прогон), `.issues.jsonl` (замечания по ходу перевода),
+   `.fixes.jsonl` (история правок).
+14. **Студия — надстройка, а не второй движок.** `src/translator/studio` и
+   `studio/` импортируют пайплайн; пайплайн о студии не знает. Перевод идёт в
+   процессе студии через `translate_chapters`, `fix` и `glossary` — отдельными
+   процессами `translator`, чтобы не дублировать логику. Активное задание только
+   одно: две модели на 24 ГБ VRAM не помещаются. Остановка мягкая — `should_stop`
+   проверяется на границах чанков, TM коммитится, частичный EPUB не пишется.
+   API слушает только `127.0.0.1`; в `studio/dist` лежит собранный фронтенд,
+   сервер отдаёт его статикой.
 
 ## Проверка изменений
 
@@ -89,6 +163,8 @@ src/translator/
 
 ## Стиль
 
-- Только stdlib + ebooklib, beautifulsoup4, lxml, PyYAML, pytest. Новые зависимости — с обоснованием.
+- Только stdlib + ebooklib, beautifulsoup4, lxml, PyYAML, pytest. Студия
+  добавляет fastapi, uvicorn, pywebview и фронтенд React/Vite/Tailwind; новых
+  зависимостей в самом пайплайне быть не должно.
 - Ошибки сети/модели — понятным сообщением на русском, без стектрейса по умолчанию.
 - Один модуль — одна ответственность; тесты на каждое правило из инвариантов.

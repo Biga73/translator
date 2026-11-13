@@ -20,3 +20,14 @@ def test_upsert_updates_existing(tmp_path):
     assert tm.count() == 1
     assert tm.get("Hello.", "en", "ru") == "Здравствуйте."
     tm.close()
+
+
+def test_delete_removes_only_requested_pair(tmp_path):
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put("Hello.", "Привет.", "en", "ru")
+    tm.put("Hello.", "Hallo.", "en", "de")
+    assert tm.delete("Hello.", "en", "ru") == 1
+    assert tm.get("Hello.", "en", "ru") is None
+    assert tm.get("Hello.", "en", "de") == "Hallo."
+    assert tm.delete("Hello.", "en", "ru") == 0
+    tm.close()

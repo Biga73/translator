@@ -16,9 +16,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+studio = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "pywebview>=5.3",
+]
 
 [project.scripts]
 translator = "translator.cli:main"
+translator-studio = "translator.studio.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -4,7 +4,7 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+from bs4 import BeautifulSoup, Comment, XMLParsedAsHTMLWarning
 from ebooklib import ITEM_DOCUMENT, epub
 
 from .inline import InlineMismatch, Template, build_template, rebuild, strip_tokens
@@ -88,10 +88,21 @@ class EpubDocument:
                 )
             )
 
+    def metadata(self, name: str) -> str:
+        values = self.book.get_metadata("DC", name)
+        return values[0][0].strip() if values else ""
+
     def save(self, destination: str | Path) -> Path:
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         for chapter in self.chapters:
+            # ebooklib 0.21 падает в _get_nav (epub3_pages) на HTML-комментариях:
+            # lxml возвращает None вместо дефолта у Comment, re.split бросает TypeError,
+            # а write_epub без raise_exceptions молча оставляет обрезанный архив.
+            for comment in chapter.soup.find_all(string=lambda text: isinstance(text, Comment)):
+                comment.extract()
             chapter.item.set_content(str(chapter.soup).encode("utf-8"))
-        epub.write_epub(str(destination), self.book)
+        ok = epub.write_epub(str(destination), self.book, {"raise_exceptions": True})
+        if ok is False:
+            raise RuntimeError(f"EPUB не сохранён: {destination}")
         return destination

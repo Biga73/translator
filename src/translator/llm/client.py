@@ -57,16 +57,20 @@ class OllamaClient:
         except json.JSONDecodeError as exc:
             raise OllamaError(f"Ollama вернула не JSON для {path}") from exc
 
-    def list_models(self) -> list[str]:
+    def tags(self) -> list[dict]:
         data = self._request("/api/tags", timeout=15)
-        return sorted(entry.get("name", "") for entry in data.get("models", []))
+        entries = data.get("models", [])
+        return entries if isinstance(entries, list) else []
+
+    def list_models(self) -> list[str]:
+        return sorted(str(entry.get("name", "")) for entry in self.tags())
 
     def has_model(self, name: str | None = None) -> bool:
         name = name or self.model
         models = self.list_models()
         return name in models or f"{name}:latest" in models
 
-    def chat(self, system: str, user: str) -> ChatResult:
+    def chat(self, system: str, user: str, json_format: bool = False) -> ChatResult:
         payload = {
             "model": self.model,
             "stream": False,
@@ -81,6 +85,8 @@ class OllamaClient:
         }
         if self.think is not None:
             payload["think"] = self.think
+        if json_format:
+            payload["format"] = "json"
         started = time.perf_counter()
         data = self._request("/api/chat", payload)
         elapsed = time.perf_counter() - started

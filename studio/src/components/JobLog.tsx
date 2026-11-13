@@ -1,0 +1,76 @@
+import { useEffect, useRef, useState } from 'react'
+import { Job } from '../api'
+import { IconPause } from './icons-extra'
+import { Pill, Spinner, cx, formatDuration, jobStatusMeta } from '../ui'
+
+const TONE: Record<string, string> = {
+  info: 'text-slate-400',
+  ok: 'text-emerald-300/90',
+  warn: 'text-amber-300',
+  error: 'text-rose-300',
+}
+
+export function JobLog({
+  job,
+  title = 'Живой журнал',
+  height = 'h-64',
+  empty = 'Событий пока нет — запустите прогон.',
+}: {
+  job: Job | null
+  title?: string
+  height?: string
+  empty?: string
+}) {
+  const box = useRef<HTMLDivElement>(null)
+  const [follow, setFollow] = useState(true)
+  const lines = job?.lines ?? []
+
+  useEffect(() => {
+    if (follow && box.current) box.current.scrollTop = box.current.scrollHeight
+  }, [lines.length, follow])
+
+  const meta = job ? jobStatusMeta(job.status) : null
+
+  return (
+    <section className="overflow-hidden rounded-2xl border border-white/[0.06] bg-ink-850/80 shadow-card backdrop-blur-sm">
+      <header className="flex items-center gap-2.5 border-b border-white/[0.05] px-4 py-2.5">
+        <div className="flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-rose-400/70" />
+          <span className="h-2 w-2 rounded-full bg-amber-400/70" />
+          <span className="h-2 w-2 rounded-full bg-emerald-400/70" />
+        </div>
+        <span className="ml-1 text-[11.5px] font-medium text-slate-400">{title}</span>
+        {meta && (
+          <Pill tone={meta.tone} pulse={meta.pulse}>
+            {meta.label}
+          </Pill>
+        )}
+        {job?.status === 'running' && <Spinner className="h-3 w-3 text-violet-300" />}
+        <div className="ml-auto flex items-center gap-2">
+          {job && <span className="font-mono text-[10.5px] text-slate-600">{formatDuration(job.elapsed)}</span>}
+          <button
+            onClick={() => setFollow((value) => !value)}
+            className={cx(
+              'rounded-md p-1 transition',
+              follow ? 'text-violet-300 hover:bg-white/5' : 'text-slate-600 hover:bg-white/5 hover:text-slate-400',
+            )}
+            title={follow ? 'Автопрокрутка включена' : 'Автопрокрутка выключена'}
+          >
+            <IconPause className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </header>
+      <div
+        ref={box}
+        className={cx('log-scroll overflow-y-auto bg-ink-950/70 px-4 py-3 font-mono text-[11px] leading-[1.7]', height)}
+      >
+        {lines.length === 0 && <p className="text-slate-600">{empty}</p>}
+        {lines.map((line) => (
+          <div key={line.i} className={cx('whitespace-pre-wrap break-words', TONE[line.tone] ?? TONE.info)}>
+            {line.t}
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
