@@ -29,7 +29,41 @@ PROMPT_LEAK_RE = re.compile(
     r"память\s+(книги|переводов)|book\s+memory|must\s+be\s+followed",
     re.IGNORECASE,
 )
-NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+# Разряды и десятичный разделитель: «1:24,000», «1:24 000», «2,5» и «2.5» —
+# одно и то же число. Числа внутри латинских терминов (3D, MP3) не проверяем:
+# их переводят словом («трёхмерные»), и цифра там не обязательна.
+NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"\d{1,3}(?:[ \u00a0\u202f\u2009,]\d{3})+(?:[.,]\d+)?"
+    r"|\d+(?:[.,]\d+)?"
+    r")(?![A-Za-z0-9])"
+)
+
+# Число, записанное словами, считается переведённым: «#1» → «первой».
+NUMBER_WORDS: dict[str, tuple[str, ...]] = {
+    "0": ("zero", "ноль", "нулев", "нулю", "нуле"),
+    "1": ("one", "first", "single", "один", "одна", "одно", "одной", "одного", "одним", "одну", "перв"),
+    "2": ("two", "second", "два", "две", "двух", "двум", "двумя", "втор"),
+    "3": ("three", "third", "три", "трех", "трёх", "тремя", "трем", "трём", "трет"),
+    "4": ("four", "fourth", "четыр", "четвер"),
+    "5": ("five", "fifth", "пять", "пяти", "пятью", "пятый", "пятой", "пятого", "пятая", "пятое"),
+    "6": ("six", "sixth", "шесть", "шести", "шестью", "шестой", "шестого", "шестеро"),
+    "7": ("seven", "seventh", "семь", "семи", "семью", "седьм"),
+    "8": ("eight", "eighth", "восемь", "восьми", "восьм"),
+    "9": ("nine", "ninth", "девять", "девяти", "девятью", "девятый", "девятой", "девятого"),
+    "10": ("ten", "tenth", "десять", "десяти", "десятью", "десятый", "десятой", "десятого"),
+    "20": ("twenty", "двадцат"),
+    "30": ("thirty", "тридцат"),
+    "40": ("forty", "сорок"),
+    "50": ("fifty", "пятьдесят", "пятдесят"),
+    "60": ("sixty", "шестьдесят"),
+    "70": ("seventy", "семьдесят"),
+    "80": ("eighty", "восемьдесят"),
+    "90": ("ninety", "девяносто"),
+    "100": ("hundred", "сто", "сотн", "сотен", "сотни"),
+    "1000": ("thousand", "тысяч"),
+    "1000000": ("million", "миллион"),
+}
 
 
 @dataclass
@@ -294,6 +328,7 @@ def _check_duplicates(
 
 
 def _normalized(text: str) -> str:
+    text = text.replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
     return " ".join(text.split())
 
 
@@ -303,13 +338,49 @@ def _snippet(text: str, limit: int = 120) -> str:
 
 
 def _number_tokens(text: str) -> list[str]:
-    return [re.sub(r"[.,]", "", match) for match in NUMBER_RE.findall(text)]
+    tokens = []
+    for match in NUMBER_RE.finditer(text):
+        # «carbon-14 датирование» → «радиоуглеродное датирование»: в составных
+        # терминах цифра не обязательна, смысл передаётся словом.
+        start, end = match.span()
+        if start >= 2 and text[start - 1] == "-" and text[start - 2].isascii():
+            if text[start - 2].isalpha():
+                continue
+        # «9/11» → «11 сентября»: пары через дробь записывают даты и дроби,
+        # и порядок частей при переводе меняется.
+        if start >= 2 and text[start - 1] == "/" and text[start - 2].isdigit():
+            continue
+        if end + 1 < len(text) and text[end] == "/" and text[end + 1].isdigit():
+            continue
+        digits = re.sub(r"\D", "", match.group())
+        if digits:
+            tokens.append(digits.lstrip("0") or "0")
+    return tokens
+
+
+def _number_in_words(number: str, text: str) -> bool:
+    forms = NUMBER_WORDS.get(number)
+    if not forms:
+        return False
+    words = [word.casefold().replace("ё", "е") for word in WORD_RE.findall(text)]
+    for form in forms:
+        form = form.replace("ё", "е")
+        for word in words:
+            if word == form or (len(form) >= 4 and word.startswith(form)):
+                return True
+    return False
 
 
 def _missing_numbers(source: str, target: str) -> list[str]:
     source_numbers = Counter(_number_tokens(source))
     target_numbers = Counter(_number_tokens(target))
-    return list((source_numbers - target_numbers).elements())
+    missing: list[str] = []
+    for number, count in source_numbers.items():
+        deficit = count - target_numbers.get(number, 0)
+        if deficit <= 0 or _number_in_words(number, target):
+            continue
+        missing.extend([number] * deficit)
+    return missing
 
 
 def _latin_metrics(text: str) -> tuple[float, int]:

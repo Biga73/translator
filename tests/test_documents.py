@@ -114,3 +114,43 @@ def test_parse_marked_rejects_incomplete():
     assert parse_marked("[[1]] Один.\n[[3]] Три.", 3) is None
     assert parse_marked("без маркеров", 3) is None
     assert parse_marked("[[1]] Один.\n[[1]] Два.", 2) is None
+
+
+def test_blocks_with_code_are_left_untouched(tmp_path):
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier("code-book")
+    book.set_title("Code Book")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Code", file_name="ch1.xhtml", lang="en")
+    chapter.content = (
+        "<h1>Code</h1>"
+        "<p>Run the installer.</p>"
+        "<p>Then type <code>make install</code> in the shell.</p>"
+        "<pre><code>result = run()\nprint(result)</code></pre>"
+        "<ul><li>Press <kbd>Enter</kbd></li><li>Plain item</li></ul>"
+    )
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    source = tmp_path / "code.epub"
+    epub.write_epub(str(source), book)
+
+    document = EpubDocument(source)
+    target = document.chapters[0]
+    assert target.texts() == ["Code", "Run the installer.", "Plain item"]
+
+    target.apply(["Код", "Запустите установщик.", "Обычный пункт"])
+    output = document.save(tmp_path / "out.epub")
+
+    reloaded = EpubDocument(output)
+    assert reloaded.chapters[0].texts() == ["Код", "Запустите установщик.", "Обычный пункт"]
+    soup = reloaded.chapters[0].soup
+    assert soup.find("code").get_text() == "make install"
+    assert " ".join(soup.find("pre").get_text().split()) == "result = run() print(result)"
+    assert soup.find("kbd").get_text() == "Enter"
+    paragraph = next(p for p in soup.find_all("p") if p.find("code"))
+    assert " ".join(paragraph.get_text().split()) == "Then type make install in the shell."

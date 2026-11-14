@@ -14,8 +14,10 @@ import {
   Stat,
   Switch,
   cx,
+  formatDate,
   inputCls,
   pct,
+  plural,
 } from '../ui'
 
 type Group = {
@@ -95,10 +97,16 @@ export default function QualityTab({
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const fixRunning = running && job?.kind === 'fix'
   const auditRunning = running && job?.kind === 'audit'
+  const lastFix = detail.last_fix
+  const unchanged = useMemo(
+    () => new Set((lastFix?.unchanged_blocks ?? []).map(([chapter, block]) => `${chapter}:${block}`)),
+    [lastFix],
+  )
+  const residual = useMemo(() => new Set(lastFix?.keys ?? []), [lastFix])
 
   useEffect(() => {
     setSelected(new Set())
-  }, [report?.checked_blocks, report?.errors, report?.warnings, detail.book.id])
+  }, [report?.checked_blocks, report?.errors, report?.warnings, detail.book.id, lastFix?.time])
 
   useEffect(() => {
     setFixModel((current) => current || detail.book.run?.model || '')
@@ -195,6 +203,53 @@ export default function QualityTab({
           />
         </div>
 
+        {lastFix && !fixRunning && (
+          <Card className="border-violet-400/20 bg-violet-500/[0.045]">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300">
+                <IconWand className="h-4 w-4" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="text-[12.5px] font-medium text-slate-200">Последняя правка</span>
+                  <span className="text-[10.5px] text-slate-600">{formatDate(lastFix.time)}</span>
+                  <span className="text-[10.5px] text-slate-500">
+                    блоков {lastFix.blocks}
+                    {lastFix.translated != null && ` · переведено заново ${lastFix.translated}`}
+                    {lastFix.changed != null && ` · изменилось ${lastFix.changed}`}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
+                  <span>
+                    ошибки{' '}
+                    <span className="tabular-nums text-slate-300">{lastFix.before.errors}</span> →{' '}
+                    <span
+                      className={cx(
+                        'tabular-nums',
+                        lastFix.after.errors ? 'text-rose-300' : 'text-emerald-300',
+                      )}
+                    >
+                      {lastFix.after.errors}
+                    </span>
+                  </span>
+                  <span>
+                    предупреждения{' '}
+                    <span className="tabular-nums text-slate-300">{lastFix.before.warnings}</span> →{' '}
+                    <span className="tabular-nums text-slate-300">{lastFix.after.warnings}</span>
+                  </span>
+                </div>
+                {lastFix.unchanged_blocks.length > 0 && (
+                  <p className="mt-1.5 text-[10.5px] leading-relaxed text-amber-200/70">
+                    Модель вернула прежний текст в {lastFix.unchanged_blocks.length}{' '}
+                    {plural(lastFix.unchanged_blocks.length, ['блоке', 'блоках', 'блоках'])} — такие
+                    замечания отмечены ниже.
+                  </p>
+                )}
+              </div>
+            </div>
+          </Card>
+        )}
+
         {!report ? (
           <Card title="Аудит ещё не запускался" subtitle="Проверка не тратит модель — это быстрый разбор файлов">
             <div className="flex flex-wrap items-center gap-3">
@@ -286,6 +341,8 @@ export default function QualityTab({
                     group={group}
                     checked={selected.has(group.key)}
                     onToggle={() => toggle(group.key)}
+                    fixedBefore={residual.has(group.key)}
+                    unchanged={unchanged.has(group.key)}
                   />
                 ))}
               </div>
@@ -403,10 +460,14 @@ function FindingRow({
   group,
   checked,
   onToggle,
+  fixedBefore,
+  unchanged,
 }: {
   group: Group
   checked: boolean
   onToggle: () => void
+  fixedBefore?: boolean
+  unchanged?: boolean
 }) {
   const first = group.findings[0]
   const error = group.severity === 'error'
@@ -448,6 +509,18 @@ function FindingRow({
               {item}
             </span>
           ))}
+          {fixedBefore && (
+            <span
+              className={cx(
+                'rounded-md border px-1.5 py-0.5 text-[10px]',
+                unchanged
+                  ? 'border-amber-400/25 bg-amber-400/[0.08] text-amber-200/80'
+                  : 'border-rose-400/20 bg-rose-400/[0.06] text-rose-300/80',
+              )}
+            >
+              {unchanged ? 'модель вернула тот же текст' : 'осталось после правки'}
+            </span>
+          )}
           {group.findings.length > 1 && (
             <span className="text-[10px] text-slate-600">{group.findings.length} замечания</span>
           )}

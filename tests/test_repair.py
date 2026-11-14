@@ -178,6 +178,8 @@ def test_fix_retranslates_only_invalidated_block(tmp_path, monkeypatch):
     ]
     assert records[-1]["translated"] == 1
     assert records[-1]["cached"] == 1
+    assert records[-1]["changed"] == 1
+    assert records[-1]["unchanged_blocks"] == []
 
 
 def test_fix_refuses_empty_memory(tmp_path, monkeypatch):

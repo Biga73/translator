@@ -10,15 +10,18 @@ the file is the state.
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
-from ebooklib import ITEM_IMAGE, epub
+from bs4 import XMLParsedAsHTMLWarning
+from ebooklib import ITEM_COVER, ITEM_DOCUMENT, ITEM_IMAGE, epub
 
 from ..config import PROJECT_ROOT, load_config, resolve_path
 from ..documents.epub import EpubDocument
@@ -26,7 +29,7 @@ from ..memory.analyzer import default_memory_path, file_sha256
 from ..quality.runlog import fix_issues_log_path, fixes_log_path, load_json, run_log_path
 from ..tm.store import TranslationMemory
 
-warnings.filterwarnings("ignore")
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 DATA = PROJECT_ROOT / "data"
 STUDIO_DIR = DATA / "studio"
@@ -264,6 +267,9 @@ def _mtime_iso(path: Path) -> str | None:
 def status_of(entry: BookEntry) -> str:
     if entry.audit and entry.audit.get("errors", 0) > 0:
         return "attention"
+    stats = (entry.run or {}).get("stats") or {}
+    if int(stats.get("failed") or 0) > 0:
+        return "attention"
     if entry.output:
         return "translated"
     if entry.run:
@@ -406,6 +412,13 @@ def audit_report(identifier: str) -> dict[str, Any] | None:
     return load_json(DATA / "audit" / f"{Path(entry.path).stem}.json") or None
 
 
+def last_fix(identifier: str) -> dict[str, Any] | None:
+    entry = resolve(identifier)
+    if entry is None:
+        return None
+    return load_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json") or None
+
+
 def memory_data(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
@@ -451,6 +464,89 @@ def glossary_data() -> dict[str, Any]:
 
 
 # -------------------------------------------------------------------- cover
+def _images_in_page(book, page) -> list:
+    try:
+        markup = page.get_content().decode("utf-8", "replace")
+    except Exception:
+        return []
+    base = posixpath.dirname(page.get_name() or "")
+    found = []
+    for ref in re.findall(r"""(?:src|xlink:href|href)\s*=\s*["']([^"']+)["']""", markup, re.I):
+        path = unquote(urlsplit(ref).path)
+        if not path:
+            continue
+        name = posixpath.normpath(posixpath.join(base, path)).lstrip("/")
+        item = book.get_item_with_href(name)
+        # ebooklib parses EPUB3 cover images into a separate EpubCover item
+        # (ITEM_COVER), so they never appear in get_items_of_type(ITEM_IMAGE).
+        if item is not None and item.get_type() in {ITEM_IMAGE, ITEM_COVER}:
+            found.append(item)
+    return found
+
+
+def _cover_items(book):
+    """Yield cover image candidates, best first.
+
+    EPUB2 stores the pointer in ``<meta name="cover">``, EPUB3 marks the
+    manifest item with ``properties="cover-image"``, and many retail files do
+    neither — the only pointer is a guide/spine page whose ``<img>`` is the
+    cover. Image file names are not reliable: ``author.jpg`` may sit next to
+    the actual ``9781250413918.jpg`` cover.
+    """
+    seen: set[int] = set()
+
+    def fresh(item) -> bool:
+        if item is None or id(item) in seen:
+            return False
+        seen.add(id(item))
+        return True
+
+    try:
+        for value, _attrs in book.get_metadata("OPF", "cover"):
+            item = book.get_item_with_id(str(value))
+            if fresh(item):
+                yield item
+    except Exception:
+        pass
+
+    images = list(book.get_items_of_type(ITEM_COVER)) + list(book.get_items_of_type(ITEM_IMAGE))
+    for item in images:
+        if "cover-image" in (getattr(item, "properties", None) or []) and fresh(item):
+            yield item
+
+    cover_pages = []
+    for ref in getattr(book, "guide", None) or []:
+        if str(ref.get("type", "")).lower() == "cover":
+            page = book.get_item_with_href(str(ref.get("href", "")))
+            if page is not None:
+                cover_pages.append(page)
+    for page in cover_pages:
+        for item in _images_in_page(book, page):
+            if fresh(item):
+                yield item
+
+    for item in images:
+        if "cover" in (item.get_name() or "").lower() and fresh(item):
+            yield item
+
+    for item_id, _linear in getattr(book, "spine", None) or []:
+        page = book.get_item_with_id(item_id)
+        if page is None or page.get_type() != ITEM_DOCUMENT:
+            continue
+        try:
+            markup = page.get_content().decode("utf-8", "replace").lower()
+        except Exception:
+            continue
+        if 'epub:type="cover"' not in markup and "epub:type='cover'" not in markup:
+            continue
+        for item in _images_in_page(book, page):
+            if fresh(item):
+                yield item
+
+    if len(images) == 1 and fresh(images[0]):
+        yield images[0]
+
+
 def cover_path(identifier: str) -> Path | None:
     entry = resolve(identifier)
     if entry is None:
@@ -463,19 +559,7 @@ def cover_path(identifier: str) -> Path | None:
         book = epub.read_epub(str(source))
     except Exception:
         return None
-    candidates = []
-    try:
-        for value, _attrs in book.get_metadata("OPF", "cover"):
-            item = book.get_item_with_id(str(value))
-            if item is not None:
-                candidates.append(item)
-    except Exception:
-        pass
-    for item in book.get_items_of_type(ITEM_IMAGE):
-        name = (item.get_name() or "").lower()
-        if "cover" in name:
-            candidates.append(item)
-    for item in candidates:
+    for item in _cover_items(book):
         try:
             content = item.get_content()
         except Exception:

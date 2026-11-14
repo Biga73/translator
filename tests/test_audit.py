@@ -74,6 +74,67 @@ def test_missing_number_is_an_error(tmp_path):
     assert "1939" in finding.detail
 
 
+def test_thousands_separators_do_not_count_as_lost_numbers(tmp_path):
+    report = audit(
+        tmp_path,
+        [
+            "The map was 1:24,000 scale and the reportable limit was $10,000.",
+            "He kept the sum of $220,000 after the last transfers.",
+        ],
+        [
+            "Карта была масштаба 1:24 000, а предел для отчёта — 10 000 долларов.",
+            "После последних переводов он оставил себе 220 000 долларов.",
+        ],
+    )
+    assert "числа" not in kinds(report)
+    assert report.errors == []
+
+
+def test_number_inside_latin_term_is_not_required(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Wild 3D art hung on the walls of the room."],
+        ["На стенах комнаты висели необычные трёхмерные картины."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_decade_suffix_is_not_a_lost_number(tmp_path):
+    report = audit(
+        tmp_path,
+        ["He was buried alive in the 1930s and found again in the 1960s."],
+        ["Его похоронили заживо в 1930-х годах и снова нашли в 1960-х."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_number_in_hyphenated_term_is_not_required(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Four carbon-14 runs show this sample is two thousand years old."],
+        ["Четыре анализа по методу радиоуглеродного датирования показывают возраст в две тысячи лет."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_slash_date_pair_is_not_a_lost_number(tmp_path):
+    report = audit(
+        tmp_path,
+        ["The 9/11 attacks changed the country forever."],
+        ["Атаки 11 сентября навсегда изменили страну."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_number_written_as_word_counts_as_translated(tmp_path):
+    report = audit(
+        tmp_path,
+        ["A half dozen of his books reached the #1 position on the list."],
+        ["Полдюжины его книг достигли первой строчки в списке."],
+    )
+    assert "числа" not in kinds(report)
+
+
 def test_structure_mismatch_is_an_error(tmp_path):
     report = audit(
         tmp_path,

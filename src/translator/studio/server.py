@@ -197,6 +197,7 @@ def book_detail(book_id: str):
         memory_payload["source_changed"] = summary.get("source_changed", False)
         memory_payload["file_time"] = summary.get("file_time")
     payload["memory"] = memory_payload
+    payload["last_fix"] = library.last_fix(book_id)
     payload["issues_file"] = library.issues_file(book_id)
     payload["output"] = {
         "path": entry.output,

@@ -14,6 +14,7 @@ from translator.memory.book import (
     Term,
     load_memory,
     memory_from_dict,
+    merge_memory,
     save_memory,
 )
 from translator.pipeline.runner import translate_chapters
@@ -64,6 +65,65 @@ def test_prompt_block_is_capped():
     block = memory.prompt_block(text, max_chars=300)
     assert len(block) <= 320
     assert block.endswith("…[truncated]")
+
+
+def test_prompt_block_keeps_style_when_terms_do_not_fit():
+    memory = BookMemory(
+        style=["Past tense, dry tone."],
+        dialogue=["Use dashes."],
+        terms=[
+            Term(original=f"Term{i}", translation="Очень длинный перевод термина")
+            for i in range(200)
+        ],
+    )
+    text = " ".join(f"Term{i}" for i in range(200))
+    block = memory.prompt_block(text, max_chars=250)
+    assert "Style: Past tense, dry tone." in block
+    assert "Dialogue: Use dashes." in block
+    assert block.endswith("…[truncated]")
+    assert len(block) <= 270
+
+
+def test_merge_memory_keeps_manual_edits():
+    existing = BookMemory(
+        sha256="abc",
+        characters=[
+            Character(
+                name="Ann",
+                translation="Энн",
+                speech="gruff",
+                aliases=["Annie"],
+                description="Ручное описание",
+            )
+        ],
+        terms=[Term(original="Light", translation="Свет ручной", notes="ручная заметка")],
+        style=["Manual rule."],
+        dialogue=["Manual dialogue."],
+        chapter_summaries=["old summary"],
+    )
+    fresh = BookMemory(
+        sha256="abc",
+        characters=[Character(name="ann", translation="Анна"), Character(name="Bob", translation="Боб")],
+        terms=[Term(original="light", translation="Свет"), Term(original="Dark", translation="Тьма")],
+        style=["Fresh rule.", "Manual rule."],
+        dialogue=[],
+        chapter_summaries=["new summary"],
+    )
+    merged = merge_memory(existing, fresh)
+
+    ann = next(character for character in merged.characters if character.name.casefold() == "ann")
+    assert ann.translation == "Энн"
+    assert ann.speech == "gruff"
+    assert ann.aliases == ["Annie"]
+    assert ann.description == "Ручное описание"
+    assert any(character.name == "Bob" for character in merged.characters)
+
+    assert [term.original for term in merged.terms] == ["Light", "Dark"]
+    assert merged.terms[0].translation == "Свет ручной"
+    assert merged.terms[0].notes == "ручная заметка"
+    assert merged.style == ["Manual rule.", "Fresh rule."]
+    assert merged.dialogue == ["Manual dialogue."]
+    assert merged.chapter_summaries == ["new summary"]
 
 
 def test_memory_roundtrip(tmp_path):

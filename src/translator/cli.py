@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
+import zipfile
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+
+import yaml
+from ebooklib.exceptions import EpubException
 
 from .config import PROJECT_ROOT, Config, load_config, resolve_path
 from .documents.epub import EpubDocument
@@ -21,7 +26,7 @@ from .memory.analyzer import (
     default_memory_path,
     file_sha256,
 )
-from .memory.book import load_memory, save_memory
+from .memory.book import load_memory, merge_memory, save_memory
 from .memory.glossary import BATCH_SIZE, GLOSSARY_NUM_CTX, build_glossary
 from .memory.index import book_stats, index_book, load_candidates, save_candidates
 from .pipeline.runner import Stats, translate_chapters
@@ -470,6 +475,16 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         budget=budget,
     )
     output = Path(args.out) if args.out else default_memory_path(document.path)
+    previous = load_memory(output) if output.exists() else None
+    if previous is not None and previous.sha256 and previous.sha256 != memory.sha256:
+        print(
+            f"Внимание: {output.name} собран для другого файла — правки не переношу.",
+            file=sys.stderr,
+        )
+        previous = None
+    if previous is not None:
+        memory = merge_memory(previous, memory)
+        print(f"Сохранены ручные правки из {output.name}")
     save_memory(memory, output)
     print(
         f"Готово: {output} "
@@ -613,6 +628,12 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         else PROJECT_ROOT / "data" / "glossary" / f"{document.path.stem}.glossary.partial.json"
     )
     existing = load_memory(output) if output.exists() else None
+    if existing is not None and existing.sha256 and existing.sha256 != sha:
+        print(
+            f"Внимание: {output.name} собран для другого файла — правки не переношу.",
+            file=sys.stderr,
+        )
+        existing = None
 
     print(f"Классификация моделью {model} (батч {args.batch_size})…")
     result = build_glossary(
@@ -631,11 +652,8 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         log=print,
     )
     if existing:
-        result.memory.style = existing.style or result.memory.style
-        result.memory.dialogue = existing.dialogue or result.memory.dialogue
-        result.memory.chapter_summaries = (
-            existing.chapter_summaries or result.memory.chapter_summaries
-        )
+        result.memory = merge_memory(existing, result.memory)
+        print(f"Сохранены ручные правки из {output.name}")
 
     save_memory(result.memory, output)
     print()
@@ -818,6 +836,16 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         print("dry-run: память переводов не менялась")
         return 0
 
+    def block_text(chapter: int, block: int) -> str:
+        # Chapter.texts() хранит исходные шаблоны; после apply читаем сам узел.
+        element = base.chapters[chapter].elements[block]
+        return " ".join(element.get_text(" ", strip=True).split())
+
+    before_texts = {
+        (target.chapter, target.block): block_text(target.chapter, target.block)
+        for target in targets
+    }
+
     tm_path = resolve_path(args.db or run.get("tm") or cfg.tm_path)
     tm = TranslationMemory(tm_path, model=cfg.model)
     print(f"Память переводов: {tm_path} (записей: {tm.count()})")
@@ -888,6 +916,16 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     base.save(output)
     _report(stats, output, dry_run=False)
 
+    unchanged_blocks = sorted(
+        [chapter, block]
+        for (chapter, block), text in before_texts.items()
+        if block_text(chapter, block) == text
+    )
+    if unchanged_blocks:
+        print(
+            f"Модель вернула прежний текст в {len(unchanged_blocks)} "
+            f"из {len(before_texts)} блоков"
+        )
     record = {
         "time": now_iso(),
         "started": started,
@@ -902,6 +940,8 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         "failed": stats.failed,
         "seconds": round(stats.seconds, 1),
         "issues": len(stats.issues),
+        "changed": len(before_texts) - len(unchanged_blocks),
+        "unchanged_blocks": unchanged_blocks,
     }
     fixes_path = append_jsonl(fixes_log_path(source), record)
     print(f"Журнал правок: {fixes_path}")
@@ -958,7 +998,15 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_check(args)
         if args.command == "models":
             return _cmd_models(args)
-    except (OllamaError, FileNotFoundError, ValueError) as exc:
+    except (
+        OllamaError,
+        EpubException,
+        zipfile.BadZipFile,
+        OSError,
+        sqlite3.Error,
+        yaml.YAMLError,
+        ValueError,
+    ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
     parser.print_help()

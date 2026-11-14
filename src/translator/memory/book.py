@@ -49,40 +49,60 @@ class BookMemory:
         return not (self.characters or self.terms or self.style or self.dialogue)
 
     def prompt_block(self, text: str, max_chars: int = 2000) -> str:
-        lines = ["BOOK MEMORY (must be followed exactly):"]
-
         terms = [term for term in self.terms if _mentioned(term.original, text)]
-        if terms:
-            lines.append("Terms:")
-            lines.extend(
+        characters = [character for character in self.characters if _character_mentioned(character, text)]
+        if not (terms or characters or self.style or self.dialogue):
+            return ""
+
+        header = "BOOK MEMORY (must be followed exactly):"
+        lines = [header]
+        budget = max_chars - len(header) - 1
+        truncated = False
+
+        def add_section(title: str, entries: list[str]) -> None:
+            nonlocal budget, truncated
+            if not entries:
+                return
+            kept = []
+            for line in ([title, *entries] if title else entries):
+                cost = len(line) + 1
+                if cost > budget:
+                    truncated = True
+                    break
+                kept.append(line)
+                budget -= cost
+            if len(kept) > (1 if title else 0):
+                lines.extend(kept)
+
+        # Стиль и диалог идут первыми: это короткие общие правила, которые
+        # чаще всего терялись при обрезке длинных списков терминов.
+        add_section("", [f"Style: {'; '.join(self.style)}"] if self.style else [])
+        add_section("", [f"Dialogue: {'; '.join(self.dialogue)}"] if self.dialogue else [])
+        add_section(
+            "Terms:",
+            [
                 f"- {term.original} → {term.translation}" + (f" ({term.notes})" if term.notes else "")
                 for term in terms
-            )
+            ],
+        )
+        character_lines = []
+        for character in characters:
+            details = [part for part in (character.gender, character.speech) if part]
+            line = f"- {character.name}"
+            if character.aliases:
+                line += f" [aliases: {', '.join(character.aliases)}]"
+            if character.translation:
+                line += f" → {character.translation}"
+            if details:
+                line += f" ({'; '.join(details)})"
+            character_lines.append(line)
+        add_section("Characters:", character_lines)
 
-        characters = [character for character in self.characters if _character_mentioned(character, text)]
-        if characters:
-            lines.append("Characters:")
-            for character in characters:
-                details = [part for part in (character.gender, character.speech) if part]
-                line = f"- {character.name}"
-                if character.aliases:
-                    line += f" [aliases: {', '.join(character.aliases)}]"
-                if character.translation:
-                    line += f" → {character.translation}"
-                if details:
-                    line += f" ({'; '.join(details)})"
-                lines.append(line)
-
-        if self.style:
-            lines.append("Style: " + "; ".join(self.style))
-        if self.dialogue:
-            lines.append("Dialogue: " + "; ".join(self.dialogue))
-
-        block = "\n".join(lines)
         if len(lines) == 1:
             return ""
-        if len(block) > max_chars:
-            block = block[:max_chars] + "\n…[truncated]"
+        block = "\n".join(lines)
+        if truncated:
+            block += "\n…[truncated]"
         return block
 
     def to_dict(self) -> dict:
@@ -158,6 +178,75 @@ def memory_from_dict(data: dict) -> BookMemory:
         dialogue=strings("dialogue"),
         chapter_summaries=strings("chapter_summaries"),
     )
+
+
+def _union_strings(primary: list[str], secondary: list[str]) -> list[str]:
+    result: list[str] = []
+    known: set[str] = set()
+    for item in [*primary, *secondary]:
+        key = item.casefold()
+        if key not in known:
+            result.append(item)
+            known.add(key)
+    return result
+
+
+def merge_memory(existing: BookMemory, fresh: BookMemory) -> BookMemory:
+    """Свежий анализ книги с сохранением ручных правок из прошлого файла."""
+    merged = BookMemory(
+        source=fresh.source or existing.source,
+        sha256=fresh.sha256 or existing.sha256,
+        model=fresh.model or existing.model,
+        created_at=fresh.created_at or existing.created_at,
+        style=_union_strings(existing.style, fresh.style),
+        dialogue=_union_strings(existing.dialogue, fresh.dialogue),
+        chapter_summaries=fresh.chapter_summaries or existing.chapter_summaries,
+    )
+
+    old_characters = {character.name.casefold(): character for character in existing.characters}
+    seen: set[str] = set()
+    for character in fresh.characters:
+        key = character.name.casefold()
+        seen.add(key)
+        old = old_characters.get(key)
+        if old is None:
+            merged.characters.append(character)
+            continue
+        merged.characters.append(
+            Character(
+                name=old.name,
+                translation=old.translation or character.translation,
+                gender=old.gender or character.gender,
+                speech=old.speech or character.speech,
+                aliases=_union_strings(old.aliases, character.aliases),
+                description=old.description or character.description,
+                count=character.count or old.count,
+            )
+        )
+    merged.characters.extend(
+        character for character in existing.characters if character.name.casefold() not in seen
+    )
+
+    old_terms = {term.original.casefold(): term for term in existing.terms}
+    seen = set()
+    for term in fresh.terms:
+        key = term.original.casefold()
+        seen.add(key)
+        old = old_terms.get(key)
+        if old is None:
+            merged.terms.append(term)
+            continue
+        merged.terms.append(
+            Term(
+                original=old.original,
+                translation=old.translation or term.translation,
+                notes=old.notes or term.notes,
+                kind=old.kind or term.kind,
+                count=term.count or old.count,
+            )
+        )
+    merged.terms.extend(term for term in existing.terms if term.original.casefold() not in seen)
+    return merged
 
 
 def load_memory(path: str | Path) -> BookMemory | None:

@@ -172,12 +172,25 @@ export type ChapterInfo = {
   translated: number
 }
 
+export type LastFix = {
+  time: string
+  keys: string[]
+  findings: number
+  blocks: number
+  translated: number | null
+  changed: number | null
+  unchanged_blocks: [number, number][]
+  before: { errors: number; warnings: number }
+  after: { errors: number; warnings: number }
+}
+
 export type BookDetail = {
   book: Book
   chapters: ChapterInfo[]
   totals: { chapters: number; blocks: number; translated: number }
   audit: AuditReport | null
   memory: MemoryData | null
+  last_fix: LastFix | null
   issues_file: string | null
   output: { path: string | null; size: number; time: number | null }
   job: Job | null

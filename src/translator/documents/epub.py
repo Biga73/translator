@@ -28,6 +28,8 @@ BLOCK_TAGS = (
     "figcaption",
 )
 
+OPAQUE_TAGS = ("pre", "code", "kbd", "samp")
+
 
 def _clean(text: str) -> str:
     return " ".join(text.split())
@@ -72,6 +74,9 @@ class EpubDocument:
                 continue
             soup = BeautifulSoup(item.get_content(), "lxml")
             elements = [element for element in soup.find_all(BLOCK_TAGS) if not element.find(BLOCK_TAGS)]
+            # Код и листинги переводить нельзя: модель ломает отступы и символы.
+            # Такой абзац целиком пропускаем, чтобы он остался в книге как есть.
+            elements = [element for element in elements if not element.find(OPAQUE_TAGS)]
             elements = [element for element in elements if element.get_text(strip=True)]
             if not elements:
                 continue

@@ -7,6 +7,7 @@ VRAM. Audit and repair still go through the same queue for predictable logs.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from ..pipeline.runner import Stats, translate_chapters
 from ..quality.audit import audit_books
 from ..quality.runlog import (
     IssueLog,
+    fixes_log_path,
     issues_log_path,
     now_iso,
     reports_dir,
@@ -236,6 +238,22 @@ def _audit_path(entry: BookEntry) -> Path:
     return DATA / "audit" / f"{Path(entry.path).stem}.json"
 
 
+def _last_jsonl(path: Path) -> dict[str, Any]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
 def _audit(job: Job, entry: BookEntry, chapters: int | None = None) -> dict[str, Any]:
     output_path = Path(entry.output) if entry.output else _output_path(entry, entry.target_lang)
     if not output_path.exists():
@@ -299,6 +317,10 @@ def _run_cli(job: Job, args: list[str]) -> int:
         job.emit(line.rstrip())
         if job.cancel.is_set():
             process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
             job.emit("Процесс остановлен, контрольная точка сохранена")
             break
     code = process.wait()
@@ -458,6 +480,11 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         f"{stats.seconds:.0f} c, {stats.tokens_per_second:.1f} tok/s"
     )
     job.update(done=stats.segments, total=stats.segments, eta=0)
+    if stats.failed:
+        job.emit(
+            f"Внимание: {stats.failed} блоков не переведены — в книге остался исходный "
+            "текст, повторный запуск попробует их снова"
+        )
 
     audit = None
     if auto_audit:
@@ -469,6 +496,12 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     job.result = {
         "output": str(output),
         "stats": _stats_dict(stats),
+        "failed": stats.failed,
+        "warning": (
+            f"{stats.failed} блоков не переведены — в книге остался исходный текст"
+            if stats.failed
+            else None
+        ),
         "audit": (audit or {}).get("summary"),
     }
 
@@ -505,6 +538,10 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     if not selected:
         raise ValueError("Нет замечаний для исправления")
     blocks = {(finding.get("chapter"), finding.get("block")) for finding in selected}
+    before = {
+        "errors": int(report.get("errors") or 0),
+        "warnings": int(report.get("warnings") or 0),
+    }
     job.emit(f"К исправлению: {len(blocks)} блоков ({len(selected)} замечаний)")
     STUDIO_DIR.mkdir(parents=True, exist_ok=True)
     selected_path = STUDIO_DIR / f"{Path(entry.path).stem}.selected.json"
@@ -556,7 +593,27 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     job.emit("Проверяю результат после правки")
     try:
         result = _audit(job, entry)
-        job.result = {"audit": result.get("summary")}
+        after = result.get("summary") or {}
+        record = _last_jsonl(fixes_log_path(entry.path))
+        last_fix = {
+            "time": now_iso(),
+            "keys": sorted(keys)
+            or sorted(
+                f"{finding.get('chapter')}:{finding.get('block')}" for finding in selected
+            ),
+            "findings": len(selected),
+            "blocks": len(blocks),
+            "translated": record.get("translated"),
+            "changed": record.get("changed"),
+            "unchanged_blocks": record.get("unchanged_blocks") or [],
+            "before": before,
+            "after": {
+                "errors": int(after.get("errors") or 0),
+                "warnings": int(after.get("warnings") or 0),
+            },
+        }
+        write_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json", last_fix)
+        job.result = {"audit": after, "last_fix": last_fix}
     except Exception as exc:  # noqa: BLE001
         job.emit(f"Внимание: повторный аудит не выполнен: {exc}")
         job.result = {"audit": None}

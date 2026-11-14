@@ -103,7 +103,18 @@ export default function BookPage({
     if (finished.status === 'done') {
       if (finished.kind === 'translate') notify('ok', 'Перевод завершён — файл сохранён')
       if (finished.kind === 'audit') notify('ok', 'Аудит завершён')
-      if (finished.kind === 'fix') notify('ok', 'Точечная правка завершена')
+      if (finished.kind === 'fix') {
+        const lastFix = finished.result?.last_fix as
+          | { before: { errors: number }; after: { errors: number }; changed: number | null; blocks: number }
+          | undefined
+        notify(
+          'ok',
+          lastFix
+            ? `Правка завершена: ошибок ${lastFix.before.errors} → ${lastFix.after.errors}` +
+              (lastFix.changed != null ? `, изменилось ${lastFix.changed} из ${lastFix.blocks} блоков` : '')
+            : 'Точечная правка завершена',
+        )
+      }
       if (finished.kind === 'memory') notify('ok', 'Память книги обновлена')
     }
     if (finished.status === 'error') notify('err', finished.error || 'Задача завершилась ошибкой')

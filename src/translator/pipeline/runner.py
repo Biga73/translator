@@ -15,6 +15,7 @@ from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
 from ..tm.store import TranslationMemory
+from .validate import translation_problem
 
 
 @dataclass
@@ -138,6 +139,7 @@ def translate_chapters(
                 Issue(first.chapter, first.block, f"ошибка модели: {exc}"),
             )
 
+        fallback_failed: set[int] = set()
         if parsed is None:
             stats.fallbacks += len(indices)
             parsed = []
@@ -154,6 +156,7 @@ def translate_chapters(
                     parsed.append(single.text.strip())
                 except OllamaError as exc:
                     parsed.append(segment.text)
+                    fallback_failed.add(index)
                     stats.failed += 1
                     _add_issue(
                         stats,
@@ -163,6 +166,12 @@ def translate_chapters(
 
         for index, translation in zip(indices, parsed):
             segment = segments[index]
+            if index in fallback_failed:
+                # Ответа нет: исходник остаётся в EPUB, чтобы не потерять абзац,
+                # но в TM он не попадает — иначе повторный запуск навсегда
+                # закэширует английский текст как готовый перевод.
+                targets[index] = segment.text
+                continue
             if segment.template is not None and not segment.template.is_valid(translation):
                 _add_issue(
                     stats,
@@ -170,6 +179,12 @@ def translate_chapters(
                     Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
                 )
                 translation = strip_tokens(translation)
+            problem = translation_problem(segment.text, translation)
+            if problem:
+                targets[index] = segment.text
+                stats.failed += 1
+                _add_issue(stats, on_issue, Issue(segment.chapter, segment.block, problem))
+                continue
             targets[index] = translation
             stats.translated += 1
             if tm:
