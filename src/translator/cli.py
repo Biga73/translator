@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import zipfile
@@ -13,11 +14,12 @@ import yaml
 from ebooklib.exceptions import EpubException
 
 from .config import PROJECT_ROOT, Config, load_config, resolve_path
-from .documents.epub import EpubDocument
+from .documents.loader import load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
-from .glossary.loader import load_glossary
+from .glossary.loader import default_glossary_path, load_glossary
 from .llm.client import OllamaClient, OllamaError
+from .llm.prompts import ensure_lang
 from .memory.analyzer import (
     MATERIAL_BUDGET,
     MEMORY_NUM_CTX,
@@ -50,16 +52,16 @@ from .tm.store import TranslationMemory
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="translator",
-        description="Локальный переводчик EPUB на Ollama",
+        description="Локальный переводчик книг (EPUB/DOCX) на Ollama",
     )
     parser.add_argument("--config", help="путь к YAML-конфигу (по умолчанию configs/default.yaml)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    translate = sub.add_parser("translate", help="перевести EPUB")
-    translate.add_argument("input", help="путь к исходному EPUB")
+    translate = sub.add_parser("translate", help="перевести книгу (EPUB/DOCX)")
+    translate.add_argument("input", help="путь к исходному EPUB или DOCX")
     translate.add_argument("--out", help="путь к результату")
-    translate.add_argument("--from", dest="source_lang", help="язык источника (en)")
-    translate.add_argument("--to", dest="target_lang", help="язык перевода (ru)")
+    translate.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
+    translate.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
     translate.add_argument("--model", help="модель Ollama")
     translate.add_argument("--db", help="путь к SQLite-памяти переводов")
     translate.add_argument("--glossary", help="путь к YAML-глоссарию")
@@ -72,6 +74,11 @@ def _build_parser() -> argparse.ArgumentParser:
     translate.add_argument("--limit-chapters", type=int, help="перевести только первые N глав")
     translate.add_argument("--dry-run", action="store_true", help="только извлечь и посчитать, без LLM")
     translate.add_argument("--no-tm", action="store_true", help="не использовать память переводов")
+    translate.add_argument(
+        "--no-auto-fix",
+        action="store_true",
+        help="не исправлять ошибки аудита после перевода",
+    )
     translate.add_argument(
         "--no-think", action="store_true", help="отключить рассуждения модели (think: false)"
     )
@@ -91,10 +98,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     memory = sub.add_parser("memory", help="построить Book Memory (имена, термины, стиль)")
-    memory.add_argument("input", help="путь к исходному EPUB")
+    memory.add_argument("input", help="путь к исходному EPUB или DOCX")
     memory.add_argument("--out", help="куда сохранить YAML (по умолчанию data/memory/<имя>.yaml)")
-    memory.add_argument("--from", dest="source_lang", help="язык источника (en)")
-    memory.add_argument("--to", dest="target_lang", help="язык перевода (ru)")
+    memory.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
+    memory.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
     memory.add_argument("--model", help="модель Ollama")
     memory.add_argument("--limit-chapters", type=int, help="анализировать только первые N глав")
     memory.add_argument("--budget", type=int, help="символов выжимки на всю книгу")
@@ -104,7 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     index = sub.add_parser("index", help="найти кандидатов в глоссарий по всему тексту (без LLM)")
-    index.add_argument("input", help="путь к исходному EPUB")
+    index.add_argument("input", help="путь к исходному EPUB или DOCX")
     index.add_argument("--out", help="JSON с кандидатами (по умолчанию data/glossary)")
     index.add_argument("--min-count", type=int, default=2, help="минимальная частота (2)")
     index.add_argument(
@@ -122,7 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     glossary = sub.add_parser(
         "glossary", help="собрать глоссарий по всей книге: индекс + LLM, без ручных правок"
     )
-    glossary.add_argument("input", help="путь к исходному EPUB")
+    glossary.add_argument("input", help="путь к исходному EPUB или DOCX")
     glossary.add_argument(
         "--out", help="YAML памяти книги (по умолчанию data/memory/<имя>.yaml)"
     )
@@ -131,8 +138,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         help="файл контрольной точки (по умолчанию data/glossary/<имя>.partial.json)",
     )
-    glossary.add_argument("--from", dest="source_lang", help="язык источника (en)")
-    glossary.add_argument("--to", dest="target_lang", help="язык перевода (ru)")
+    glossary.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
+    glossary.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
     glossary.add_argument(
         "--model", help="модель классификации (по умолчанию glossary_model из конфига)"
     )
@@ -152,10 +159,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     audit = sub.add_parser(
-        "audit", help="проверить готовый EPUB: блоки, пустоты, числа, глоссарий"
+        "audit", help="проверить готовый перевод: блоки, пустоты, числа, глоссарий"
     )
-    audit.add_argument("source", help="исходный EPUB")
-    audit.add_argument("output", help="переведённый EPUB")
+    audit.add_argument("source", help="исходная книга (EPUB/DOCX)")
+    audit.add_argument("output", help="переведённая книга (EPUB/DOCX)")
     audit.add_argument("--memory", help="YAML памяти книги (по умолчанию data/memory)")
     audit.add_argument("--chapters", type=int, help="проверить только первые N глав")
     audit.add_argument("--json", help="сохранить отчёт в JSON")
@@ -168,8 +175,8 @@ def _build_parser() -> argparse.ArgumentParser:
     fix = sub.add_parser(
         "fix", help="перевести заново только проблемные блоки (по отчёту audit)"
     )
-    fix.add_argument("source", help="исходный EPUB")
-    fix.add_argument("--output", help="переведённый EPUB (по умолчанию из журнала прогона)")
+    fix.add_argument("source", help="исходная книга (EPUB/DOCX)")
+    fix.add_argument("--output", help="переведённая книга (по умолчанию из журнала прогона)")
     fix.add_argument(
         "--report", help="JSON отчёта audit (по умолчанию аудит выполняется заново)"
     )
@@ -195,9 +202,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     fix.add_argument("--dry-run", action="store_true", help="показать блоки, не трогать память")
     fix.add_argument(
-        "--force", action="store_true", help="разрешить правку при пустой памяти переводов"
-    )
-    fix.add_argument(
         "--no-think", action="store_true", help="отключить рассуждения модели (think: false)"
     )
     fix.add_argument("--think", action="store_true", help="включить рассуждения модели")
@@ -212,14 +216,30 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
         value = getattr(args, field, None)
         if value is not None:
             setattr(cfg, field, value)
+    cfg.source_lang = ensure_lang(cfg.source_lang, "язык источника")
+    cfg.target_lang = ensure_lang(cfg.target_lang, "язык перевода")
+    if cfg.source_lang == cfg.target_lang:
+        raise ValueError("Язык источника и перевода совпадают")
     return cfg
 
 
-def _resolve_glossary_path(path: str | None) -> str | None:
+def _resolve_glossary_path(
+    path: str | None, source_lang: str = "en", target_lang: str = "ru"
+) -> str | None:
     if path:
         return path
-    default = PROJECT_ROOT / "glossary" / "names.yaml"
-    return str(default) if default.exists() else None
+    default = default_glossary_path(source_lang, target_lang)
+    return str(default) if default else None
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    # Windows не различает регистр, а жёсткие ссылки дают разные пути к одному файлу.
+    if os.path.normcase(str(first.absolute())) == os.path.normcase(str(second.absolute())):
+        return True
+    try:
+        return first.exists() and second.exists() and os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def _stats_dict(stats: Stats) -> dict:
@@ -228,6 +248,7 @@ def _stats_dict(stats: Stats) -> dict:
         "segments": stats.segments,
         "cached": stats.cached,
         "translated": stats.translated,
+        "verbatim": stats.verbatim,
         "fallbacks": stats.fallbacks,
         "failed": stats.failed,
         "seconds": round(stats.seconds, 1),
@@ -247,6 +268,8 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
         f"Из памяти: {stats.cached} | переведено: {stats.translated} | "
         f"fallback: {stats.fallbacks} | ошибок: {stats.failed}"
     )
+    if stats.verbatim:
+        print(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
     if stats.seconds > 0:
         print(
             f"LLM: {stats.seconds:.1f} c, {stats.eval_tokens} токенов, "
@@ -262,14 +285,89 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
             print(f"  ... ещё {len(stats.issues) - 10}")
 
 
+def _auto_fix_after_translate(
+    document,
+    output: Path,
+    memory,
+    cfg: Config,
+    args: argparse.Namespace,
+) -> None:
+    """Аудит свежего перевода и одна точечная правка ошибок.
+
+    Предупреждения остаются на ручной разбор: половина из них — легитимный
+    текст (имена, URL), и автоматический проход только тратил бы модель.
+    """
+    report = audit_books(
+        document.path, output, memory=memory, chapter_limit=args.limit_chapters
+    )
+    report_path = reports_dir() / f"{document.path.stem}.audit.json"
+    write_json(report_path, report.to_dict())
+    print()
+    print(format_audit_report(report, 15))
+    print(f"Отчёт: {report_path}")
+    if not report.errors:
+        print("Ошибок нет — правка не нужна")
+        return
+
+    argv = [
+        "fix",
+        str(document.path),
+        "--output",
+        str(output),
+        "--report",
+        str(report_path),
+        "--severity",
+        "error",
+        "--model",
+        cfg.model,
+    ]
+    if args.limit_chapters:
+        argv += ["--chapters", str(args.limit_chapters)]
+    if args.config:
+        argv = ["--config", str(args.config), *argv]
+    print()
+    print(f"Автоисправление: ошибок {len(report.errors)}")
+    try:
+        code = _cmd_fix(_build_parser().parse_args(argv))
+    except Exception as exc:  # noqa: BLE001 - перевод уже сохранён
+        print(f"Автоисправление не выполнено: {exc}", file=sys.stderr)
+        return
+    if code != 0:
+        print(
+            "Автоисправление не выполнено — книга сохранена как есть",
+            file=sys.stderr,
+        )
+        return
+    after = audit_books(
+        document.path, output, memory=memory, chapter_limit=args.limit_chapters
+    )
+    write_json(report_path, after.to_dict())
+    print(
+        f"После автоисправления: ошибок {len(after.errors)}, "
+        f"предупреждений {len(after.warnings)}"
+    )
+    for finding in after.errors[:10]:
+        print(f"  {finding.format()}")
+    if len(after.errors) > 10:
+        print(f"  … ещё {len(after.errors) - 10}")
+
+
 def _cmd_translate(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
-    document = EpubDocument(args.input)
+    document = load_document(args.input)
     if not document.chapters:
-        print("Ошибка: в EPUB не найдено текстовых глав", file=sys.stderr)
+        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
-    print(f"EPUB: {document.path.name}, глав с текстом: {len(document.chapters)}")
+    print(f"Книга: {document.path.name}, глав с текстом: {len(document.chapters)}")
+
+    output = Path(args.out) if args.out else output_path(document.path, cfg.target_lang)
+    if _same_file(output, document.path):
+        print(
+            f"Ошибка: файл результата совпадает с исходником: {output}",
+            file=sys.stderr,
+        )
+        return 1
 
     selected = document.chapters[: args.limit_chapters] if args.limit_chapters else document.chapters
     tm = None
@@ -279,7 +377,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         tm = TranslationMemory(tm_path, model=cfg.model)
         print(f"Память переводов: {tm_path} (записей: {tm.count()})")
 
-    glossary_path = _resolve_glossary_path(args.glossary)
+    glossary_path = _resolve_glossary_path(args.glossary, cfg.source_lang, cfg.target_lang)
     glossary = load_glossary(glossary_path)
     if glossary:
         print(f"Глоссарий: {glossary_path} (терминов: {len(glossary.terms)}, имён: {len(glossary.keep)})")
@@ -287,7 +385,11 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     memory = None
     memory_path = None
     if not args.no_memory:
-        memory_path = Path(args.memory) if args.memory else default_memory_path(document.path)
+        memory_path = (
+            Path(args.memory)
+            if args.memory
+            else default_memory_path(document.path, cfg.target_lang)
+        )
         if memory_path.exists():
             memory = load_memory(memory_path)
             if memory:
@@ -345,9 +447,6 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     for chapter, translations in zip(selected, chapter_targets):
         chapter.apply(translations)
 
-    output = Path(args.out) if args.out else document.path.with_name(
-        f"{document.path.stem}.{cfg.target_lang}.epub"
-    )
     document.save(output)
     _report(stats, output, dry_run=False)
     run_path = write_json(
@@ -374,6 +473,12 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     print(f"Журнал: {run_path}")
     if tm:
         tm.close()
+    if args.no_auto_fix:
+        return 0
+    if not tm:
+        print("Автоисправление пропущено: память переводов отключена (--no-tm)")
+        return 0
+    _auto_fix_after_translate(document, output, memory, cfg, args)
     return 0
 
 
@@ -428,16 +533,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
 def _cmd_memory(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
-    document = EpubDocument(args.input)
+    document = load_document(args.input)
     if not document.chapters:
-        print("Ошибка: в EPUB не найдено текстовых глав", file=sys.stderr)
+        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
     chapters = document.chapters[: args.limit_chapters] if args.limit_chapters else document.chapters
     budget = args.budget or MATERIAL_BUDGET
     title = document.metadata("title")
     author = document.metadata("creator")
-    print(f"EPUB: {document.path.name}, глав: {len(chapters)}, бюджет выжимки: {budget} символов")
+    print(f"Книга: {document.path.name}, глав: {len(chapters)}, бюджет выжимки: {budget} символов")
 
     if args.dry_run:
         material = build_material(chapters, budget)
@@ -470,11 +575,16 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         author=author,
         client=client,
         target_lang=cfg.target_lang,
+        source_lang=cfg.source_lang,
         source=document.path.name,
         sha256=file_sha256(document.path),
         budget=budget,
     )
-    output = Path(args.out) if args.out else default_memory_path(document.path)
+    output = (
+        Path(args.out)
+        if args.out
+        else default_memory_path(document.path, cfg.target_lang)
+    )
     previous = load_memory(output) if output.exists() else None
     if previous is not None and previous.sha256 and previous.sha256 != memory.sha256:
         print(
@@ -498,9 +608,9 @@ def _cmd_memory(args: argparse.Namespace) -> int:
 
 
 def _cmd_index(args: argparse.Namespace) -> int:
-    document = EpubDocument(args.input)
+    document = load_document(args.input)
     if not document.chapters:
-        print("Ошибка: в EPUB не найдено текстовых глав", file=sys.stderr)
+        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
     chars, words = book_stats(document.chapters)
@@ -511,7 +621,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
         max_lowercase=args.max_lowercase,
     )
     lowercase = sum(1 for candidate in candidates if candidate.kind == "term")
-    print(f"EPUB: {document.path.name} — {chars} символов, {words} слов")
+    print(f"Книга: {document.path.name} — {chars} символов, {words} слов")
     print(
         f"Кандидатов: {len(candidates)} (частых имён: {len(candidates) - lowercase}, "
         f"строчных терминов: {lowercase})"
@@ -548,9 +658,9 @@ def _cmd_index(args: argparse.Namespace) -> int:
 
 def _cmd_glossary(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
-    document = EpubDocument(args.input)
+    document = load_document(args.input)
     if not document.chapters:
-        print("Ошибка: в EPUB не найдено текстовых глав", file=sys.stderr)
+        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
     sha = file_sha256(document.path)
@@ -569,7 +679,7 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         )
         lowercase = sum(1 for candidate in candidates if candidate.kind == "term")
         print(
-            f"EPUB: {document.path.name} — {chars} символов, {words} слов; "
+            f"Книга: {document.path.name} — {chars} символов, {words} слов; "
             f"кандидатов: {len(candidates)} "
             f"(имён: {len(candidates) - lowercase}, строчных терминов: {lowercase})"
         )
@@ -621,11 +731,22 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         )
         return 1
 
-    output = Path(args.out) if args.out else default_memory_path(document.path)
+    output = (
+        Path(args.out)
+        if args.out
+        else default_memory_path(document.path, cfg.target_lang)
+    )
     checkpoint = (
         Path(args.checkpoint)
         if args.checkpoint
-        else PROJECT_ROOT / "data" / "glossary" / f"{document.path.stem}.glossary.partial.json"
+        else PROJECT_ROOT
+        / "data"
+        / "glossary"
+        / (
+            f"{document.path.stem}.glossary.partial.json"
+            if cfg.target_lang == "ru"
+            else f"{document.path.stem}.{cfg.target_lang}.glossary.partial.json"
+        )
     )
     existing = load_memory(output) if output.exists() else None
     if existing is not None and existing.sha256 and existing.sha256 != sha:
@@ -640,6 +761,7 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         candidates,
         client,
         target_lang=cfg.target_lang,
+        source_lang=cfg.source_lang,
         title=document.metadata("title"),
         author=document.metadata("creator"),
         source=document.path.name,
@@ -679,7 +801,15 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     memory = None
     if not args.no_glossary:
-        memory_path = Path(args.memory) if args.memory else default_memory_path(args.source)
+        run = load_json(run_log_path(args.source))
+        target_lang = run.get("target_lang") or load_config(
+            Path(args.config) if args.config else None
+        ).target_lang
+        memory_path = (
+            Path(args.memory)
+            if args.memory
+            else default_memory_path(args.source, target_lang)
+        )
         if memory_path.exists():
             memory = load_memory(memory_path)
             if memory:
@@ -715,9 +845,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_fix(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
     source = Path(args.source)
-    document = EpubDocument(source)
+    document = load_document(source)
     if not document.chapters:
-        print("Ошибка: в EPUB не найдено текстовых глав", file=sys.stderr)
+        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
     run = load_json(run_log_path(source))
@@ -737,15 +867,15 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         think = run["think"]
 
     output = Path(args.output) if args.output else Path(
-        run.get("output") or source.with_name(f"{source.stem}.{cfg.target_lang}.epub")
+        run.get("output") or output_path(source, cfg.target_lang)
     )
     if not output.exists():
         print(f"Ошибка: нет переведённого файла: {output}", file=sys.stderr)
         return 1
-    if output.resolve() == source.resolve():
+    if _same_file(output, source):
         print("Ошибка: файл перевода совпадает с исходником", file=sys.stderr)
         return 1
-    base = EpubDocument(output)
+    base = load_document(output)
     if len(base.chapters) != len(document.chapters):
         print(
             f"Ошибка: число глав в переводе не совпадает: "
@@ -767,7 +897,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         if args.memory
         else Path(run["memory"])
         if run.get("memory")
-        else default_memory_path(document.path)
+        else default_memory_path(document.path, cfg.target_lang)
     )
     memory = None
     if memory_path.exists():
@@ -783,10 +913,12 @@ def _cmd_fix(args: argparse.Namespace) -> int:
 
     if args.glossary is not None:
         glossary_path = args.glossary
-    elif "glossary" in run:
-        glossary_path = run.get("glossary")
     else:
-        glossary_path = _resolve_glossary_path(None)
+        # Прогон без глоссария пишет null; это не повод игнорировать файл,
+        # который появился после перевода.
+        glossary_path = run.get("glossary") or _resolve_glossary_path(
+            None, cfg.source_lang, cfg.target_lang
+        )
     glossary = load_glossary(glossary_path)
     if glossary:
         print(
@@ -851,25 +983,14 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     print(f"Память переводов: {tm_path} (записей: {tm.count()})")
 
     chapters_for_fix = document.chapters[: args.chapters] if args.chapters else document.chapters
-    total_segments = sum(len(chapter.texts()) for chapter in chapters_for_fix)
-    cached_segments = sum(
+    missing = sum(
         1
         for chapter in chapters_for_fix
         for text in chapter.texts()
-        if tm.get(text, cfg.source_lang, cfg.target_lang)
+        if not tm.get(text, cfg.source_lang, cfg.target_lang)
     )
-    if cached_segments < total_segments and not args.force:
-        if cached_segments == 0:
-            print("Ошибка: память переводов пуста — это будет полный перевод.", file=sys.stderr)
-        else:
-            print(
-                f"Ошибка: в памяти {cached_segments} из {total_segments} сегментов — "
-                f"правка переведёт лишнее.",
-                file=sys.stderr,
-            )
-        print("Если это ожидаемо, добавьте --force.", file=sys.stderr)
-        tm.close()
-        return 1
+    if missing:
+        print(f"Вне памяти переводов: {missing} сегментов — они будут переведены заново")
 
     client = OllamaClient(
         base_url=cfg.ollama_url,
@@ -910,9 +1031,19 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         limit_chapters=args.chapters,
         on_issue=issue_log,
     )
-    base_chapters = base.chapters[: args.chapters] if args.chapters else base.chapters
-    for chapter, translations in zip(base_chapters, chapter_targets):
-        chapter.apply(translations)
+    # Меняем только блоки из выбранных замечаний: остальные узлы готовой книги
+    # могли быть поправлены вручную, и перезапись из TM их бы потеряла.
+    selected_blocks = {(target.chapter, target.block) for target in targets}
+    for index, translations in enumerate(chapter_targets):
+        source_chapter = document.chapters[index]
+        base_chapter = base.chapters[index]
+        for block, translated in enumerate(translations):
+            if (index, block) in selected_blocks:
+                # Шаблон из исходника: в base разметка уже могла быть потеряна,
+                # и тамошний шаблон её не восстановит.
+                base_chapter.replace_block(
+                    block, translated, source_chapter.templates[block]
+                )
     base.save(output)
     _report(stats, output, dry_run=False)
 

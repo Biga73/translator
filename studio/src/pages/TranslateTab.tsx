@@ -25,13 +25,17 @@ export type RunOptions = {
   model: string
   chapters: number | null
   think: boolean
+  sourceLang: string
+  targetLang: string
   autoAudit: boolean
+  autoFix: boolean
 }
 
 export default function TranslateTab({
   detail,
   job,
   models,
+  languages,
   online,
   options,
   onOptions,
@@ -43,6 +47,7 @@ export default function TranslateTab({
   detail: BookDetail
   job: Job | null
   models: ModelInfo[]
+  languages: { code: string; name: string }[]
   online: boolean
   options: RunOptions
   onOptions: (options: RunOptions) => void
@@ -117,6 +122,38 @@ export default function TranslateTab({
               </select>
             </Field>
 
+            <Field label="Языки" hint={options.sourceLang === options.targetLang ? 'Выберите разные языки' : 'Память и глоссарий хранятся отдельно для каждой пары'}>
+              <div className="flex items-center gap-2">
+                <select
+                  value={options.sourceLang}
+                  onChange={(event) => onOptions({ ...options, sourceLang: event.target.value })}
+                  disabled={running}
+                  className={cx(inputCls, 'min-w-0 flex-1')}
+                  aria-label="Язык источника"
+                >
+                  {languages.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="shrink-0 text-slate-500">→</span>
+                <select
+                  value={options.targetLang}
+                  onChange={(event) => onOptions({ ...options, targetLang: event.target.value })}
+                  disabled={running}
+                  className={cx(inputCls, 'min-w-0 flex-1')}
+                  aria-label="Язык перевода"
+                >
+                  {languages.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </Field>
+
             <Field label="Сколько глав" hint="Пусто или 0 — вся книга">
               <div className="relative">
                 <input
@@ -153,7 +190,15 @@ export default function TranslateTab({
               label="Аудит после перевода"
               hint="Проверит блоки, числа, разметку и глоссарий"
             />
-
+            {options.autoAudit && (
+              <Switch
+                checked={options.autoFix}
+                onChange={(autoFix) => onOptions({ ...options, autoFix })}
+                disabled={running}
+                label="Исправлять ошибки сразу"
+                hint="Одна точечная правка по ошибкам; предупреждения останутся на ручной разбор"
+              />
+            )}
             {!online && (
               <Banner kind="err">
                 Ollama недоступна по адресу <span className="font-mono">127.0.0.1:11434</span>. Запустите её и обновите
@@ -167,7 +212,7 @@ export default function TranslateTab({
                 {job?.status === 'stopping' ? 'Останавливаю…' : 'Остановить после чанка'}
               </Btn>
             ) : (
-              <Btn variant={memoryFirst ? 'soft' : 'primary'} className="h-10 w-full" onClick={onStart} disabled={busy || !online || modelMissing}>
+              <Btn variant={memoryFirst ? 'soft' : 'primary'} className="h-10 w-full" onClick={onStart} disabled={busy || !online || modelMissing || options.sourceLang === options.targetLang}>
                 {busy ? <Spinner /> : <IconPlay className="h-4 w-4" />}
                 {detail.book.output ? 'Перевести заново' : detail.totals.translated > 0 ? 'Продолжить перевод' : 'Запустить перевод'}
               </Btn>

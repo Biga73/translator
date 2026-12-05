@@ -61,8 +61,15 @@ BOOK MATERIAL (chapter excerpts):
 """
 
 
-def default_memory_path(epub_path: str | Path) -> Path:
-    return PROJECT_ROOT / "data" / "memory" / f"{Path(epub_path).stem}.yaml"
+def default_memory_path(document_path: str | Path, target_lang: str = "ru") -> Path:
+    base = PROJECT_ROOT / "data" / "memory"
+    stem = Path(document_path).stem
+    if target_lang == "ru":
+        # Память старых en-ru книг лежит без языка в имени: не теряем её.
+        legacy = base / f"{stem}.yaml"
+        if legacy.exists():
+            return legacy
+    return base / f"{stem}.{target_lang}.yaml"
 
 
 def file_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -99,6 +106,7 @@ def analyze_book(
     author: str,
     client: OllamaClient,
     target_lang: str = "ru",
+    source_lang: str = "en",
     source: str = "",
     sha256: str = "",
     budget: int = MATERIAL_BUDGET,
@@ -120,6 +128,8 @@ def analyze_book(
     memory.source = source
     memory.sha256 = sha256
     memory.model = client.model
+    memory.source_lang = source_lang
+    memory.target_lang = target_lang
     memory.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return memory
 

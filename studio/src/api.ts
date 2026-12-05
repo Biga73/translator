@@ -56,7 +56,6 @@ export type MemorySummary = {
 export type Book = {
   id: string
   path: string
-  group: 'input' | 'testbooks'
   title: string
   author: string
   size: number
@@ -156,6 +155,7 @@ export type Bootstrap = {
     max_blocks: number
     source_lang: string
     target_lang: string
+    languages: { code: string; name: string }[]
   }
   ollama: { online: boolean; models: ModelInfo[]; error: string }
   paths: Record<string, string>
@@ -266,10 +266,10 @@ export const api = {
   openBook: (id: string, target: 'output' | 'source' | 'folder' | 'memory' = 'output') =>
     send(`${bookUrl(id)}/open`, 'POST', { target }) as Promise<{ opened: string }>,
 
-  translate: (id: string, body: { model: string; chapters: number | null; think: boolean | null; auto_audit: boolean }) =>
+  translate: (id: string, body: { model: string; chapters: number | null; think: boolean | null; source_lang?: string; target_lang?: string; auto_audit: boolean; auto_fix: boolean }) =>
     send(`${bookUrl(id)}/translate`, 'POST', body) as Promise<Job>,
   runAudit: (id: string) => send(`${bookUrl(id)}/audit`, 'POST') as Promise<Job>,
-  fix: (id: string, body: { keys: string[]; severity?: string; kinds?: string[]; model?: string; think?: boolean | null; dry_run?: boolean; force?: boolean }) =>
+  fix: (id: string, body: { keys: string[]; severity?: string; kinds?: string[]; model?: string; think?: boolean | null; dry_run?: boolean }) =>
     send(`${bookUrl(id)}/fix`, 'POST', body) as Promise<Job>,
   buildMemory: (id: string, body: { model?: string; fresh?: boolean; think?: boolean | null }) =>
     send(`${bookUrl(id)}/memory/build`, 'POST', body) as Promise<Job>,

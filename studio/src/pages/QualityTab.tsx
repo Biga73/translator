@@ -36,7 +36,6 @@ type FixBody = {
   model?: string
   think?: boolean | null
   dry_run?: boolean
-  force?: boolean
 }
 
 function groupFindings(report: AuditReport): Group[] {  const map = new Map<string, Group>()
@@ -92,7 +91,6 @@ export default function QualityTab({
   const [fixModel, setFixModel] = useState('')
   const [think, setThink] = useState<'auto' | 'on' | 'off'>('auto')
   const [dryRun, setDryRun] = useState(false)
-  const [force, setForce] = useState(false)
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const fixRunning = running && job?.kind === 'fix'
@@ -153,7 +151,6 @@ export default function QualityTab({
       model: fixModel || undefined,
       think: think === 'auto' ? null : think === 'on',
       dry_run: dryRun,
-      force,
     })
 
   if (!detail.output.path) {
@@ -161,7 +158,7 @@ export default function QualityTab({
       <EmptyState
         icon={<IconShield className="h-5 w-5" />}
         title="Проверять пока нечего"
-        text="Аудит сравнивает исходник с готовым EPUB: блоки, числа, inline-разметку и глоссарий. Сначала запустите перевод."
+        text="Аудит сравнивает исходник с готовой книгой: блоки, числа, inline-разметку и глоссарий. Сначала запустите перевод."
         action={
           <Btn variant="primary" onClick={onGoTranslate}>
             К переводу
@@ -389,12 +386,6 @@ export default function QualityTab({
               onChange={setDryRun}
               label="Только показать план"
               hint="Dry-run: модель предложит правки, файл не изменится"
-            />
-            <Switch
-              checked={force}
-              onChange={setForce}
-              label="Разрешить спорные правки"
-              hint="Иначе блоки с сомнительными замечаниями пропускаются"
             />
 
             {fixRunning ? (

@@ -1,10 +1,11 @@
 """Library of source books and their local artifacts.
 
 The Studio never owns a database: the library is a view over the files the
-CLI already produces — sources in ``data/input`` and ``testbooks``, outputs
-in ``data/output``, audit reports in ``data/audit`` and run journals in
-``data/reports``. Deleting an artifact in the Studio therefore stays honest:
-the file is the state.
+CLI already produces — sources in ``data/input``, outputs in ``data/output``,
+audit reports in ``data/audit`` and run journals in ``data/reports``. Deleting
+an artifact in the Studio therefore stays honest: the file is the state.
+``testbooks/`` deliberately stays out of the library: those are evaluation
+references, not books to translate.
 """
 
 from __future__ import annotations
@@ -12,11 +13,13 @@ from __future__ import annotations
 import hashlib
 import posixpath
 import re
+import threading
+import time
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 import yaml
@@ -24,7 +27,8 @@ from bs4 import XMLParsedAsHTMLWarning
 from ebooklib import ITEM_COVER, ITEM_DOCUMENT, ITEM_IMAGE, epub
 
 from ..config import PROJECT_ROOT, load_config, resolve_path
-from ..documents.epub import EpubDocument
+from ..documents.loader import is_supported, load_document, output_suffix, read_metadata
+from ..glossary.loader import default_glossary_path
 from ..memory.analyzer import default_memory_path, file_sha256
 from ..quality.runlog import fix_issues_log_path, fixes_log_path, load_json, run_log_path
 from ..tm.store import TranslationMemory
@@ -34,6 +38,58 @@ warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 DATA = PROJECT_ROOT / "data"
 STUDIO_DIR = DATA / "studio"
 COVERS_DIR = STUDIO_DIR / "covers"
+
+# Артефакты книги (память, аудит, журналы) читаются на каждый запрос. Разбор
+# YAML на 28 книгах занимал почти всё время сканирования, поэтому держим
+# разобранные файлы в памяти, пока не изменились mtime и размер.
+_json_cache: dict[str, tuple[tuple[int, int], Any]] = {}
+_yaml_cache: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+_jsonl_cache: dict[str, tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+_index_cache: tuple[float, list["BookEntry"]] | None = None
+_index_lock = threading.Lock()
+INDEX_TTL = 1.5
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _cached(
+    path: Path,
+    cache: dict[str, tuple[tuple[int, int], Any]],
+    read: Callable[[Path], Any],
+) -> Any:
+    stamp = _stamp(path)
+    key = str(path)
+    if stamp is None:
+        cache.pop(key, None)
+        return None
+    cached = cache.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    value = read(path)
+    cache[key] = (stamp, value)
+    return value
+
+
+def _json(path: Path) -> dict[str, Any] | None:
+    return _cached(path, _json_cache, load_json)
+
+
+def _yaml(path: Path) -> dict[str, Any] | None:
+    def read(candidate: Path) -> dict[str, Any] | None:
+        try:
+            data = yaml.load(candidate.read_text(encoding="utf-8"), Loader=_YAML_LOADER) or {}
+        except (OSError, yaml.YAMLError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    return _cached(path, _yaml_cache, read)
 
 
 def book_id(path: str | Path) -> str:
@@ -45,12 +101,12 @@ def book_id(path: str | Path) -> str:
 class BookEntry:
     id: str
     path: str
-    group: str
     title: str
     author: str
     size: int
     target_lang: str
     source_lang: str = "en"
+    mtime: float = 0.0
     output: str | None = None
     output_size: int = 0
     output_time: float | None = None
@@ -66,7 +122,6 @@ class BookEntry:
         return {
             "id": self.id,
             "path": self.path,
-            "group": self.group,
             "title": self.title,
             "author": self.author,
             "size": self.size,
@@ -86,54 +141,37 @@ class BookEntry:
 
 
 # ------------------------------------------------------------------ scanning
-def _roots() -> list[tuple[str, Path]]:
-    return [
-        ("input", DATA / "input"),
-        ("testbooks", PROJECT_ROOT / "testbooks"),
-    ]
+INPUT_DIR = DATA / "input"
 
 
 def _iter_sources():
-    seen: set[str] = set()
-    for group, root in _roots():
-        if not root.is_dir():
-            continue
-        for path in sorted(root.glob("*.epub")):
-            key = str(path.resolve()).lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            yield group, path
+    if not INPUT_DIR.is_dir():
+        return
+    for path in sorted(INPUT_DIR.iterdir()):
+        if path.is_file() and is_supported(path):
+            yield path
 
 
-_meta_cache: dict[str, tuple[float, int, tuple[str, str]]] = {}
+_meta_cache: dict[str, tuple[int, int, tuple[str, str]]] = {}
 
 
 def _metadata(path: Path) -> tuple[str, str]:
     key = str(path.resolve()).lower()
-    try:
-        stat = path.stat()
-    except OSError:
+    stamp = _stamp(path)
+    if stamp is None:
         return path.stem, ""
     cached = _meta_cache.get(key)
-    if cached and cached[:2] == (stat.st_mtime, stat.st_size):
+    if cached and cached[:2] == stamp:
         return cached[2]
     try:
-        book = epub.read_epub(str(path))
+        title, author = read_metadata(path)
     except Exception:
-        return path.stem, ""
-    title = ""
-    author = ""
-    try:
-        values = book.get_metadata("DC", "title")
-        title = str(values[0][0]).strip() if values else ""
-    except Exception:
-        pass
-    try:
-        values = book.get_metadata("DC", "creator")
-        author = str(values[0][0]).strip() if values else ""
-    except Exception:
-        pass
+        try:
+            document = load_document(path)
+            title = document.metadata("title").strip()
+            author = document.metadata("creator").strip()
+        except Exception:
+            return path.stem, ""
     if len(title.strip()) < 4:
         # Some retail EPUBs carry a series marker in DC:title (e.g. "D").
         # The file name is then a far better label for the library.
@@ -144,19 +182,20 @@ def _metadata(path: Path) -> tuple[str, str]:
         title = re.sub(r"^[A-Za-z]{1,3}\s*-\s+(?=[A-ZА-ЯЁ])", "", title)
         title = title.strip() or path.stem
     result = (title or path.stem, author)
-    _meta_cache[key] = (stat.st_mtime, stat.st_size, result)
+    _meta_cache[key] = (*stamp, result)
     return result
 
 
 def _output_for(path: Path, lang: str) -> Path | None:
     """The output the CLI would produce, wherever it already exists."""
     stem = path.stem
+    suffix = output_suffix(path)
     candidates: list[Path] = []
-    run = load_json(run_log_path(path))
+    run = _json(run_log_path(path)) or {}
     if run.get("output"):
         candidates.append(Path(run["output"]))
-    candidates.append(DATA / "output" / f"{stem}.{lang}.epub")
-    candidates.append(path.with_name(f"{stem}.{lang}.epub"))
+    candidates.append(DATA / "output" / f"{stem}.{lang}{suffix}")
+    candidates.append(path.with_name(f"{stem}.{lang}{suffix}"))
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -164,7 +203,7 @@ def _output_for(path: Path, lang: str) -> Path | None:
 
 
 def _audit_summary(path: Path) -> dict[str, Any] | None:
-    report = load_json(DATA / "audit" / f"{path.stem}.json")
+    report = _json(DATA / "audit" / f"{path.stem}.json")
     if not report:
         return None
     findings = report.get("findings") or []
@@ -183,7 +222,7 @@ def _audit_summary(path: Path) -> dict[str, Any] | None:
 
 
 def _run_summary(path: Path) -> dict[str, Any] | None:
-    run = load_json(run_log_path(path))
+    run = _json(run_log_path(path))
     if not run:
         return None
     return {
@@ -208,15 +247,12 @@ def _edited_after_build(memory_path: Path, created_at: Any) -> bool:
         return False
 
 
-def _memory_summary(path: Path) -> dict[str, Any] | None:
-    memory_path = default_memory_path(path)
+def _memory_summary(path: Path, target_lang: str = "ru") -> dict[str, Any] | None:
+    memory_path = default_memory_path(path, target_lang)
     if not memory_path.exists():
         return None
-    try:
-        data = yaml.safe_load(memory_path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
-        return None
-    if not isinstance(data, dict):
+    data = _yaml(memory_path)
+    if data is None:
         return None
     characters = data.get("characters") or []
     terms = data.get("terms") or []
@@ -238,20 +274,25 @@ def _fixes(path: Path) -> list[dict[str, Any]]:
     log = fixes_log_path(path)
     if not log.exists():
         return []
-    records: list[dict[str, Any]] = []
-    try:
-        for line in log.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            import json
 
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return []
+    def read(candidate: Path) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        try:
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                import json
+
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            return []
+        return records
+
+    records = _cached(log, _jsonl_cache, read) or []
     return records[-10:]
 
 
@@ -277,28 +318,43 @@ def status_of(entry: BookEntry) -> str:
     return "new"
 
 
-def list_books() -> list[BookEntry]:
+# Порядок в библиотеке: сначала то, что ещё не сделано, законченные — внизу.
+# Внутри группы — по дате добавления файла, свежие выше.
+_STATUS_ORDER = {"new": 0, "partial": 1, "attention": 2, "translated": 3}
+
+
+def sort_key(entry: BookEntry) -> tuple[int, float, str]:
+    return (
+        _STATUS_ORDER.get(entry.status, 1),
+        -entry.mtime,
+        entry.title.casefold(),
+    )
+
+
+def _scan_books() -> list[BookEntry]:
     config = load_config()
     entries: list[BookEntry] = []
-    for group, path in _iter_sources():
+    for path in _iter_sources():
         try:
-            size = path.stat().st_size
+            stat = path.stat()
         except OSError:
             continue
         title, author = _metadata(path)
-        output = _output_for(path, config.target_lang)
-        audit = _audit_summary(path)
         run = _run_summary(path)
-        memory = _memory_summary(path)
+        target_lang = (run or {}).get("target_lang") or config.target_lang
+        source_lang = (run or {}).get("source_lang") or config.source_lang
+        output = _output_for(path, target_lang)
+        audit = _audit_summary(path)
+        memory = _memory_summary(path, target_lang)
         entry = BookEntry(
             id=book_id(path),
             path=str(path),
-            group=group,
             title=title,
             author=author,
-            size=size,
-            target_lang=(run or {}).get("target_lang") or config.target_lang,
-            source_lang=(run or {}).get("source_lang") or config.source_lang,
+            size=stat.st_size,
+            mtime=stat.st_mtime,
+            target_lang=target_lang,
+            source_lang=source_lang,
             output=str(output) if output else None,
             output_size=output.stat().st_size if output and output.exists() else 0,
             output_time=output.stat().st_mtime if output and output.exists() else None,
@@ -312,8 +368,30 @@ def list_books() -> list[BookEntry]:
         )
         entry.status = status_of(entry)
         entries.append(entry)
-    entries.sort(key=lambda item: (item.group != "input", item.title.casefold()))
+    entries.sort(key=sort_key)
     return entries
+
+
+def list_books() -> list[BookEntry]:
+    """Список книг с коротким кэшем: один переход по UI делает 6-8 resolve."""
+    global _index_cache
+    now = time.monotonic()
+    cached = _index_cache
+    if cached and cached[0] > now:
+        return list(cached[1])
+    with _index_lock:
+        cached = _index_cache
+        now = time.monotonic()
+        if cached and cached[0] > now:
+            return list(cached[1])
+        entries = _scan_books()
+        _index_cache = (now + INDEX_TTL, entries)
+        return list(entries)
+
+
+def reset_index() -> None:
+    global _index_cache
+    _index_cache = None
 
 
 def resolve(identifier: str) -> BookEntry | None:
@@ -324,7 +402,7 @@ def resolve(identifier: str) -> BookEntry | None:
 
 
 # ------------------------------------------------------------------- detail
-_detail_cache: dict[str, tuple[float, int, float, dict[str, Any]]] = {}
+_detail_cache: dict[str, tuple[float, int, float, str, str, dict[str, Any]]] = {}
 
 
 def _tm_coverage(
@@ -333,20 +411,18 @@ def _tm_coverage(
     tm_path = resolve_path(load_config().tm_path)
     if not tm_path.exists():
         return 0, [0] * len(chapters)
+    hashes = [
+        [TranslationMemory.hash_text(text) for text in chapter.texts()]
+        for chapter in chapters
+    ]
+    unique = set().union(*hashes) if hashes else set()
     tm = TranslationMemory(tm_path)
     try:
-        total = 0
-        per_chapter: list[int] = []
-        for chapter in chapters:
-            done = 0
-            for text in chapter.texts():
-                if tm.get(text, source_lang, target_lang):
-                    done += 1
-            per_chapter.append(done)
-            total += done
-        return total, per_chapter
+        existing = tm.existing_hashes(unique, source_lang, target_lang)
     finally:
         tm.close()
+    per_chapter = [sum(1 for item in items if item in existing) for items in hashes]
+    return sum(per_chapter), per_chapter
 
 
 def detail(identifier: str) -> dict[str, Any] | None:
@@ -361,13 +437,21 @@ def detail(identifier: str) -> dict[str, Any] | None:
             tm_mtime = max(tm_mtime, candidate.stat().st_mtime)
         except OSError:
             pass
-    cache_key = str(source.resolve()).lower()
+    cache_key = (
+        f"{source.resolve()}|{entry.source_lang}|{entry.target_lang}".lower()
+    )
     cached = _detail_cache.get(cache_key)
     stat = source.stat()
-    if cached and cached[:3] == (stat.st_mtime, stat.st_size, tm_mtime):
-        payload = cached[3]
+    if cached and cached[:5] == (
+        stat.st_mtime,
+        stat.st_size,
+        tm_mtime,
+        entry.source_lang,
+        entry.target_lang,
+    ):
+        payload = cached[5]
     else:
-        document = EpubDocument(source)
+        document = load_document(source)
         translated, per_chapter = _tm_coverage(
             source, document.chapters, entry.source_lang, entry.target_lang
         )
@@ -389,7 +473,14 @@ def detail(identifier: str) -> dict[str, Any] | None:
             },
             "source_sha256": file_sha256(source),
         }
-        _detail_cache[cache_key] = (stat.st_mtime, stat.st_size, tm_mtime, payload)
+        _detail_cache[cache_key] = (
+            stat.st_mtime,
+            stat.st_size,
+            tm_mtime,
+            entry.source_lang,
+            entry.target_lang,
+            payload,
+        )
     book = entry.to_dict()
     memory = book.get("memory")
     if memory:
@@ -409,28 +500,25 @@ def audit_report(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return load_json(DATA / "audit" / f"{Path(entry.path).stem}.json") or None
+    return _json(DATA / "audit" / f"{Path(entry.path).stem}.json") or None
 
 
 def last_fix(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return load_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json") or None
+    return _json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json") or None
 
 
 def memory_data(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    path = default_memory_path(entry.path)
+    path = default_memory_path(entry.path, entry.target_lang)
     if not path.exists():
         return None
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
-        return None
-    if not isinstance(data, dict):
+    data = _yaml(path)
+    if data is None:
         return None
     return {
         "path": str(path),
@@ -446,10 +534,10 @@ def memory_data(identifier: str) -> dict[str, Any] | None:
     }
 
 
-def glossary_data() -> dict[str, Any]:
-    path = PROJECT_ROOT / "glossary" / "names.yaml"
+def glossary_data(source_lang: str = "en", target_lang: str = "ru") -> dict[str, Any]:
+    path = default_glossary_path(source_lang, target_lang)
     data: dict[str, Any] = {}
-    if path.exists():
+    if path and path.exists():
         try:
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except (OSError, yaml.YAMLError):
@@ -457,7 +545,7 @@ def glossary_data() -> dict[str, Any]:
     terms = data.get("terms") or {} if isinstance(data, dict) else {}
     keep = data.get("keep") or [] if isinstance(data, dict) else []
     return {
-        "path": str(path) if path.exists() else None,
+        "path": str(path) if path and path.exists() else None,
         "terms": [{"original": key, "translation": value} for key, value in terms.items()],
         "keep": list(keep),
     }
@@ -552,12 +640,17 @@ def cover_path(identifier: str) -> Path | None:
     if entry is None:
         return None
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    missing = COVERS_DIR / f"{entry.id}.none"
     for existing in COVERS_DIR.glob(f"{entry.id}.*"):
-        return existing
+        if existing != missing:
+            return existing
+    if missing.exists():
+        return None
     source = Path(entry.path)
     try:
         book = epub.read_epub(str(source))
     except Exception:
+        # Временная ошибка чтения не должна навсегда лишать книгу обложки.
         return None
     for item in _cover_items(book):
         try:
@@ -572,30 +665,35 @@ def cover_path(identifier: str) -> Path | None:
         target = COVERS_DIR / f"{entry.id}{suffix}"
         target.write_bytes(content)
         return target
+    missing.write_text("", encoding="utf-8")
     return None
 
 
 def invalidate(identifier: str) -> None:
     entry = resolve(identifier)
+    reset_index()
     if entry is None:
         return
-    _detail_cache.pop(str(Path(entry.path).resolve()).lower(), None)
+    prefix = str(Path(entry.path).resolve()).lower()
+    for key in [key for key in _detail_cache if key.startswith(prefix + "|")]:
+        _detail_cache.pop(key, None)
 
 
-def import_epub(source: str | Path) -> Path:
-    """Copy a user-picked EPUB into ``data/input`` so it joins the library."""
+def import_book(source: str | Path) -> Path:
+    """Copy a user-picked EPUB/DOCX into ``data/input`` so it joins the library."""
     path = Path(source)
-    if not path.is_file() or path.suffix.lower() != ".epub":
-        raise ValueError("Нужен файл EPUB")
-    destination = DATA / "input" / path.name
+    if not path.is_file() or not is_supported(path):
+        raise ValueError("Нужен файл EPUB или DOCX")
+    destination = INPUT_DIR / path.name
     if destination.resolve() == path.resolve():
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)
     index = 1
     while destination.exists():
-        destination = DATA / "input" / f"{path.stem} ({index}){path.suffix}"
+        destination = INPUT_DIR / f"{path.stem} ({index}){path.suffix}"
         index += 1
     destination.write_bytes(path.read_bytes())
+    reset_index()
     return destination
 
 
@@ -611,4 +709,4 @@ def memory_summary(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return _memory_summary(Path(entry.path))
+    return _memory_summary(Path(entry.path), entry.target_lang)

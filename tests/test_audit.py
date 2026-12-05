@@ -54,14 +54,21 @@ def test_untranslated_block_is_an_error(tmp_path):
     assert len(report.errors) == 1
 
 
-def test_short_name_block_kept_as_is_is_only_a_warning(tmp_path):
+def test_short_name_is_a_warning_and_url_is_verbatim(tmp_path):
     report = audit(
         tmp_path,
         ["Termination Shock", "www.harpercollins.com"],
         ["Termination Shock", "www.harpercollins.com"],
     )
     assert report.errors == []
-    assert kinds(report).count("не переведено") == 2
+    assert kinds(report).count("не переведено") == 1
+
+
+def test_copyright_notice_kept_as_is_is_not_flagged(tmp_path):
+    line = "Copyright © 2013 1310945 Ontario Inc."
+    report = audit(tmp_path, [line], [line])
+    assert report.errors == []
+    assert kinds(report) == []
 
 
 def test_missing_number_is_an_error(tmp_path):
@@ -154,6 +161,25 @@ def test_marker_leakage_is_an_error(tmp_path):
     assert "маркеры" in kinds(report)
 
 
+def test_lookalike_marker_leakage_is_an_error(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Through the half-open door he looked out."],
+        ["Через 〖1〗полуоткрытую〖/1〗 дверь он выглянул."],
+    )
+    assert "маркеры" in kinds(report)
+
+
+def test_malformed_closing_marker_leakage_is_an_error(tmp_path):
+    report = audit(
+        tmp_path,
+        ["“Thank you, ma’am.”"],
+        ["/1]] «Спасибо, мэм»."],
+    )
+    assert "маркеры" in kinds(report)
+    assert report.errors
+
+
 def test_prompt_leakage_is_an_error(tmp_path):
     report = audit(
         tmp_path,
@@ -162,6 +188,70 @@ def test_prompt_leakage_is_an_error(tmp_path):
     )
     assert "промпт" in kinds(report)
     assert len(report.errors) == 1
+
+
+def test_translated_prompt_header_is_an_error(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Only echoes returned."],
+        ["ПАМЯТЬ О КНИГЕ (следует соблюдать точно):\nПерсонажи:\n- Пит → Пит (м)"],
+    )
+    assert "промпт" in kinds(report)
+
+
+def test_advice_to_follow_rules_is_not_a_prompt_leak(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Swimmers must follow the safety rules."],
+        ["Купальщикам необходимо соблюдать правила безопасности."],
+    )
+    assert "промпт" not in kinds(report)
+
+
+def test_decimal_comma_and_magnitude_suffix_are_the_same_number(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Bid: $48.6M US was accepted."],
+        ["Ставка: 48,6 млн долларов США была принята."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_twelve_hour_time_is_compared_as_a_clock(tmp_path):
+    report = audit(
+        tmp_path,
+        ["The last mile ended at 5:39 P.M. sharp."],
+        ["Последняя миля закончилась ровно в 17:39."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_zero_minutes_may_be_written_as_a_word(tmp_path):
+    report = audit(
+        tmp_path,
+        ["At 3:00 he left the station.", "At 10:00 the lights went out."],
+        ["В 3 часа он ушёл со станции.", "В десять погас свет."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_dot_time_with_meridiem_is_compared_as_a_clock(tmp_path):
+    report = audit(
+        tmp_path,
+        ["By 9.30 p.m., Hunter’s eyes were watering from squinting."],
+        ["К 9:30 вечера глаза Хантера слезились от щуренья."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_hour_compound_written_as_one_word_is_not_a_lost_number(tmp_path):
+    report = audit(
+        tmp_path,
+        ["He loved the 24-hour reading room at the Powell Library."],
+        ["Он любил круглосуточный зал для чтения в библиотеке Пауэлла."],
+    )
+    assert "числа" not in kinds(report)
+    assert report.errors == []
 
 
 def test_glossary_miss_is_a_warning(tmp_path):

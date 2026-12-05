@@ -63,6 +63,8 @@ export function Cover({
         <img
           src={coverUrl(id)}
           alt=""
+          loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover"
           onError={() => setBroken(true)}
           draggable={false}

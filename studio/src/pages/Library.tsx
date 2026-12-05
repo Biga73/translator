@@ -15,6 +15,10 @@ import { Bar, Banner, Btn, Card, EmptyState, Pill, Skeleton, Spinner, cx, format
 
 type Notify = (kind: 'ok' | 'err' | 'info' | 'warn', text: string) => void
 
+// Кэш на уровне модуля: возврат из карточки книги не ждёт /api/library,
+// список показывается сразу и обновляется ответом сервера.
+let cachedBooks: Book[] | null = null
+
 export default function Library({
   bootstrap,
   onOpen,
@@ -26,15 +30,17 @@ export default function Library({
   notify: Notify
   onChanged: () => void
 }) {
-  const [books, setBooks] = useState<Book[] | null>(null)
+  const [books, setBooks] = useState<Book[] | null>(cachedBooks)
   const [query, setQuery] = useState('')
-  const [group, setGroup] = useState<'all' | 'input' | 'testbooks'>('all')
   const [importing, setImporting] = useState(false)
 
   const load = () =>
     api
       .library()
-      .then((data) => setBooks(data.books))
+      .then((data) => {
+        cachedBooks = data.books
+        setBooks(data.books)
+      })
       .catch((error) => notify('err', errText(error)))
 
   useEffect(() => {
@@ -57,17 +63,15 @@ export default function Library({
     }
   }
 
+  // Порядок задаёт сервер: сначала непереведённые и требующие правки,
+  // внутри — по дате добавления файла. Здесь только поиск.
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    return (books ?? []).filter((book) => {
-      if (group !== 'all' && book.group !== group) return false
-      if (!needle) return true
-      return `${book.title} ${book.author} ${book.path}`.toLowerCase().includes(needle)
-    })
-  }, [books, query, group])
-
-  const mine = filtered.filter((book) => book.group === 'input')
-  const samples = filtered.filter((book) => book.group === 'testbooks')
+    if (!needle) return books ?? []
+    return (books ?? []).filter((book) =>
+      `${book.title} ${book.author} ${book.path}`.toLowerCase().includes(needle),
+    )
+  }, [books, query])
 
   return (
     <div className="mx-auto max-w-[1180px] space-y-7 animate-fadeIn">
@@ -75,12 +79,12 @@ export default function Library({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">Библиотека</h1>
           <p className="mt-1 text-[13px] text-slate-500">
-            EPUB → русский. Локально, без облака: модель, память переводов и отчёты лежат на диске.
+            EPUB, DOCX → любой язык. Локально, без облака: модель, память переводов и отчёты лежат на диске.
           </p>
         </div>
         <Btn variant="primary" onClick={importBook} disabled={importing} className="h-10 px-4">
           {importing ? <Spinner /> : <IconPlus className="h-4 w-4" />}
-          Добавить EPUB
+          Добавить книгу
         </Btn>
       </header>
 
@@ -95,7 +99,7 @@ export default function Library({
           icon={<IconCheckCircle className="h-4 w-4" />}
           label="Переведено"
           value={bootstrap.counts.translated}
-          hint="готовые EPUB в data/output"
+          hint="готовые книги в data/output"
           tone="text-emerald-300"
         />
         <MiniStat
@@ -124,26 +128,7 @@ export default function Library({
             className="h-10 w-full rounded-xl border border-white/[0.07] bg-ink-850/70 pl-9 pr-3 text-sm text-slate-200 outline-none transition placeholder:text-slate-600 focus:border-violet-400/50 focus:ring-2 focus:ring-violet-500/15"
           />
         </div>
-        <div className="flex items-center gap-1 rounded-xl border border-white/[0.06] bg-ink-900/60 p-1">
-          {(
-            [
-              ['all', 'Все'],
-              ['input', 'Мои книги'],
-              ['testbooks', 'Эталоны'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setGroup(key)}
-              className={cx(
-                'rounded-lg px-3 py-1.5 text-xs font-medium transition',
-                group === key ? 'bg-white/[0.08] text-white' : 'text-slate-500 hover:text-slate-300',
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <span className="text-[11px] text-slate-600">все файлы — в data\input</span>
       </div>
 
       {books === null && (
@@ -161,32 +146,24 @@ export default function Library({
           text={
             query
               ? 'Попробуйте часть названия или имя автора.'
-              : 'Добавьте EPUB — файл скопируется в data/input. Дальше: модель, прогон, аудит и точечные правки.'
+              : 'Добавьте книгу — файл скопируется в data/input. Дальше: модель, прогон, аудит и точечные правки.'
           }
           action={
             !query && (
               <Btn variant="primary" onClick={importBook} disabled={importing}>
-                <IconPlus className="h-3.5 w-3.5" /> Добавить EPUB
+                <IconPlus className="h-3.5 w-3.5" /> Добавить книгу
               </Btn>
             )
           }
         />
       )}
 
-      {mine.length > 0 && (
-        <Section title="Мои книги" hint="data/input — то, что вы добавили сами">
-          {mine.map((book) => (
+      {filtered.length > 0 && (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((book) => (
             <BookCard key={book.id} book={book} onOpen={onOpen} />
           ))}
-        </Section>
-      )}
-
-      {samples.length > 0 && (
-        <Section title="Эталоны и образцы" hint="testbooks — тестовые книги и опубликованные переводы">
-          {samples.map((book) => (
-            <BookCard key={book.id} book={book} onOpen={onOpen} />
-          ))}
-        </Section>
+        </div>
       )}
     </div>
   )
@@ -215,19 +192,6 @@ function MiniStat({
       <div className={cx('mt-2 text-2xl font-semibold tabular-nums tracking-tight', tone)}>{value}</div>
       <div className="mt-0.5 text-[10.5px] text-slate-600">{hint}</div>
     </div>
-  )
-}
-
-function Section({ title, hint, children }: { title: string; hint: string; children: React.ReactNode }) {
-  return (
-    <section>
-      <div className="mb-3 flex items-center gap-3">
-        <h2 className="text-[13px] font-semibold text-slate-300">{title}</h2>
-        <div className="h-px flex-1 bg-white/[0.07]" />
-        <span className="hidden text-[10.5px] text-slate-600 md:inline">{hint}</span>
-      </div>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">{children}</div>
-    </section>
   )
 }
 

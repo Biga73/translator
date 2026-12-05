@@ -1,16 +1,38 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+
+from ..documents.inline import MALFORMED_CLOSING
+from ..verbatim import is_verbatim, same_translation
 
 CHUNK_MARKER_RE = re.compile(r"\[\[\d+\]\]")
 INLINE_TOKEN_RE = re.compile(r"⟦/?\d+⟧")
-REFUSAL_RE = re.compile(
-    r"(?:as an ai|i(?:'m| am) (?:sorry|unable)|i cannot (?:translate|comply|help|do that)|"
-    r"i can['’]t (?:translate|comply|help)|"
-    r"извините,? (?:я )?не могу|к сожалению,? (?:я )?не могу|"
-    r"не могу (?:перевести|выполнить))",
+# Настоящий отказ — это мета-текст про сам перевод: шаблонная фраза стоит в
+# начале ответа и называет задачу («translate», «перевести», «текст»). В прозе
+# «К сожалению, я не могу…» обычна («Unfortunately, I can’t—»), поэтому в
+# середине ответа и без упоминания перевода она ничего не значит.
+REFUSAL_LEAD_RE = re.compile(
+    r"^\W*(?:"
+    r"i(?:'m| am)?\s+(?:very\s+)?(?:sorry|unable|cannot|can['’]t|won['’]t|will not)"
+    r"|as\s+an?\s+ai"
+    r"|(?:извините|к\s+сожалению)[, ]+(?:я\s+)?не\s+(?:могу|смогу|получается|удастся)"
+    r"|(?:я\s+)?(?:не\s+(?:могу|смогу|в\s+состоянии)|отказываюсь)"
+    r")\b",
     re.IGNORECASE,
 )
+REFUSAL_TASK_RE = re.compile(
+    r"translat|passage|excerpt|the text|this text"
+    r"|переве|текст|отрывок|фрагмент|книг",
+    re.IGNORECASE,
+)
+AI_IDENTITY_RE = re.compile(
+    r"as an ai|i(?:'m| am) an? ai|language model|языковая модель|искусственный интеллект",
+    re.IGNORECASE,
+)
+# Целевые языки пайплайна кириллические (ru, uk): ответ без единой кирилличной
+# буквы — не перевод, а фраза самой модели («I cannot do that»).
+CYRILLIC_RE = re.compile(r"[а-яёіїєґ]", re.IGNORECASE)
 
 
 def _normalized(text: str) -> str:
@@ -21,15 +43,37 @@ def _plain(text: str) -> str:
     return _normalized(INLINE_TOKEN_RE.sub("", text))
 
 
-def translation_problem(source: str, translation: str) -> str | None:
+def translation_problem(
+    source: str, translation: str, keep: Iterable[str] = ()
+) -> str | None:
     """Причина, по которой ответ модели нельзя считать переводом."""
     text = _normalized(translation)
     if not text:
         return "пустой перевод"
     if CHUNK_MARKER_RE.search(text):
         return "в переводе остались служебные маркеры [[n]]"
-    if _plain(source).casefold() == _plain(translation).casefold():
+    if MALFORMED_CLOSING.search(text):
+        return "в переводе остались служебные маркеры"
+    if same_translation(source, translation):
+        if is_verbatim(source, keep):
+            return None
         return "не переведено (совпадает с исходником)"
-    if REFUSAL_RE.search(text) and not REFUSAL_RE.search(_plain(source)):
+    if _refused(source, text):
         return "модель отказалась переводить"
     return None
+
+
+def _refused(source: str, text: str) -> bool:
+    if AI_IDENTITY_RE.search(text):
+        return True
+    if not REFUSAL_LEAD_RE.match(text):
+        return False
+    plain_source = _plain(source)
+    if not CYRILLIC_RE.search(text) and not CYRILLIC_RE.search(plain_source):
+        return True
+    if not REFUSAL_TASK_RE.search(text):
+        return False
+    # Такая же конструкция в исходнике — реплика персонажа, её перевод и есть.
+    return not (
+        REFUSAL_LEAD_RE.match(plain_source) and REFUSAL_TASK_RE.search(plain_source)
+    )

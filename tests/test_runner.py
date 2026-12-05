@@ -2,11 +2,28 @@ from __future__ import annotations
 
 import re
 
+from ebooklib import epub
+
 from translator.config import Config
 from translator.documents.epub import EpubDocument
 from translator.llm.client import ChatResult, OllamaError
 from translator.pipeline.runner import translate_chapters
 from translator.tm.store import TranslationMemory
+
+
+def write_book(path, blocks: list[str]) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("verbatim-book")
+    book.set_title("Verbatim Book")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Chapter", file_name="ch1.xhtml", lang="en")
+    chapter.content = "".join(f"<p>{text}</p>" for text in blocks)
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
 
 
 class FakeClient:
@@ -48,6 +65,19 @@ class EchoClient:
             text = "\n".join(f"[[{number}]] {content}" for number, content in markers)
         else:
             text = user.strip().splitlines()[-1]
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+class MalformedMarkerClient:
+    def __init__(self, translation: str) -> None:
+        self.translation = translation
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]", user, re.MULTILINE)
+        if markers:
+            text = "\n".join(f"[[{number}]] {self.translation}" for number in markers)
+        else:
+            text = self.translation
         return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
 
 
@@ -160,6 +190,33 @@ def test_failed_segments_are_retried_on_next_run(sample_epub, tmp_path):
     tm.close()
 
 
+def test_verbatim_blocks_are_cached_and_not_retried(tmp_path):
+    path = tmp_path / "verbatim.epub"
+    write_book(
+        path,
+        [
+            "44",
+            "v3.1",
+            "www.randomhouse.ca",
+            "Copyright © 2013 1310945 Ontario Inc.",
+        ],
+    )
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(document.chapters, cfg, client=EchoClient(), tm=tm)
+    assert stats.verbatim == 4
+    assert stats.failed == 0
+    assert tm.count() == 4
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 4
+    assert stats.translated == 0
+    tm.close()
+
+
 def test_fallback_when_markers_broken(sample_epub, tmp_path):
     document = EpubDocument(sample_epub)
     stats, targets = translate_chapters(
@@ -171,3 +228,54 @@ def test_fallback_when_markers_broken(sample_epub, tmp_path):
     assert stats.fallbacks == stats.segments
     flat = [text for chapter in targets for text in chapter]
     assert all(text.startswith("RU:") for text in flat)
+
+
+def test_malformed_closing_marker_is_normalized(tmp_path):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters,
+        make_config(tmp_path),
+        client=MalformedMarkerClient("Он не мог ⟦1⟧не/1] пойти."),
+        tm=tm,
+    )
+    assert stats.translated == 1
+    assert targets[0][0] == "Он не мог ⟦1⟧не⟦/1⟧ пойти."
+    assert tm.get("He could ⟦1⟧not⟦/1⟧ go.", "en", "ru") == targets[0][0]
+    tm.close()
+
+
+def test_malformed_closing_marker_is_not_cached(tmp_path):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["Thank you, ma’am."])
+    document = EpubDocument(path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters,
+        make_config(tmp_path),
+        client=MalformedMarkerClient("/1]] «Спасибо, мэм»."),
+        tm=tm,
+    )
+    assert stats.translated == 1
+    assert "/1]" not in targets[0][0]
+    assert "/1]" not in (tm.get("Thank you, ma’am.", "en", "ru") or "")
+    tm.close()
+
+
+def test_cached_malformed_marker_is_retranslated(tmp_path):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["Thank you, ma’am."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put("Thank you, ma’am.", "/1]] «Спасибо, мэм».", "en", "ru")
+    tm.commit()
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=FakeClient(), tm=tm
+    )
+    assert stats.cached == 0
+    assert stats.translated == 1
+    assert targets[0][0].startswith("RU:")
+    tm.close()

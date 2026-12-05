@@ -15,15 +15,16 @@ import threading
 import time
 import traceback
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import PROJECT_ROOT, load_config, resolve_path
-from ..documents.epub import EpubDocument
-from ..glossary.loader import load_glossary
+from ..documents.loader import load_document, output_suffix
+from ..glossary.loader import default_glossary_path, load_glossary
 from ..llm.client import OllamaClient, OllamaError
+from ..llm.prompts import ensure_lang
 from ..memory.analyzer import default_memory_path, file_sha256
 from ..memory.book import load_memory
 from ..pipeline.runner import Stats, translate_chapters
@@ -32,6 +33,7 @@ from ..quality.runlog import (
     IssueLog,
     fixes_log_path,
     issues_log_path,
+    load_json,
     now_iso,
     reports_dir,
     run_log_path,
@@ -73,6 +75,7 @@ def _stats_dict(stats: Stats) -> dict[str, Any]:
         "segments": stats.segments,
         "cached": stats.cached,
         "translated": stats.translated,
+        "verbatim": stats.verbatim,
         "pending": stats.pending,
         "fallbacks": stats.fallbacks,
         "failed": stats.failed,
@@ -231,7 +234,10 @@ MANAGER = JobManager()
 
 # ------------------------------------------------------------------ helpers
 def _output_path(entry: BookEntry, lang: str) -> Path:
-    return DATA / "output" / f"{Path(entry.path).stem}.{lang}.epub"
+    return (
+        DATA / "output"
+        / f"{Path(entry.path).stem}.{lang}{output_suffix(entry.path)}"
+    )
 
 
 def _audit_path(entry: BookEntry) -> Path:
@@ -254,11 +260,120 @@ def _last_jsonl(path: Path) -> dict[str, Any]:
     return {}
 
 
+def _write_last_fix(
+    entry: BookEntry,
+    keys: list[str],
+    before: dict[str, int],
+    after: dict[str, int],
+    findings: int | None = None,
+    blocks: int | None = None,
+) -> dict[str, Any]:
+    record = _last_jsonl(fixes_log_path(entry.path))
+    last_fix = {
+        "time": now_iso(),
+        "keys": keys,
+        "findings": record.get("findings", findings),
+        "blocks": record.get("blocks", blocks),
+        "translated": record.get("translated"),
+        "changed": record.get("changed"),
+        "unchanged_blocks": record.get("unchanged_blocks") or [],
+        "before": before,
+        "after": after,
+    }
+    write_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json", last_fix)
+    return last_fix
+
+
+def _auto_fix_after_translate(
+    job: Job,
+    entry: BookEntry,
+    output: Path,
+    audit: dict[str, Any],
+    model: str,
+    think: bool | None,
+    chapters: int | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Одна точечная правка ошибок свежего перевода.
+
+    Предупреждения не трогаем: половина из них — легитимный текст. Ошибки
+    чинятся по отчёту аудита, поэтому остальные блоки и ручные правки не
+    перезаписываются.
+    """
+    summary = audit.get("summary") or {}
+    errors = int(summary.get("errors") or 0)
+    if not errors:
+        return audit, None
+    report = load_json(Path(audit["path"])) or {}
+    keys = sorted(
+        {
+            f"{finding.get('chapter')}:{finding.get('block')}"
+            for finding in report.get("findings") or []
+            if finding.get("severity") == "error"
+            and finding.get("kind") != "структура"
+            and int(finding.get("chapter", -1)) >= 0
+            and int(finding.get("block", -1)) >= 0
+        }
+    )
+    if not keys:
+        job.emit("Автоисправление: структурные ошибки переводом не чинятся")
+        return audit, None
+
+    args = [
+        "fix",
+        entry.path,
+        "--output",
+        str(output),
+        "--report",
+        str(audit["path"]),
+        "--model",
+        model,
+        "--severity",
+        "error",
+        "--max-examples",
+        "20",
+    ]
+    if chapters:
+        args += ["--chapters", str(chapters)]
+    if think is True:
+        args.append("--think")
+    elif think is False:
+        args.append("--no-think")
+
+    before = {"errors": errors, "warnings": int(summary.get("warnings") or 0)}
+    job.emit(f"Автоисправление: ошибок {errors} в {len(keys)} блоках")
+    try:
+        _run_cli(job, args)
+    except Exception as exc:  # noqa: BLE001 - перевод уже сохранён
+        job.emit(f"Внимание: автоисправление не выполнено: {exc}")
+        return audit, None
+    if job.cancel.is_set():
+        job.emit("Автоисправление остановлено")
+        return audit, None
+
+    job.emit("Проверяю результат после автоисправления")
+    result = _audit(job, entry, chapters)
+    after_summary = result.get("summary") or {}
+    after = {
+        "errors": int(after_summary.get("errors") or 0),
+        "warnings": int(after_summary.get("warnings") or 0),
+    }
+    last_fix = _write_last_fix(entry, keys, before, after)
+    job.emit(f"Автоисправление: ошибок {before['errors']} → {after['errors']}")
+    if after["errors"]:
+        job.emit(f"Осталось ошибок: {after['errors']} — проверьте вкладку «Качество»")
+    return result, {
+        "before": before,
+        "after": after,
+        "changed": last_fix.get("changed"),
+        "blocks": last_fix.get("blocks"),
+    }
+
+
 def _audit(job: Job, entry: BookEntry, chapters: int | None = None) -> dict[str, Any]:
     output_path = Path(entry.output) if entry.output else _output_path(entry, entry.target_lang)
     if not output_path.exists():
         raise ValueError(f"Нет переведённого файла: {output_path}")
-    memory_path = default_memory_path(entry.path)
+    memory_path = default_memory_path(entry.path, entry.target_lang)
     memory = load_memory(memory_path) if memory_path.exists() else None
     job.emit("Проверяю блоки, числа и inline-разметку…")
     report = audit_books(entry.path, output_path, memory=memory, chapter_limit=chapters)
@@ -285,11 +400,15 @@ def _audit(job: Job, entry: BookEntry, chapters: int | None = None) -> dict[str,
     return {"path": str(path), "summary": summary}
 
 
-def _save_atomic(document: EpubDocument, output: Path) -> None:
+def _save_atomic(document, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(".tmp.epub")
-    document.save(temporary)
-    os.replace(temporary, output)
+    temporary = output.with_name(f".{output.stem}.tmp{output.suffix}")
+    try:
+        document.save(temporary)
+        os.replace(temporary, output)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _run_cli(job: Job, args: list[str]) -> int:
@@ -334,16 +453,27 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     cfg = load_config()
     model = (options.get("model") or cfg.model).strip()
     cfg.model = model
+    cfg.source_lang = ensure_lang(
+        str(options.get("source_lang") or entry.source_lang or cfg.source_lang),
+        "язык источника",
+    )
+    cfg.target_lang = ensure_lang(
+        str(options.get("target_lang") or entry.target_lang or cfg.target_lang),
+        "язык перевода",
+    )
+    if cfg.source_lang == cfg.target_lang:
+        raise ValueError("Язык источника и перевода совпадают")
     think = options.get("think")
     think = None if think is None else bool(think)
     chapters = options.get("chapters") or None
     chapters = int(chapters) if chapters else None
     auto_audit = bool(options.get("auto_audit", True))
+    auto_fix = bool(options.get("auto_fix", True))
 
-    document = EpubDocument(entry.path)
+    document = load_document(entry.path)
     if not document.chapters:
-        raise ValueError("В EPUB не найдено текстовых глав")
-    job.emit(f"EPUB: {Path(entry.path).name} — глав с текстом: {len(document.chapters)}")
+        raise ValueError("В книге не найдено текстовых глав")
+    job.emit(f"Книга: {Path(entry.path).name} — глав с текстом: {len(document.chapters)}")
     if chapters:
         job.emit(f"Ограничение: первые {chapters} глав")
 
@@ -353,12 +483,15 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     tm = TranslationMemory(tm_path, model=cfg.model)
     job.emit(f"Память переводов: {tm_path} (записей: {tm.count()})")
 
-    glossary_path = PROJECT_ROOT / "glossary" / "names.yaml"
-    glossary = load_glossary(glossary_path) if glossary_path.exists() else None
+    glossary_path = default_glossary_path(cfg.source_lang, cfg.target_lang)
+    glossary = load_glossary(glossary_path) if glossary_path else None
     if glossary:
-        job.emit(f"Глоссарий: {len(glossary.terms)} терминов, {len(glossary.keep)} имён")
+        job.emit(
+            f"Глоссарий {Path(glossary_path).name}: {len(glossary.terms)} терминов, "
+            f"{len(glossary.keep)} имён"
+        )
 
-    memory_path = default_memory_path(entry.path)
+    memory_path = default_memory_path(entry.path, cfg.target_lang)
     memory = None
     if memory_path.exists():
         try:
@@ -462,7 +595,8 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
             "note": "Перевод остановлен, готовые блоки сохранены в памяти переводов",
         }
         job.emit(
-            f"Остановлено: готово {stats.cached + stats.translated} из {stats.segments}, "
+            f"Остановлено: готово {stats.cached + stats.translated + stats.verbatim} "
+            f"из {stats.segments}, "
             "повторный запуск продолжит с этого места"
         )
         return
@@ -487,11 +621,26 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         )
 
     audit = None
+    auto_fix_result = None
     if auto_audit:
+        fresh = replace(
+            entry,
+            source_lang=cfg.source_lang,
+            target_lang=cfg.target_lang,
+            output=str(output),
+        )
         try:
-            audit = _audit(job, entry, chapters)
+            audit = _audit(job, fresh, chapters)
         except Exception as exc:  # noqa: BLE001 - audit must not fail the translation
             job.emit(f"Внимание: аудит не выполнен: {exc}")
+        else:
+            if auto_fix:
+                try:
+                    audit, auto_fix_result = _auto_fix_after_translate(
+                        job, fresh, output, audit, model, think, chapters
+                    )
+                except Exception as exc:  # noqa: BLE001 - перевод уже сохранён
+                    job.emit(f"Внимание: автоисправление не выполнено: {exc}")
 
     job.result = {
         "output": str(output),
@@ -503,6 +652,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
             else None
         ),
         "audit": (audit or {}).get("summary"),
+        "auto_fix": auto_fix_result,
     }
 
 
@@ -579,8 +729,6 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         args.append("--no-think")
     if options.get("dry_run"):
         args.append("--dry-run")
-    if options.get("force"):
-        args.append("--force")
 
     job.emit(f"Точечная правка моделью {model}")
     _run_cli(job, args)
@@ -594,25 +742,20 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     try:
         result = _audit(job, entry)
         after = result.get("summary") or {}
-        record = _last_jsonl(fixes_log_path(entry.path))
-        last_fix = {
-            "time": now_iso(),
-            "keys": sorted(keys)
+        last_fix = _write_last_fix(
+            entry,
+            sorted(keys)
             or sorted(
                 f"{finding.get('chapter')}:{finding.get('block')}" for finding in selected
             ),
-            "findings": len(selected),
-            "blocks": len(blocks),
-            "translated": record.get("translated"),
-            "changed": record.get("changed"),
-            "unchanged_blocks": record.get("unchanged_blocks") or [],
-            "before": before,
-            "after": {
+            before,
+            {
                 "errors": int(after.get("errors") or 0),
                 "warnings": int(after.get("warnings") or 0),
             },
-        }
-        write_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json", last_fix)
+            findings=len(selected),
+            blocks=len(blocks),
+        )
         job.result = {"audit": after, "last_fix": last_fix}
     except Exception as exc:  # noqa: BLE001
         job.emit(f"Внимание: повторный аудит не выполнен: {exc}")
@@ -622,7 +765,16 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
 def build_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     cfg = load_config()
     model = (options.get("model") or cfg.glossary_model or cfg.model).strip()
-    args = ["glossary", entry.path, "--model", model]
+    args = [
+        "glossary",
+        entry.path,
+        "--model",
+        model,
+        "--from",
+        entry.source_lang,
+        "--to",
+        entry.target_lang,
+    ]
     if options.get("fresh"):
         args.append("--fresh")
     if options.get("think"):

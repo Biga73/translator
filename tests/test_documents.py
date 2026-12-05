@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
+from translator.documents.loader import read_metadata
 from translator.documents.chunker import Segment, chunk_indices, format_chunk, parse_marked
+
+
+def test_read_metadata_without_parsing_chapters(sample_epub):
+    assert read_metadata(sample_epub) == ("Sample Book", "")
 
 
 def test_extracts_chapters_and_blocks(sample_epub):
