@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,19 +49,25 @@ class Chapter:
     def texts(self) -> list[str]:
         return [template.text for template in self.templates]
 
+    def replace_block(self, index: int, translated: str, template: Template | None = None) -> None:
+        """Переписать один блок. Шаблон можно взять из другой главы (исходника)."""
+        template = template or self.templates[index]
+        try:
+            nodes = rebuild(translated, template, self.soup)
+        except InlineMismatch:
+            nodes = [strip_tokens(translated)]
+        element = self.elements[index]
+        element.clear()
+        for node in nodes:
+            element.append(node)
+
     def apply(self, translations: list[str]) -> None:
         if len(translations) != len(self.elements):
             raise ValueError(
                 f"{self.name}: ожидалось {len(self.elements)} переводов, получено {len(translations)}"
             )
-        for element, template, translated in zip(self.elements, self.templates, translations):
-            try:
-                nodes = rebuild(translated, template, self.soup)
-            except InlineMismatch:
-                nodes = [strip_tokens(translated)]
-            element.clear()
-            for node in nodes:
-                element.append(node)
+        for index, translated in enumerate(translations):
+            self.replace_block(index, translated)
 
 
 class EpubDocument:
@@ -107,7 +115,21 @@ class EpubDocument:
             for comment in chapter.soup.find_all(string=lambda text: isinstance(text, Comment)):
                 comment.extract()
             chapter.item.set_content(str(chapter.soup).encode("utf-8"))
-        ok = epub.write_epub(str(destination), self.book, {"raise_exceptions": True})
-        if ok is False:
-            raise RuntimeError(f"EPUB не сохранён: {destination}")
+        # Пишем рядом и подменяем только после проверки: сбой посреди записи
+        # не должен уничтожить уже готовый перевод.
+        handle, temporary = tempfile.mkstemp(
+            prefix=f".{destination.stem}.", suffix=".epub", dir=destination.parent
+        )
+        os.close(handle)
+        try:
+            ok = epub.write_epub(temporary, self.book, {"raise_exceptions": True})
+            if ok is False:
+                raise RuntimeError(f"EPUB не сохранён: {destination}")
+            check = epub.read_epub(temporary)
+            if not list(check.get_items()):
+                raise RuntimeError(f"EPUB не сохранён: {destination}")
+            os.replace(temporary, destination)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
         return destination

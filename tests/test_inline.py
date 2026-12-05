@@ -78,3 +78,57 @@ def test_stray_marker_invalidates_template():
 
 def test_strip_tokens_removes_stray_markers():
     assert strip_tokens("Почему бы ⟦1⟧не⟧⟦/1⟧ задержаться?") == "Почему бы не задержаться?"
+
+
+def test_lookalike_tokens_restore_formatting():
+    soup = make_soup("<p>THROUGH THE <span class=\"t6\">DOOR</span> of his office.</p>")
+    template = build_template(soup.p)
+    nodes = rebuild("ЧЕРЕЗ 〖1〗ДВЕРЬ〖/1〗 его кабинета.", template, soup)
+    paragraph = soup.new_tag("p")
+    for node in nodes:
+        paragraph.append(node)
+    assert paragraph.span.get_text() == "ДВЕРЬ"
+    assert "〖" not in paragraph.get_text()
+
+
+def test_strip_tokens_removes_lookalike_markers():
+    assert strip_tokens("меня увидеть 〖1〗.〖/1〗") == "меня увидеть ."
+
+
+def test_stray_lookalike_bracket_invalidates_template():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert not template.is_valid("Он не мог 〖1〗не⟧ пойти.")
+
+
+def test_malformed_closing_marker_is_restored():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert template.is_valid("Он не мог ⟦1⟧не/1] пойти.")
+    nodes = rebuild("Он не мог ⟦1⟧не/1] пойти.", template, soup)
+    paragraph = soup.new_tag("p")
+    for node in nodes:
+        paragraph.append(node)
+    assert paragraph.em.get_text() == "не"
+    assert paragraph.get_text() == "Он не мог не пойти."
+
+
+def test_strip_tokens_removes_malformed_closing_markers():
+    assert strip_tokens("/1]] «Спасибо, мэм».") == "«Спасибо, мэм»."
+    assert strip_tokens("Тайна silentium universi/1]], молчания Вселенной.") == (
+        "Тайна silentium universi, молчания Вселенной."
+    )
+    assert strip_tokens("«Кэш/1]», — сказала Холмс.") == "«Кэш», — сказала Холмс."
+    assert strip_tokens("[артефакт] остался.") == "[артефакт] остался."
+
+
+def test_malformed_closing_without_opening_is_invalid():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert not template.is_valid("Он не мог /1] пойти.")
+
+
+def test_chunk_marker_in_translation_invalidates_template():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert not template.is_valid("Он не мог ⟦1⟧не⟦/1⟧ пойти. [[1]]")

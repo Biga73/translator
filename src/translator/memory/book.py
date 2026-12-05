@@ -38,6 +38,8 @@ class BookMemory:
     source: str = ""
     sha256: str = ""
     model: str = ""
+    source_lang: str = ""
+    target_lang: str = ""
     created_at: str = ""
     characters: list[Character] = field(default_factory=list)
     terms: list[Term] = field(default_factory=list)
@@ -171,6 +173,8 @@ def memory_from_dict(data: dict) -> BookMemory:
         source=str(data.get("source") or ""),
         sha256=str(data.get("sha256") or ""),
         model=str(data.get("model") or ""),
+        source_lang=str(data.get("source_lang") or ""),
+        target_lang=str(data.get("target_lang") or ""),
         created_at=str(data.get("created_at") or ""),
         characters=characters,
         terms=terms,
@@ -197,6 +201,8 @@ def merge_memory(existing: BookMemory, fresh: BookMemory) -> BookMemory:
         source=fresh.source or existing.source,
         sha256=fresh.sha256 or existing.sha256,
         model=fresh.model or existing.model,
+        source_lang=fresh.source_lang or existing.source_lang,
+        target_lang=fresh.target_lang or existing.target_lang,
         created_at=fresh.created_at or existing.created_at,
         style=_union_strings(existing.style, fresh.style),
         dialogue=_union_strings(existing.dialogue, fresh.dialogue),

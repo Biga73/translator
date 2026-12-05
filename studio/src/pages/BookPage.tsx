@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, BookDetail, Bootstrap, errText, Job, ModelInfo } from '../api'
 import { Cover } from '../Cover'
 import { useInterval, useJob } from '../hooks'
@@ -25,6 +25,10 @@ import MemoryTab from './MemoryTab'
 type Notify = (kind: 'ok' | 'err' | 'info' | 'warn', text: string) => void
 type TabKey = 'translate' | 'quality' | 'memory'
 
+// Последняя карточка книги живёт между переходами: при возврате страница
+// рисуется сразу из кэша, а свежие данные приходят следом.
+const detailCache = new Map<string, BookDetail>()
+
 function initialTab(): TabKey {
   const value = window.location.hash.replace(/^#/, '').split('/')[3]
   return value === 'quality' || value === 'memory' ? value : 'translate'
@@ -45,7 +49,7 @@ export default function BookPage({
   onBack: () => void
   onRefresh: () => void
 }) {
-  const [detail, setDetail] = useState<BookDetail | null>(null)
+  const [detail, setDetail] = useState<BookDetail | null>(() => detailCache.get(id) ?? null)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<TabKey>(initialTab)
   const [autoTab, setAutoTab] = useState(true)
@@ -54,22 +58,36 @@ export default function BookPage({
     model: bootstrap.config.model,
     chapters: null,
     think: false,
+    sourceLang: bootstrap.config.source_lang,
+    targetLang: bootstrap.config.target_lang,
     autoAudit: true,
+    autoFix: true,
   })
+  const pairBook = useRef('')
 
   const load = async (quiet = false) => {
     try {
       const next = await api.book(id)
+      detailCache.set(id, next)
       setDetail(next)
       setError('')
       if (next.job) setJobId(next.job.id)
+      if (pairBook.current !== next.book.id) {
+        pairBook.current = next.book.id
+        setOptions((prev) => ({
+          ...prev,
+          sourceLang: next.book.source_lang,
+          targetLang: next.book.target_lang,
+        }))
+      }
     } catch (err) {
-      setError(errText(err))
+      if (!detailCache.has(id)) setError(errText(err))
     }
   }
 
   useEffect(() => {
-    setDetail(null)
+    setDetail(detailCache.get(id) ?? null)
+    setError('')
     setJobId(null)
     setAutoTab(true)
     load()
@@ -101,7 +119,24 @@ export default function BookPage({
     load(true)
     onRefresh()
     if (finished.status === 'done') {
-      if (finished.kind === 'translate') notify('ok', 'Перевод завершён — файл сохранён')
+      if (finished.kind === 'translate') {
+        const autoFix = finished.result?.auto_fix as
+          | {
+              before: { errors: number }
+              after: { errors: number }
+              changed: number | null
+              blocks: number | null
+            }
+          | null
+          | undefined
+        notify(
+          'ok',
+          autoFix
+            ? `Перевод завершён: ошибок ${autoFix.before.errors} → ${autoFix.after.errors}` +
+                (autoFix.changed != null ? `, изменилось ${autoFix.changed} из ${autoFix.blocks} блоков` : '')
+            : 'Перевод завершён — файл сохранён',
+        )
+      }
       if (finished.kind === 'audit') notify('ok', 'Аудит завершён')
       if (finished.kind === 'fix') {
         const lastFix = finished.result?.last_fix as
@@ -133,12 +168,19 @@ export default function BookPage({
   }
 
   const startTranslate = async () => {
+    if (options.sourceLang === options.targetLang) {
+      notify('err', 'Выберите разные языки источника и перевода')
+      return
+    }
     try {
       const created = await api.translate(id, {
         model: options.model,
         chapters: options.chapters,
         think: options.think,
+        source_lang: options.sourceLang,
+        target_lang: options.targetLang,
         auto_audit: options.autoAudit,
+        auto_fix: options.autoFix,
       })
       setJobId(created.id)
       changeTab('translate')
@@ -288,7 +330,7 @@ export default function BookPage({
                 </Btn>
                 {detail.output.path && (
                   <Btn size="sm" variant="soft" onClick={() => reveal('output')}>
-                    <IconSparkles className="h-3.5 w-3.5" /> Открыть EPUB
+                    <IconSparkles className="h-3.5 w-3.5" /> Открыть книгу
                   </Btn>
                 )}
                 {detail.output.path ? (
@@ -385,6 +427,7 @@ export default function BookPage({
           detail={detail}
           job={job}
           models={models}
+          languages={bootstrap.config.languages}
           online={online}
           options={options}
           onOptions={setOptions}

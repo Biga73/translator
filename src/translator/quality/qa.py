@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..documents.chunker import Segment
+from ..verbatim import is_verbatim
 
 MIN_RATIO = 0.4
 MAX_RATIO = 3.0
@@ -28,6 +29,7 @@ def check(
     targets: list[str | None],
     min_ratio: float = MIN_RATIO,
     max_ratio: float = MAX_RATIO,
+    keep: tuple[str, ...] = (),
 ) -> list[Issue]:
     issues: list[Issue] = []
     for segment, target in zip(segments, targets):
@@ -37,6 +39,8 @@ def check(
         source_text = _normalized(segment.text)
         target_text = _normalized(target)
         if source_text.lower() == target_text.lower():
+            if is_verbatim(source_text, keep):
+                continue
             issues.append(Issue(segment.chapter, segment.block, "не переведено (совпадает с исходником)"))
             continue
         ratio = len(target_text) / max(1, len(source_text))

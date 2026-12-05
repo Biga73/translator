@@ -94,6 +94,7 @@ def build_glossary(
     candidates: list[Candidate],
     client: OllamaClient,
     target_lang: str = "ru",
+    source_lang: str = "en",
     title: str = "",
     author: str = "",
     source: str = "",
@@ -140,7 +141,7 @@ def build_glossary(
             _write_checkpoint(checkpoint, sha256, model or client.model, done, failed)
 
     elapsed = time.perf_counter() - started
-    memory = _to_memory(done, selected, target_lang, source, sha256, model or client.model)
+    memory = _to_memory(done, selected, target_lang, source_lang, source, sha256, model or client.model)
     kept = len(memory.characters) + len(memory.terms)
     unanswered = [candidate.text for candidate in selected if _key(candidate.text) not in done]
     return GlossaryResult(
@@ -259,6 +260,7 @@ def _to_memory(
     entries: dict[str, dict],
     selected: list[Candidate],
     target_lang: str,
+    source_lang: str,
     source: str,
     sha256: str,
     model: str,
@@ -295,6 +297,8 @@ def _to_memory(
         source=source,
         sha256=sha256,
         model=model,
+        source_lang=source_lang,
+        target_lang=target_lang,
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         characters=characters,
         terms=terms,

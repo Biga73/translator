@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
 from ebooklib import epub
 
 from translator.cli import main
@@ -16,12 +17,16 @@ from translator.tm.store import TranslationMemory
 
 
 def write_book(path, blocks: list[str]) -> None:
+    write_html_book(path, "".join(f"<p>{text}</p>" for text in blocks))
+
+
+def write_html_book(path, html: str) -> None:
     book = epub.EpubBook()
     book.set_identifier("repair-book")
     book.set_title("Repair Book")
     book.set_language("en")
     chapter = epub.EpubHtml(title="Chapter", file_name="ch1.xhtml", lang="en")
-    chapter.content = "".join(f"<p>{text}</p>" for text in blocks)
+    chapter.content = html
     book.add_item(chapter)
     book.toc = (chapter,)
     book.add_item(epub.EpubNcx())
@@ -182,22 +187,110 @@ def test_fix_retranslates_only_invalidated_block(tmp_path, monkeypatch):
     assert records[-1]["unchanged_blocks"] == []
 
 
-def test_fix_refuses_empty_memory(tmp_path, monkeypatch):
+def prepare_gapped_book(tmp_path, cached_blocks: int) -> tuple:
+    blocks = [
+        f"Sentence {index} is long enough to look like prose to the audit checks."
+        for index in range(40)
+    ]
+    source = tmp_path / "gapped.epub"
+    write_book(source, blocks)
+    document = EpubDocument(source)
+    document.chapters[0].apply([f"RU:{block}" for block in blocks])
+    output = tmp_path / "gapped.ru.epub"
+    document.save(output)
+
+    database = tmp_path / "gapped.sqlite3"
+    tm = TranslationMemory(database)
+    for block in blocks[:cached_blocks]:
+        tm.put(block, f"RU:{block}", "en", "ru")
+    tm.commit()
+    tm.close()
+
+    report_json = tmp_path / "gapped.audit.json"
+    write_json(
+        report_json,
+        {
+            "findings": [
+                {"chapter": 0, "block": 1, "kind": "числа", "severity": "error"},
+            ]
+        },
+    )
+    return source, output, database, report_json
+
+
+def _patch_fix_paths(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "translator.cli.run_log_path", lambda path: tmp_path / "gapped.run.json"
+    )
+    monkeypatch.setattr(
+        "translator.cli.fixes_log_path", lambda path: tmp_path / "gapped.fixes.jsonl"
+    )
+    monkeypatch.setattr(
+        "translator.cli.fix_issues_log_path",
+        lambda path: tmp_path / "gapped.fix.issues.jsonl",
+    )
+
+
+def test_fix_reuses_memory_and_fills_gap(tmp_path, monkeypatch):
+    source, output, database, report_json = prepare_gapped_book(tmp_path, cached_blocks=39)
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    assert fake.calls >= 1
+    tm = TranslationMemory(database)
+    assert tm.get("Sentence 1 is long enough to look like prose to the audit checks.", "en", "ru")
+    tm.close()
+
+
+def test_fix_works_with_incomplete_memory(tmp_path, monkeypatch):
+    source, output, database, report_json = prepare_gapped_book(tmp_path, cached_blocks=10)
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    assert fake.calls >= 1
+    tm = TranslationMemory(database)
+    assert tm.count() == 40
+    tm.close()
+
+
+def test_fix_works_with_empty_memory(tmp_path, monkeypatch):
     source, output, _database, _blocks, _second, _report, report_json = prepare_book(tmp_path)
     empty = tmp_path / "empty.sqlite3"
     TranslationMemory(empty).close()
 
     fake = FakeClient()
     monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
-    monkeypatch.setattr(
-        "translator.cli.run_log_path", lambda path: tmp_path / "book.run.json"
-    )
-    monkeypatch.setattr(
-        "translator.cli.fixes_log_path", lambda path: tmp_path / "book.fixes.jsonl"
-    )
-    monkeypatch.setattr(
-        "translator.cli.fix_issues_log_path", lambda path: tmp_path / "book.fix.issues.jsonl"
-    )
+    _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
         [
@@ -211,5 +304,333 @@ def test_fix_refuses_empty_memory(tmp_path, monkeypatch):
             str(report_json),
         ]
     )
+
+    assert code == 0
+    assert fake.calls >= 1
+    tm = TranslationMemory(empty)
+    assert tm.count() == 2
+    tm.close()
+
+
+def test_translate_refuses_to_overwrite_source(tmp_path):
+    source = tmp_path / "book.epub"
+    write_book(source, ["A sentence long enough to be prose for the pipeline."])
+    before = source.read_bytes()
+
+    code = main(["translate", str(source), "--out", str(source)])
+
     assert code == 1
-    assert fake.calls == 0
+    assert source.read_bytes() == before
+
+
+def test_save_keeps_previous_file_when_write_fails(tmp_path, monkeypatch):
+    import translator.documents.epub as epub_module
+
+    write_book(tmp_path / "book.epub", ["First sentence."])
+    document = EpubDocument(tmp_path / "book.epub")
+    output = tmp_path / "book.ru.epub"
+    output.write_bytes(b"previous-epub")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("диск переполнен")
+
+    monkeypatch.setattr(epub_module.epub, "write_epub", fail)
+    with pytest.raises(RuntimeError):
+        document.save(output)
+
+    assert output.read_bytes() == b"previous-epub"
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
+
+
+def test_save_replaces_file_after_readable_check(tmp_path):
+    write_book(tmp_path / "book.epub", ["First sentence."])
+    document = EpubDocument(tmp_path / "book.epub")
+    output = tmp_path / "book.ru.epub"
+    output.write_bytes(b"stale")
+
+    document.save(output)
+
+    assert EpubDocument(output).chapters
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
+
+
+def test_fix_preserves_blocks_outside_selection(tmp_path, monkeypatch):
+    blocks = [
+        "The first sentence is long enough to look like prose to the audit checks.",
+        "The second sentence is long enough to look like prose to the audit checks.",
+    ]
+    source = tmp_path / "manual.epub"
+    write_book(source, blocks)
+    document = EpubDocument(source)
+    document.chapters[0].apply([f"RU:{blocks[0]}", "Ручная правка второго абзаца."])
+    output = tmp_path / "manual.ru.epub"
+    document.save(output)
+
+    database = tmp_path / "manual.sqlite3"
+    tm = TranslationMemory(database)
+    tm.put(blocks[0], f"RU:{blocks[0]}", "en", "ru")
+    tm.put(blocks[1], f"RU:{blocks[1]}", "en", "ru")
+    tm.commit()
+    tm.close()
+
+    report_json = tmp_path / "manual.audit.json"
+    write_json(
+        report_json,
+        {"findings": [{"chapter": 0, "block": 0, "kind": "числа", "severity": "error"}]},
+    )
+
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    texts = EpubDocument(output).chapters[0].texts()
+    assert texts[0] == f"RU:{blocks[0]}"
+    assert texts[1] == "Ручная правка второго абзаца."
+
+
+def test_fix_restores_inline_link_from_source(tmp_path, monkeypatch):
+    source = tmp_path / "link.epub"
+    write_html_book(
+        source, '<p>See <a href="ch2.xhtml">the map</a> now, it is important.</p>'
+    )
+    document = EpubDocument(source)
+    source_text = document.chapters[0].texts()[0]
+    document.chapters[0].apply(["Смотрите карту, это важно."])
+    output = tmp_path / "link.ru.epub"
+    document.save(output)
+    assert EpubDocument(output).chapters[0].elements[0].find("a") is None
+
+    database = tmp_path / "link.sqlite3"
+    tm = TranslationMemory(database)
+    tm.put(source_text, "Смотрите ⟦1⟧карту⟦/1⟧, это важно.", "en", "ru")
+    tm.commit()
+    tm.close()
+
+    report_json = tmp_path / "link.audit.json"
+    write_json(
+        report_json,
+        {"findings": [{"chapter": 0, "block": 0, "kind": "inline-разметка", "severity": "error"}]},
+    )
+
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    link = EpubDocument(output).chapters[0].elements[0].find("a")
+    assert link is not None
+    assert link.get("href") == "ch2.xhtml"
+
+
+class DigitDroppingClient:
+    """Первый проход теряет числа, повторный — переводит их правильно."""
+
+    def __init__(self, **kwargs) -> None:
+        self.calls = 0
+
+    def has_model(self) -> bool:
+        return True
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        self.calls += 1
+        drop = self.calls == 1
+
+        def render(content: str) -> str:
+            return "RU:" + (re.sub(r"\d+", "", content) if drop else content)
+
+        markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
+        if markers:
+            text = "\n".join(
+                f"[[{number}]] {render(content)}" for number, content in markers
+            )
+        else:
+            text = "RU:" + user.strip().splitlines()[-1]
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def _patch_translate_paths(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "translator.cli.run_log_path", lambda path: tmp_path / "auto.run.json"
+    )
+    monkeypatch.setattr(
+        "translator.cli.issues_log_path", lambda path: tmp_path / "auto.issues.jsonl"
+    )
+    monkeypatch.setattr(
+        "translator.cli.fix_issues_log_path",
+        lambda path: tmp_path / "auto.fix.issues.jsonl",
+    )
+    monkeypatch.setattr(
+        "translator.cli.fixes_log_path", lambda path: tmp_path / "auto.fixes.jsonl"
+    )
+    monkeypatch.setattr("translator.cli.reports_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "translator.cli.default_memory_path",
+        lambda path, *args, **kwargs: tmp_path / "missing.yaml",
+    )
+
+
+def test_translate_auto_fixes_errors_after_translation(tmp_path, monkeypatch):
+    source = tmp_path / "auto.epub"
+    write_book(source, ["There were 137 ships in the harbor that morning."])
+    output = tmp_path / "auto.ru.epub"
+    database = tmp_path / "auto.sqlite3"
+
+    fake = DigitDroppingClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_translate_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "translate",
+            str(source),
+            "--out",
+            str(output),
+            "--db",
+            str(database),
+            "--model",
+            "fake",
+        ]
+    )
+
+    assert code == 0
+    assert fake.calls == 2
+    assert "137" in EpubDocument(output).chapters[0].texts()[0]
+    assert audit_books(source, output).errors == []
+    assert (tmp_path / "auto.fixes.jsonl").exists()
+
+
+def test_translate_can_skip_auto_fix(tmp_path, monkeypatch):
+    source = tmp_path / "skip.epub"
+    write_book(source, ["There were 137 ships in the harbor that morning."])
+    output = tmp_path / "skip.ru.epub"
+    database = tmp_path / "skip.sqlite3"
+
+    fake = DigitDroppingClient()
+    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    _patch_translate_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "translate",
+            str(source),
+            "--out",
+            str(output),
+            "--db",
+            str(database),
+            "--model",
+            "fake",
+            "--no-auto-fix",
+        ]
+    )
+
+    assert code == 0
+    assert fake.calls == 1
+    assert "137" not in EpubDocument(output).chapters[0].texts()[0]
+    assert audit_books(source, output).errors
+
+
+def test_studio_auto_fix_selected_errors_and_records_result(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from translator.studio import jobs
+    from translator.studio.library import BookEntry
+
+    report_path = tmp_path / "audit.json"
+    write_json(
+        report_path,
+        {
+            "findings": [
+                {"chapter": 0, "block": 1, "kind": "числа", "severity": "error"},
+                {"chapter": 0, "block": 2, "kind": "структура", "severity": "error"},
+                {"chapter": 0, "block": 3, "kind": "длина", "severity": "warning"},
+            ]
+        },
+    )
+    (tmp_path / "fixes.jsonl").write_text(
+        json.dumps(
+            {
+                "findings": 1,
+                "blocks": 1,
+                "translated": 1,
+                "cached": 0,
+                "changed": 1,
+                "unchanged_blocks": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    entry = BookEntry(
+        id="b",
+        path=str(tmp_path / "book.epub"),
+        title="t",
+        author="a",
+        size=1,
+        target_lang="ru",
+        output=str(tmp_path / "book.ru.epub"),
+    )
+    audit = {
+        "path": str(report_path),
+        "summary": {"errors": 2, "warnings": 1},
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(_job, args):
+        calls.append(args)
+        return 0
+
+    def fake_audit(_job, _entry, chapters=None):
+        assert chapters == 3
+        return {"path": str(report_path), "summary": {"errors": 0, "warnings": 1}}
+
+    monkeypatch.setattr(jobs, "_run_cli", fake_run)
+    monkeypatch.setattr(jobs, "_audit", fake_audit)
+    monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
+    monkeypatch.setattr(jobs, "fixes_log_path", lambda path: tmp_path / "fixes.jsonl")
+
+    job = jobs.Job(id="j", kind="translate", book_id="b", book_title="t")
+    _audit_result, info = jobs._auto_fix_after_translate(
+        job, entry, Path(entry.output), audit, "fake", False, 3
+    )
+
+    assert calls[0][:2] == ["fix", entry.path]
+    assert calls[0][calls[0].index("--severity") + 1] == "error"
+    assert calls[0][calls[0].index("--chapters") + 1] == "3"
+    assert info == {
+        "before": {"errors": 2, "warnings": 1},
+        "after": {"errors": 0, "warnings": 1},
+        "changed": 1,
+        "blocks": 1,
+    }
+    last_fix = json.loads((tmp_path / "book.last-fix.json").read_text(encoding="utf-8"))
+    assert last_fix["keys"] == ["0:1"]
+    assert last_fix["findings"] == 1
+    assert last_fix["changed"] == 1

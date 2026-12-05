@@ -41,6 +41,23 @@ class TranslationMemory:
         row = cursor.fetchone()
         return row[0] if row else None
 
+    def existing_hashes(
+        self, hashes: set[str] | list[str], src_lang: str, tgt_lang: str
+    ) -> set[str]:
+        """Какие из хэшей уже есть в TM: одна пачка запросов вместо N SELECT."""
+        unique = list(dict.fromkeys(hashes))
+        found: set[str] = set()
+        for start in range(0, len(unique), 900):
+            part = unique[start : start + 900]
+            placeholders = ",".join("?" * len(part))
+            cursor = self.conn.execute(
+                "SELECT src_hash FROM segments "
+                f"WHERE src_lang=? AND tgt_lang=? AND src_hash IN ({placeholders})",
+                (src_lang, tgt_lang, *part),
+            )
+            found.update(row[0] for row in cursor)
+        return found
+
     def put(
         self,
         source: str,

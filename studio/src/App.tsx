@@ -40,6 +40,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false)
   const [toasts, setToasts] = useState<Toast[]>([])
   const counter = useRef(0)
+  const scrollRef = useRef<HTMLDivElement>(null)
 
   const notify = useCallback<Notify>((kind, text) => {
     counter.current += 1
@@ -71,6 +72,10 @@ export default function App() {
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [refresh])
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo(0, 0)
+  }, [route])
 
   useEffect(() => {
     document.title =
@@ -158,7 +163,10 @@ export default function App() {
         onRefresh={() => refresh()}
       />
 
-      <div className="relative z-10 lg:pl-[248px]">
+      <div
+        ref={scrollRef}
+        className="app-scroll relative z-10 h-screen overflow-y-auto overscroll-contain lg:pl-[248px]"
+      >
         <MobileBar route={route} active={active} onClick={(path) => navigate(path)} />
         <main className="px-4 pb-14 pt-5 sm:px-6 lg:px-8 lg:pt-8">{page}</main>
       </div>
@@ -198,7 +206,7 @@ function Sidebar({
         </div>
         <div className="min-w-0">
           <div className="text-[13.5px] font-semibold tracking-tight text-white">Translator Studio</div>
-          <div className="text-[10px] text-slate-500">локальный EPUB-перевод</div>
+          <div className="text-[10px] text-slate-500">локальный перевод книг</div>
         </div>
       </div>
 

@@ -11,8 +11,30 @@ LANG_NAMES = {
 }
 
 
+LANG_ALIASES = {
+    "ua": "uk",
+    "ukr": "uk",
+    "eng": "en",
+    "rus": "ru",
+}
+
+
+def normalize_lang(code: str) -> str:
+    code = (code or "").strip().lower()
+    return LANG_ALIASES.get(code, code)
+
+
+def ensure_lang(code: str, field: str = "язык") -> str:
+    code = normalize_lang(code)
+    if code not in LANG_NAMES:
+        raise ValueError(
+            f"Неизвестный {field}: {code!r}. Доступны: {', '.join(sorted(LANG_NAMES))}"
+        )
+    return code
+
+
 def lang_name(code: str) -> str:
-    return LANG_NAMES.get(code.lower(), code)
+    return LANG_NAMES.get(normalize_lang(code), code)
 
 
 def system_prompt(source_lang: str, target_lang: str) -> str:

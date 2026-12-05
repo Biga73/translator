@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from ..config import PROJECT_ROOT
+
 
 @dataclass
 class Glossary:
@@ -22,6 +24,19 @@ class Glossary:
         if kept:
             lines.append("Do not translate these names: " + ", ".join(kept))
         return "\n".join(lines)
+
+
+def default_glossary_path(source_lang: str, target_lang: str) -> Path | None:
+    base = PROJECT_ROOT / "glossary"
+    pair = base / f"names.{source_lang}-{target_lang}.yaml"
+    if pair.exists():
+        return pair
+    if (source_lang, target_lang) == ("en", "ru"):
+        # До появления языковых пар глоссарий назывался просто names.yaml.
+        legacy = base / "names.yaml"
+        if legacy.exists():
+            return legacy
+    return None
 
 
 def load_glossary(path: str | Path | None) -> Glossary | None:

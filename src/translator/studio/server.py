@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from ..config import PROJECT_ROOT, load_config, resolve_path
 from ..llm.client import OllamaClient, OllamaError
+from ..llm.prompts import LANG_NAMES
 from ..memory.analyzer import default_memory_path
 from ..tm.store import TranslationMemory
 from . import jobs, library
@@ -113,6 +114,9 @@ def bootstrap():
             "max_blocks": cfg.max_blocks,
             "source_lang": cfg.source_lang,
             "target_lang": cfg.target_lang,
+            "languages": [
+                {"code": code, "name": name} for code, name in LANG_NAMES.items()
+            ],
         },
         "ollama": {"online": online, "models": models, "error": error},
         "paths": {
@@ -153,7 +157,7 @@ def library_import(body: dict = Body(...)):
     if not path:
         raise HTTPException(400, "Не выбран файл")
     try:
-        target = library.import_epub(path)
+        target = library.import_book(path)
     except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
     entry = library.resolve(library.book_id(target))
@@ -172,8 +176,13 @@ def library_pick():
         root.withdraw()
         root.attributes("-topmost", True)
         path = filedialog.askopenfilename(
-            title="Выберите книгу EPUB",
-            filetypes=[("EPUB", "*.epub"), ("Все файлы", "*.*")],
+            title="Выберите книгу",
+            filetypes=[
+                ("Книги", "*.epub *.docx"),
+                ("EPUB", "*.epub"),
+                ("DOCX", "*.docx"),
+                ("Все файлы", "*.*"),
+            ],
         )
         root.destroy()
         return {"path": path or ""}
@@ -245,7 +254,7 @@ def book_open(book_id: str, body: dict = Body(default={})):
     elif target == "folder":
         path = Path(entry.path).parent
     elif target == "memory":
-        path = default_memory_path(entry.path)
+        path = default_memory_path(entry.path, entry.target_lang)
     else:
         raise HTTPException(400, "Неизвестная цель")
     if not path.exists():
@@ -257,8 +266,11 @@ def book_open(book_id: str, body: dict = Body(default={})):
 
 
 @app.get("/api/glossary")
-def glossary():
-    return library.glossary_data()
+def glossary(source_lang: str = "", target_lang: str = ""):
+    cfg = load_config()
+    return library.glossary_data(
+        source_lang or cfg.source_lang, target_lang or cfg.target_lang
+    )
 
 
 def _start(kind: str, entry: library.BookEntry, options: dict[str, Any], runner):
@@ -286,7 +298,10 @@ def start_translate(book_id: str, body: dict = Body(...)):
         "model": model,
         "chapters": chapters,
         "think": body.get("think"),
+        "source_lang": body.get("source_lang"),
+        "target_lang": body.get("target_lang"),
         "auto_audit": bool(body.get("auto_audit", True)),
+        "auto_fix": bool(body.get("auto_fix", True)),
     }
     return _start("translate", entry, options, jobs.translate)
 
@@ -307,7 +322,6 @@ def start_fix(book_id: str, body: dict = Body(...)):
         "model": body.get("model"),
         "think": body.get("think"),
         "dry_run": bool(body.get("dry_run", False)),
-        "force": bool(body.get("force", False)),
     }
     return _start("fix", entry, options, jobs.fix)
 

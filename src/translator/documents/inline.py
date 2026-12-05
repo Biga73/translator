@@ -6,12 +6,25 @@ from dataclasses import dataclass
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 TOKEN_RE = re.compile(r"⟦(/?)(\d+)⟧")
+# Модели иногда отвечают «похожими» скобками: 〖1〗 или 【1】 вместо ⟦1⟧.
+TOKEN_ALIASES = re.compile(r"[〖【](/?)(\d+)[〗】]")
+# И ломают закрывающий маркер: ⟦/1⟧ → /1]] или /1].
+MALFORMED_CLOSING = re.compile(r"\[{0,2}/(\d+)\]{1,2}")
+CHUNK_MARKER = re.compile(r"\[\[\d+\]\]")
+TOKEN_BRACKETS = re.compile(r"[⟦⟧〖〗【】]")
 VOID_TAGS = {"br", "img", "hr", "wbr"}
 SKIP_TAGS = {"script", "style"}
 
 
 class InlineMismatch(ValueError):
     pass
+
+
+def normalize_tokens(text: str) -> str:
+    text = TOKEN_ALIASES.sub(
+        lambda match: f"⟦{match.group(1)}{match.group(2)}⟧", text
+    )
+    return MALFORMED_CLOSING.sub(lambda match: f"⟦/{match.group(1)}⟧", text)
 
 
 @dataclass
@@ -21,17 +34,26 @@ class Template:
     order: list[tuple[str, int]]
 
     def sequence(self, translated: str) -> list[tuple[str, int]]:
-        return [(match.group(1), int(match.group(2))) for match in TOKEN_RE.finditer(translated)]
+        normalized = normalize_tokens(translated)
+        return [
+            (match.group(1), int(match.group(2)))
+            for match in TOKEN_RE.finditer(normalized)
+        ]
 
     def is_valid(self, translated: str) -> bool:
-        if _has_stray_markers(translated):
+        normalized = normalize_tokens(translated)
+        if _has_stray_markers(normalized):
             return False
-        return self.sequence(translated) == self.order
+        return self.sequence(normalized) == self.order
 
 
 def _has_stray_markers(text: str) -> bool:
     without_tokens = TOKEN_RE.sub("", text)
-    return "⟦" in without_tokens or "⟧" in without_tokens
+    if TOKEN_BRACKETS.search(without_tokens):
+        return True
+    if CHUNK_MARKER.search(without_tokens):
+        return True
+    return bool(MALFORMED_CLOSING.search(without_tokens))
 
 
 def build_template(element: Tag) -> Template:
@@ -64,7 +86,10 @@ def build_template(element: Tag) -> Template:
 
 
 def strip_tokens(text: str) -> str:
-    cleaned = TOKEN_RE.sub("", text).replace("⟦", "").replace("⟧", "")
+    cleaned = normalize_tokens(text)
+    cleaned = TOKEN_RE.sub("", cleaned)
+    cleaned = CHUNK_MARKER.sub("", cleaned)
+    cleaned = TOKEN_BRACKETS.sub("", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
@@ -76,6 +101,7 @@ def _append(target: Tag | None, nodes: list, item: object) -> None:
 
 
 def rebuild(translated: str, template: Template, soup: BeautifulSoup) -> list:
+    translated = normalize_tokens(translated)
     if not template.is_valid(translated):
         raise InlineMismatch("маркеры inline-разметки потеряны или переставлены")
 

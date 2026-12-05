@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from ..config import Config
 from ..documents.chunker import Segment, chunk_indices, format_chunk, parse_marked
 from ..documents.epub import Chapter
-from ..documents.inline import strip_tokens
+from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
 from ..llm.client import OllamaClient, OllamaError
@@ -15,6 +15,7 @@ from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
 from ..tm.store import TranslationMemory
+from ..verbatim import same_translation
 from .validate import translation_problem
 
 
@@ -24,6 +25,7 @@ class Stats:
     segments: int = 0
     cached: int = 0
     translated: int = 0
+    verbatim: int = 0
     pending: int = 0
     fallbacks: int = 0
     failed: int = 0
@@ -75,6 +77,7 @@ def translate_chapters(
 ) -> tuple[Stats, list[list[str]]]:
     selected = chapters[:limit_chapters] if limit_chapters else chapters
     stats = Stats(chapters=len(selected))
+    keep = tuple(glossary.keep) if glossary else ()
 
     segments: list[Segment] = []
     for chapter_index, chapter in enumerate(selected):
@@ -89,8 +92,16 @@ def translate_chapters(
     for index, segment in enumerate(segments):
         cached = tm.get(segment.text, cfg.source_lang, cfg.target_lang) if tm else None
         if cached:
-            if segment.template is not None and not segment.template.is_valid(cached):
-                cached = strip_tokens(cached)
+            normalized = normalize_tokens(cached)
+            if segment.template is not None and not segment.template.is_valid(normalized):
+                # Битый маркер в TM — не «почти готовый» перевод: лучше
+                # запросить блок заново, иначе огрызок `/1]]` останется в книге.
+                if MALFORMED_CLOSING.search(cached):
+                    pending.append(index)
+                    continue
+                cached = strip_tokens(normalized)
+            else:
+                cached = normalized
             targets[index] = cached
             stats.cached += 1
         else:
@@ -179,14 +190,21 @@ def translate_chapters(
                     Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
                 )
                 translation = strip_tokens(translation)
-            problem = translation_problem(segment.text, translation)
+            else:
+                translation = normalize_tokens(translation)
+            problem = translation_problem(segment.text, translation, keep=keep)
             if problem:
                 targets[index] = segment.text
                 stats.failed += 1
                 _add_issue(stats, on_issue, Issue(segment.chapter, segment.block, problem))
                 continue
             targets[index] = translation
-            stats.translated += 1
+            if same_translation(segment.text, translation):
+                # Дословные блоки (числа, URL, копирайт) кэшируются как
+                # проверенные: иначе каждый прогон снова спрашивал бы модель.
+                stats.verbatim += 1
+            else:
+                stats.translated += 1
             if tm:
                 tm.put(segments[index].text, translation, cfg.source_lang, cfg.target_lang)
         # Долгая книга может прерваться: сохраняем каждый чанк, чтобы повторный
@@ -210,6 +228,6 @@ def translate_chapters(
     # При остановке часть блоков намеренно пустая — QA по ним дал бы сотни
     # ложных замечаний, поэтому проверяем только законченный прогон.
     if not stats.cancelled:
-        for issue in qa.check(segments, final_targets):
+        for issue in qa.check(segments, final_targets, keep=keep):
             _add_issue(stats, on_issue, issue)
     return stats, _split_targets(selected, final_targets)
