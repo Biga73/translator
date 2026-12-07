@@ -39,6 +39,8 @@ translator eval
 translator eval --dry-run
 translator eval --model gemma4:31b --tests T01,T04
 translator eval --model gemma4:31b --no-think
+translator report                        :: ссылка на issue с готовым текстом
+translator report --text "..." --no-open
 pytest -q
 studio.cmd
 scripts\ollama-parallel.cmd    :: 3 слота в Ollama (нужно для parallel: 3), рестартует трей
@@ -84,6 +86,7 @@ src/translator/
   evaluation/corpus.py — эталоны из testbooks/manifest.json, группы выравнивания
   evaluation/metrics.py — chrF, BLEU, латиница, числа, реплики, заимствование n-грамм
   evaluation/runner.py — прогон модели по эталонам, сводка и markdown-отчёт
+  support.py         — окружение и ссылка на GitHub issue (translator report, кнопка в студии)
   studio/server.py   — FastAPI на 127.0.0.1:8765: библиотека, детали книг, задания
   studio/library.py  — файловое представление книг: вход, выход, аудит, память, обложки
   studio/jobs.py     — JobManager: один активный перевод, прогресс, мягкая остановка
@@ -208,6 +211,17 @@ studio/              — React 18 + Vite + TypeScript + Tailwind (сборка �
    (`cfg.parallel = 1` в `_cmd_eval`): замеры сопоставимы с прежними отчётами, а
    `gemma4:31b` не делит VRAM на слоты. Измерено: 1.92× на 20 чанках (566.8 → 295.0 c)
    и 1.98× на живой главе (69.8 → 35.3 c); chrF 42.25 → 42.2 — в пределах шума.
+17. **Отчёт об ошибке не содержит ни текста книги, ни путей пользователя.**
+    `support.py` готовит не запрос к API, а ссылку `issues/new` с заполненным
+    шаблоном: у репортёра из публичного репозитория нет права писать от имени
+    владельца, а предзаполненная страница работает без токена. В тело попадают
+    команда, хвост замечаний QA (глава/абзац/формулировка — без `source`), номер
+    прогона и окружение. Всё текстовое проходит через `scrub_paths`: от абсолютного
+    пути остаётся имя файла, причём `http://` не должно выглядеть как путь на диске
+    `h:`. Ссылка урезается до `URL_LIMIT`, иначе браузер её оборвёт; новые поля
+    отчёта обязаны так же проходить через `scrub_paths` и `issue_url`. Сборка
+    отчёта не должна требовать сети: `gpu_line` и `ollama_version` молча возвращают
+    «не определена», а тесты заглушают их monkeypatch-ем.
 
 ## Проверка изменений
 

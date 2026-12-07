@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Job } from '../api'
+import { api, errText, Job } from '../api'
 import { IconPause } from './icons-extra'
-import { Pill, Spinner, cx, formatDuration, jobStatusMeta } from '../ui'
+import { Btn, Pill, Spinner, cx, formatDuration, jobStatusMeta } from '../ui'
 
 const TONE: Record<string, string> = {
   info: 'text-slate-400',
@@ -23,11 +23,29 @@ export function JobLog({
 }) {
   const box = useRef<HTMLDivElement>(null)
   const [follow, setFollow] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [report, setReport] = useState('')
   const lines = job?.lines ?? []
 
   useEffect(() => {
     if (follow && box.current) box.current.scrollTop = box.current.scrollHeight
   }, [lines.length, follow])
+
+  useEffect(() => setReport(''), [job?.id])
+
+  async function sendIssue() {
+    if (!job) return
+    setBusy(true)
+    setReport('Готовлю обращение…')
+    try {
+      const res = await api.jobIssue(job.id)
+      setReport(res.opened ? 'Открыл страницу с готовым текстом — проверь и нажми Create issue.' : `Браузер не открылся. Скопируй ссылку: ${res.url}`)
+    } catch (error) {
+      setReport(errText(error))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const meta = job ? jobStatusMeta(job.status) : null
 
@@ -71,6 +89,24 @@ export function JobLog({
           </div>
         ))}
       </div>
+      {job?.error && (
+        <footer className="border-t border-white/[0.05] bg-rose-500/[0.06] px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Btn variant="danger" size="sm" onClick={sendIssue} disabled={busy}>
+              Сообщить об ошибке
+            </Btn>
+            <span className="min-w-0 flex-1 break-words font-mono text-[10.5px] leading-snug text-rose-200/70">
+              {job.error.split('\n')[0]}
+            </span>
+          </div>
+          {report && (
+            <p className="mt-1.5 break-words text-[11px] leading-snug text-slate-400">
+              {busy ? <Spinner className="mr-1.5 inline h-3 w-3 text-rose-300" /> : null}
+              {report}
+            </p>
+          )}
+        </footer>
+      )}
     </section>
   )
 }

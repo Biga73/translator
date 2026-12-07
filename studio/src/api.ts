@@ -317,6 +317,8 @@ export const api = {
 
   job: (id: string, after: number) => get(`/api/jobs/${encodeURIComponent(id)}?after=${after}`) as Promise<Job>,
   stopJob: (id: string) => send(`/api/jobs/${encodeURIComponent(id)}/stop`, 'POST') as Promise<{ stopped: boolean }>,
+  jobIssue: (id: string) =>
+    send(`/api/jobs/${encodeURIComponent(id)}/issue`, 'POST') as Promise<{ url: string; opened: boolean }>,
   activeJob: () => get('/api/jobs') as Promise<QueueState>,
 }
 
