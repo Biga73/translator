@@ -76,7 +76,8 @@ def test_busy_model_rejects_immediate_start_but_accepts_queue():
     def runner(job, entry, options):
         gate.wait(5.0)
 
-    manager.start("translate", _entry("first"), {}, runner)
+    first = manager.start("translate", _entry("first"), {}, runner)
+    assert _wait_until(lambda: first.status == "running"), "первая книга не начала выполняться"
     with pytest.raises(Busy):
         manager.start("translate", _entry("second"), {}, runner)
 
@@ -98,10 +99,11 @@ def test_remove_from_queue_cancels_only_that_job():
             assert gate.wait(5.0)
         done.append(entry.id)
 
-    manager.start("translate", _entry("first"), {}, runner)
+    first = manager.start("translate", _entry("first"), {}, runner)
     dropped = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
     keeper = manager.start("translate", _entry("third"), {}, runner, enqueue=True)
 
+    assert _wait_until(lambda: first.status == "running"), "первая книга не начала выполняться"
     assert manager.remove(dropped.id) is True
     assert dropped.status == "cancelled"
     assert [job.book_id for job in manager.queue()] == ["third"]
