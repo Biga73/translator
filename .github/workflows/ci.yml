@@ -1,0 +1,47 @@
+name: тесты
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  python:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Установка пакета
+        run: python -m pip install -e ".[dev]"
+      - name: pytest
+        run: python -m pytest -q
+
+  studio:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - name: npm ci
+        run: npm ci
+      - name: tsc --noEmit
+        run: npx tsc --noEmit
+      - name: dist собран из этих же исходников
+        continue-on-error: true
+        run: |
+          npm run build
+          git update-index --refresh >/dev/null 2>&1 || true
+          git diff --quiet -- studio/dist || echo "::warning::studio/dist расходится с исходниками — пересобери и закоммить"
