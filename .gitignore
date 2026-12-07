@@ -24,5 +24,6 @@ data/*.sqlite3-shm
 !data/audit/.gitkeep
 !data/studio/.gitkeep
 studio/node_modules/
-studio/dist/
+# studio/dist намеренно в git: клон должен работать с одним только Python,
+# без Node.js. После правок интерфейса — npm run build и коммит вместе с кодом.
 .tmp-shots/
