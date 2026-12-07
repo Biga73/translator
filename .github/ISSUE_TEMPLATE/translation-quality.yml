@@ -1,0 +1,53 @@
+name: Качество перевода
+description: Пропуски, кривые имена, сбой стиля, много латиницы — разбор конкретного места
+labels: [translation-quality]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Качество зависит от модели и книги, поэтому нужен конкретный фрагмент:
+        один-два абзаца оригинала и перевода. Общие «переводит плохо» без примера
+        закрыться не могут.
+  - type: textarea
+    id: fragment
+    attributes:
+      label: Фрагмент оригинала и перевода
+      placeholder: |
+        EN: “It was nought but a feint,” he said.
+        RU: «Это было лишь отвлекающим маневром», — сказал он.
+        Проблема: «nought» передано неверно, тире должно быть длинным.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Модель
+      description: Чем переводил, включая --model, если отличался от конфига
+      placeholder: translategemma:27b
+    validations:
+      required: true
+  - type: input
+    id: stage
+    attributes:
+      label: Где заметили
+      description: Перевод, аудит (translator audit), правка (translator fix) или Студия
+      placeholder: translator audit показал 3 замечания «числа» в главе 7
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Как правильно
+      description: Свой вариант перевода спорного места
+    validations:
+      required: true
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: Что уже пробовал
+      options:
+        - label: translator fix по замечаниям аудита
+        - label: добавил термин или имя в глоссарий
+        - label: собрал Book Memory (translator memory)
+        - label: перевёл главу заново с --fresh
+        - label: другая модель
