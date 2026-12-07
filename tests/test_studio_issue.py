@@ -4,10 +4,15 @@ import urllib.parse
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 
-from translator import support
-from translator.studio import server
+# Тонкий слой студии существует только с extra `studio`; ядро пайплайна проверяется
+# и без него, поэтому отсутствующий fastapi — это пропуск, а не ошибка.
+fastapi = pytest.importorskip("fastapi", reason="studio extras не установлены")
+HTTPException = fastapi.HTTPException
+
+from translator import support  # noqa: E402
+from translator.studio import server  # noqa: E402
+from translator.studio.library import BookEntry  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
