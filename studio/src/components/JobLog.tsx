@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, errText, Job } from '../api'
 import { IconPause } from './icons-extra'
 import { Btn, Pill, Spinner, cx, formatDuration, jobStatusMeta } from '../ui'
+import { useT } from '../i18n'
 
 const TONE: Record<string, string> = {
   info: 'text-slate-400',
@@ -12,15 +13,16 @@ const TONE: Record<string, string> = {
 
 export function JobLog({
   job,
-  title = 'Живой журнал',
+  title,
   height = 'h-64',
-  empty = 'Событий пока нет — запустите прогон.',
+  empty,
 }: {
   job: Job | null
   title?: string
   height?: string
   empty?: string
 }) {
+  const t = useT('queue')
   const box = useRef<HTMLDivElement>(null)
   const [follow, setFollow] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -36,10 +38,10 @@ export function JobLog({
   async function sendIssue() {
     if (!job) return
     setBusy(true)
-    setReport('Готовлю обращение…')
+    setReport(t('reportBusy'))
     try {
       const res = await api.jobIssue(job.id)
-      setReport(res.opened ? 'Открыл страницу с готовым текстом — проверь и нажми Create issue.' : `Браузер не открылся. Скопируй ссылку: ${res.url}`)
+      setReport(res.opened ? t('reportOpened') : t('reportNotOpened', { url: res.url }))
     } catch (error) {
       setReport(errText(error))
     } finally {
@@ -57,7 +59,7 @@ export function JobLog({
           <span className="h-2 w-2 rounded-full bg-amber-400/70" />
           <span className="h-2 w-2 rounded-full bg-emerald-400/70" />
         </div>
-        <span className="ml-1 text-[11.5px] font-medium text-slate-400">{title}</span>
+        <span className="ml-1 text-[11.5px] font-medium text-slate-400">{title ?? t('logTitle')}</span>
         {meta && (
           <Pill tone={meta.tone} pulse={meta.pulse}>
             {meta.label}
@@ -72,7 +74,7 @@ export function JobLog({
               'rounded-md p-1 transition',
               follow ? 'text-violet-300 hover:bg-white/5' : 'text-slate-600 hover:bg-white/5 hover:text-slate-400',
             )}
-            title={follow ? 'Автопрокрутка включена' : 'Автопрокрутка выключена'}
+            title={follow ? t('followOn') : t('followOff')}
           >
             <IconPause className="h-3.5 w-3.5" />
           </button>
@@ -82,7 +84,7 @@ export function JobLog({
         ref={box}
         className={cx('log-scroll overflow-y-auto bg-ink-950/70 px-4 py-3 font-mono text-[11px] leading-[1.7]', height)}
       >
-        {lines.length === 0 && <p className="text-slate-600">{empty}</p>}
+        {lines.length === 0 && <p className="text-slate-600">{empty ?? t('logEmpty')}</p>}
         {lines.map((line) => (
           <div key={line.i} className={cx('whitespace-pre-wrap break-words', TONE[line.tone] ?? TONE.info)}>
             {line.t}
@@ -93,7 +95,7 @@ export function JobLog({
         <footer className="border-t border-white/[0.05] bg-rose-500/[0.06] px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <Btn variant="danger" size="sm" onClick={sendIssue} disabled={busy}>
-              Сообщить об ошибке
+              {t('reportButton')}
             </Btn>
             <span className="min-w-0 flex-1 break-words font-mono text-[10.5px] leading-snug text-rose-200/70">
               {job.error.split('\n')[0]}

@@ -15,9 +15,9 @@ import {
   formatBytes,
   formatDate,
   pct,
-  plural,
   statusMeta,
 } from '../ui'
+import { useNumberFormatter, useT } from '../i18n'
 import TranslateTab, { RunOptions } from './TranslateTab'
 import QualityTab from './QualityTab'
 import MemoryTab from './MemoryTab'
@@ -49,6 +49,9 @@ export default function BookPage({
   onBack: () => void
   onRefresh: () => void
 }) {
+  const t = useT('book')
+  const tc = useT('common')
+  const formatNumber = useNumberFormatter()
   const [detail, setDetail] = useState<BookDetail | null>(() => detailCache.get(id) ?? null)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<TabKey>(initialTab)
@@ -132,12 +135,14 @@ export default function BookPage({
         notify(
           'ok',
           autoFix
-            ? `Перевод завершён: ошибок ${autoFix.before.errors} → ${autoFix.after.errors}` +
-                (autoFix.changed != null ? `, изменилось ${autoFix.changed} из ${autoFix.blocks} блоков` : '')
-            : 'Перевод завершён — файл сохранён',
+            ? t('toastTranslateDoneErrors', { before: autoFix.before.errors, after: autoFix.after.errors }) +
+                (autoFix.changed != null
+                  ? t('toastChangedBlocks', { changed: autoFix.changed, blocks: autoFix.blocks ?? 0 })
+                  : '')
+            : t('toastTranslateSaved'),
         )
       }
-      if (finished.kind === 'audit') notify('ok', 'Аудит завершён')
+      if (finished.kind === 'audit') notify('ok', t('toastAuditDone'))
       if (finished.kind === 'fix') {
         const lastFix = finished.result?.last_fix as
           | { before: { errors: number }; after: { errors: number }; changed: number | null; blocks: number }
@@ -145,14 +150,16 @@ export default function BookPage({
         notify(
           'ok',
           lastFix
-            ? `Правка завершена: ошибок ${lastFix.before.errors} → ${lastFix.after.errors}` +
-              (lastFix.changed != null ? `, изменилось ${lastFix.changed} из ${lastFix.blocks} блоков` : '')
-            : 'Точечная правка завершена',
+            ? t('toastFixDoneErrors', { before: lastFix.before.errors, after: lastFix.after.errors }) +
+              (lastFix.changed != null
+                ? t('toastChangedBlocks', { changed: lastFix.changed, blocks: lastFix.blocks })
+                : '')
+            : t('toastFixDone'),
         )
       }
-      if (finished.kind === 'memory') notify('ok', 'Память книги обновлена')
+      if (finished.kind === 'memory') notify('ok', t('toastMemoryUpdated'))
     }
-    if (finished.status === 'error') notify('err', finished.error || 'Задача завершилась ошибкой')
+    if (finished.status === 'error') notify('err', finished.error || t('toastJobFailed'))
   })
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
@@ -169,7 +176,7 @@ export default function BookPage({
 
   const startTranslate = async (enqueue = false) => {
     if (options.sourceLang === options.targetLang) {
-      notify('err', 'Выберите разные языки источника и перевода')
+      notify('err', t('errSameLanguages'))
       return
     }
     const intoQueue = enqueue || othersBusy
@@ -191,10 +198,10 @@ export default function BookPage({
       notify(
         'info',
         intoQueue
-          ? 'Книга в очереди: начнётся, когда модель освободится'
+          ? t('infoQueued')
           : options.buildMemory && !detail?.book.memory
-            ? 'Этап 1 — память книги, затем перевод'
-            : 'Перевод запущен',
+            ? t('infoMemoryThenTranslate')
+            : t('infoTranslateStarted'),
       )
     } catch (err) {
       notify('err', errText(err))
@@ -206,7 +213,7 @@ export default function BookPage({
       const created = await api.runAudit(id)
       setJobId(created.id)
       changeTab('quality')
-      notify('info', 'Аудит запущен')
+      notify('info', t('infoAuditStarted'))
     } catch (err) {
       notify('err', errText(err))
     }
@@ -217,7 +224,7 @@ export default function BookPage({
       const created = await api.fix(id, body)
       setJobId(created.id)
       changeTab('quality')
-      notify('info', body.dry_run ? 'Пробная правка запущена' : 'Точечная правка запущена')
+      notify('info', body.dry_run ? t('infoFixDryStarted') : t('infoFixStarted'))
     } catch (err) {
       notify('err', errText(err))
     }
@@ -228,7 +235,7 @@ export default function BookPage({
       const created = await api.buildMemory(id, body)
       setJobId(created.id)
       changeTab('memory')
-      notify('info', 'Построение памяти запущено — это может занять время')
+      notify('info', t('infoMemoryStarted'))
     } catch (err) {
       notify('err', errText(err))
     }
@@ -238,7 +245,7 @@ export default function BookPage({
     if (!job) return
     try {
       await api.stopJob(job.id)
-      notify('warn', 'Останавливаю после текущего чанка')
+      notify('warn', t('warnStoppingAfterChunk'))
     } catch (err) {
       notify('err', errText(err))
     }
@@ -257,7 +264,7 @@ export default function BookPage({
       <div className="mx-auto max-w-xl py-16 text-center">
         <p className="text-sm text-rose-300">{error}</p>
         <Btn className="mt-4" onClick={onBack}>
-          <IconArrowLeft className="h-4 w-4" /> В библиотеку
+          <IconArrowLeft className="h-4 w-4" /> {t('backToLibrary')}
         </Btn>
       </div>
     )
@@ -284,11 +291,11 @@ export default function BookPage({
   const memoryNeeded = !memory && !detail.output.path
 
   const tabs: { key: TabKey; label: string; count?: number; tone?: 'green' | 'red' | 'amber' | 'violet' }[] = [
-    { key: 'memory', label: 'Память книги', count: memCount || undefined, tone: 'violet' },
-    { key: 'translate', label: 'Перевод' },
+    { key: 'memory', label: tc('memory'), count: memCount || undefined, tone: 'violet' },
+    { key: 'translate', label: tc('translate') },
     {
       key: 'quality',
-      label: 'Качество',
+      label: t('tabQuality'),
       count: detail.audit ? auditErrors + auditWarnings : undefined,
       tone: auditErrors ? 'red' : 'amber',
     },
@@ -298,7 +305,7 @@ export default function BookPage({
     <div className="mx-auto max-w-[1360px] space-y-5 animate-fadeIn">
       <div className="flex items-center gap-2 text-[12px] text-slate-600">
         <button onClick={onBack} className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 transition hover:bg-white/5 hover:text-slate-300">
-          <IconArrowLeft className="h-3.5 w-3.5" /> Библиотека
+          <IconArrowLeft className="h-3.5 w-3.5" /> {t('breadcrumbLibrary')}
         </button>
         <span className="text-slate-700">/</span>
         <span className="truncate text-slate-500">{book.title}</span>
@@ -318,37 +325,37 @@ export default function BookPage({
                   <Pill tone={status.tone} pulse={status.pulse}>{status.label}</Pill>
                   {book.memory ? (
                     <Pill tone="violet" dot={false}>
-                      <IconSparkles className="h-3 w-3" /> память книги
+                      <IconSparkles className="h-3 w-3" /> {t('pillMemory')}
                     </Pill>
                   ) : (
                     <Pill tone="amber" dot={false}>
-                      <IconBrain className="h-3 w-3" /> память соберётся при переводе
+                      <IconBrain className="h-3 w-3" /> {t('pillMemoryPending')}
                     </Pill>
                   )}
                   {detail.queued && (
                     <Pill tone="violet" dot={false}>
-                      <IconList className="h-3 w-3" /> в очереди
+                      <IconList className="h-3 w-3" /> {tc('queued')}
                     </Pill>
                   )}
-                  {othersBusy && !detail.queued && <Pill tone="amber">модель занята другой книгой</Pill>}
+                  {othersBusy && !detail.queued && <Pill tone="amber">{t('pillModelBusy')}</Pill>}
                 </div>
                 <h1 className="mt-2.5 text-[22px] font-semibold leading-tight tracking-tight text-white">{book.title}</h1>
-                <p className="mt-1 text-[13px] text-slate-500">{book.author || 'Автор не указан'}</p>
+                <p className="mt-1 text-[13px] text-slate-500">{book.author || t('authorUnknown')}</p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <Btn size="sm" onClick={() => reveal('folder')} title="Открыть папку с файлами">
-                  <IconFolder className="h-3.5 w-3.5" /> Папка
+                <Btn size="sm" onClick={() => reveal('folder')} title={t('titleOpenFolder')}>
+                  <IconFolder className="h-3.5 w-3.5" /> {t('folder')}
                 </Btn>
                 {detail.output.path && (
                   <Btn size="sm" variant="soft" onClick={() => reveal('output')}>
-                    <IconSparkles className="h-3.5 w-3.5" /> Открыть книгу
+                    <IconSparkles className="h-3.5 w-3.5" /> {t('openBook')}
                   </Btn>
                 )}
                 {detail.output.path ? (
                   <Btn size="sm" variant="primary" onClick={startAudit} disabled={running || othersBusy}>
                     {running && job?.kind === 'audit' ? <Spinner className="h-3.5 w-3.5" /> : <IconShield className="h-3.5 w-3.5" />}
-                    Проверить
+                    {t('auditButton')}
                   </Btn>
                 ) : (
                   <Btn
@@ -356,11 +363,7 @@ export default function BookPage({
                     variant="primary"
                     onClick={() => startTranslate()}
                     disabled={running || !online}
-                    title={
-                      othersBusy
-                        ? 'Модель занята другой книгой — эта подождёт в очереди'
-                        : 'Один прогон: память книги, перевод, аудит и исправление ошибок'
-                    }
+                    title={othersBusy ? t('hintQueueTranslate') : t('hintFullRun')}
                   >
                     {running && job?.kind === 'translate' ? (
                       <Spinner className="h-3.5 w-3.5" />
@@ -369,28 +372,28 @@ export default function BookPage({
                     )}
                     {running && job?.kind === 'translate'
                       ? job?.progress?.stage === 'memory'
-                        ? 'Собираю память'
-                        : 'Перевожу'
+                        ? t('stageCollectMemory')
+                        : t('stageTranslating')
                       : othersBusy
-                        ? 'В очередь на перевод'
+                        ? t('queueForTranslate')
                         : detail.totals.translated > 0
-                          ? 'Продолжить перевод'
-                          : 'Перевести'}
+                          ? t('continueTranslate')
+                          : t('translateButton')}
                   </Btn>
                 )}
               </div>
             </div>
 
             <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-2 text-[11.5px] sm:grid-cols-4">
-              <Meta label="Глав" value={detail.totals.chapters.toLocaleString('ru-RU')} />
-              <Meta label="Блоков" value={detail.totals.blocks.toLocaleString('ru-RU')} />
-              <Meta label="В памяти переводов" value={`${coverage}%`} hint={`${detail.totals.translated.toLocaleString('ru-RU')} блоков`} />
-              <Meta label="Файл" value={formatBytes(book.size)} hint={`${book.source_lang} → ${book.target_lang}`} />
+              <Meta label={t('metaChapters')} value={formatNumber(detail.totals.chapters)} />
+              <Meta label={t('metaBlocks')} value={formatNumber(detail.totals.blocks)} />
+              <Meta label={t('metaMemory')} value={`${coverage}%`} hint={t('hintBlocks', { n: detail.totals.translated })} />
+              <Meta label={t('metaFile')} value={formatBytes(book.size)} hint={`${book.source_lang} → ${book.target_lang}`} />
             </div>
 
             <div className="mt-4 max-w-xl">
               <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-slate-600">
-                <span>Покрытие переводом</span>
+                <span>{t('coverageLabel')}</span>
                 <span className="tabular-nums">{coverage}%</span>
               </div>
               <Bar value={coverage} max={100} tone={coverage === 100 ? 'green' : 'violet'} />
@@ -401,31 +404,26 @@ export default function BookPage({
                 <>
                   <span className="inline-flex items-center gap-1">
                     <IconSparkles className="h-3 w-3 text-emerald-400/70" />
-                    перевод {formatBytes(detail.output.size)} · {formatDate(detail.output.time)}
+                    {t('outputLine', { size: formatBytes(detail.output.size), time: formatDate(detail.output.time) })}
                   </span>
                   {detail.audit && (
                     <span className={cx('inline-flex items-center gap-1', auditErrors ? 'text-rose-300' : 'text-emerald-300')}>
                       <IconAlertCircle className="h-3 w-3" />
-                      аудит: {auditErrors} {plural(auditErrors, ['ошибка', 'ошибки', 'ошибок'])} ·{' '}
-                      {auditWarnings} {plural(auditWarnings, ['предупреждение', 'предупреждения', 'предупреждений'])}
+                      {t('auditSummary', { errors: auditErrors, warnings: auditWarnings })}
                     </span>
                   )}
                 </>
               ) : memoryNeeded ? (
                 <span className={options.buildMemory ? 'text-slate-500' : 'text-amber-300/70'}>
-                  {options.buildMemory
-                    ? 'Первый прогон начнётся с памяти книги: имена, термины и стиль задаются один раз на всю книгу.'
-                    : 'Память книги выключена в параметрах — имена и термины могут расходиться между главами.'}
+                  {options.buildMemory ? t('firstRunMemoryHint') : t('memoryOffHint')}
                 </span>
               ) : (
-                <span>Перевод ещё не создан. Запустите прогон — модель и память книги готовы.</span>
+                <span>{t('noTranslationYet')}</span>
               )}
               {book.run?.model && <span className="font-mono">{book.run.model}</span>}
               {memory && (
                 <span className="inline-flex items-center gap-1 text-violet-300/80">
-                  <IconBrain className="h-3 w-3" /> {memory.characters.length}{' '}
-                  {plural(memory.characters.length, ['имя', 'имени', 'имён'])} · {memory.terms.length}{' '}
-                  {plural(memory.terms.length, ['термин', 'термина', 'терминов'])}
+                  <IconBrain className="h-3 w-3" /> {t('memoryCounts', { names: memory.characters.length, terms: memory.terms.length })}
                 </span>
               )}
             </div>
@@ -437,7 +435,7 @@ export default function BookPage({
         <Tabs tabs={tabs} value={tab} onChange={changeTab} />
         {job && (
           <span className="font-mono text-[10.5px] text-slate-600">
-            {job.kind === 'translate' ? 'перевод' : job.kind === 'audit' ? 'аудит' : job.kind === 'fix' ? 'правка' : 'память'} · {job.status}
+            {job.kind === 'translate' ? t('kindTranslate') : job.kind === 'audit' ? t('kindAudit') : job.kind === 'fix' ? t('kindFix') : t('kindMemory')} · {job.status}
           </span>
         )}
       </div>

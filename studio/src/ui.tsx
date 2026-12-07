@@ -1,5 +1,8 @@
 import React from 'react'
 import { IconAlertCircle, IconCheckCircle, IconInfo } from './icons'
+import { activeLang, pick } from './i18n/pack'
+import { common } from './i18n/common'
+import { kit } from './i18n/kit'
 
 export const cx = (...items: (string | false | null | undefined)[]) => items.filter(Boolean).join(' ')
 
@@ -272,7 +275,7 @@ export function Banner({
       <Icon className="mt-0.5 h-4 w-4 shrink-0" />
       <div className="min-w-0 flex-1 break-words">{children}</div>
       {onClose && (
-        <button onClick={onClose} className="opacity-60 transition hover:opacity-100" aria-label="Закрыть">
+        <button onClick={onClose} className="opacity-60 transition hover:opacity-100" aria-label={pick(common, 'close')}>
           ×
         </button>
       )}
@@ -385,11 +388,11 @@ export function plural(n: number, forms: [string, string, string]): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes) return '0 Б'
+  if (!bytes) return pick(kit, 'bytesZero')
   const mb = bytes / (1024 * 1024)
-  if (mb < 1) return `${Math.round(bytes / 1024)} КБ`
-  if (mb < 1024) return `${mb.toFixed(1)} МБ`
-  return `${(mb / 1024).toFixed(2)} ГБ`
+  if (mb < 1) return pick(kit, 'bytesKb', { value: Math.round(bytes / 1024) })
+  if (mb < 1024) return pick(kit, 'bytesMb', { value: mb.toFixed(1) })
+  return pick(kit, 'bytesGb', { value: (mb / 1024).toFixed(2) })
 }
 
 export function formatEta(seconds: number | null | undefined): string {
@@ -398,14 +401,14 @@ export function formatEta(seconds: number | null | undefined): string {
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)
   const secs = total % 60
-  if (hours > 0) return `${hours} ч ${String(minutes).padStart(2, '0')} мин`
-  if (minutes > 0) return `${minutes} мин ${String(secs).padStart(2, '0')} с`
-  return `${secs} с`
+  if (hours > 0) return pick(kit, 'etaHours', { h: hours, m: String(minutes).padStart(2, '0') })
+  if (minutes > 0) return pick(kit, 'etaMinutes', { m: minutes, s: String(secs).padStart(2, '0') })
+  return pick(kit, 'etaSeconds', { s: secs })
 }
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds == null) return '—'
-  if (seconds < 60) return `${seconds.toFixed(1)} с`
+  if (seconds < 60) return pick(kit, 'etaSeconds', { s: seconds.toFixed(1) })
   return formatEta(seconds)
 }
 
@@ -413,7 +416,12 @@ export function formatDate(value: string | number | null | undefined): string {
   if (!value) return '—'
   const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value)
   if (Number.isNaN(date.getTime())) return String(value)
-  return date.toLocaleString('ru-RU', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+  return date.toLocaleString(activeLang() === 'en' ? 'en-US' : 'ru-RU', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
 }
 
 export function pct(value: number, max: number): number {
@@ -423,42 +431,45 @@ export function pct(value: number, max: number): number {
 export function statusMeta(status: string): { label: string; tone: Tone; pulse?: boolean } {
   switch (status) {
     case 'translated':
-      return { label: 'переведена', tone: 'green' }
+      return { label: pick(kit, 'statusTranslated'), tone: 'green' }
     case 'attention':
-      return { label: 'нужна правка', tone: 'amber' }
+      return { label: pick(kit, 'statusAttention'), tone: 'amber' }
     case 'partial':
-      return { label: 'не завершена', tone: 'blue' }
+      return { label: pick(kit, 'statusPartial'), tone: 'blue' }
     default:
-      return { label: 'не переведена', tone: 'gray' }
+      return { label: pick(kit, 'statusUntranslated'), tone: 'gray' }
   }
 }
 
 export function jobStatusMeta(status: string): { label: string; tone: Tone; pulse?: boolean } {
   switch (status) {
     case 'running':
-      return { label: 'выполняется', tone: 'violet', pulse: true }
+      return { label: pick(kit, 'statusRunning'), tone: 'violet', pulse: true }
     case 'stopping':
-      return { label: 'останавливается', tone: 'amber', pulse: true }
+      return { label: pick(kit, 'statusStopping'), tone: 'amber', pulse: true }
     case 'done':
-      return { label: 'готово', tone: 'green' }
+      return { label: pick(kit, 'statusDone'), tone: 'green' }
     case 'cancelled':
-      return { label: 'остановлено', tone: 'amber' }
+      return { label: pick(kit, 'statusCancelled'), tone: 'amber' }
     case 'error':
-      return { label: 'ошибка', tone: 'red' }
+      return { label: pick(kit, 'statusError'), tone: 'red' }
     default:
-      return { label: 'ожидает', tone: 'gray', pulse: true }
+      return { label: pick(kit, 'statusQueued'), tone: 'gray', pulse: true }
   }
 }
 
-const KIND_WORDS: Record<string, string> = {
-  translate: 'перевод',
-  audit: 'аудит',
-  fix: 'правка',
-  memory: 'память',
+// Подписи берутся из kit по ключу: язык определяется во время рендера, а не при
+// загрузке модуля. Неизвестный backend-овский kind остаётся как есть — это данные.
+const KIND_KEYS: Record<string, string> = {
+  translate: 'stageTranslate',
+  audit: 'stageAudit',
+  fix: 'stageFix',
+  memory: 'stageMemory',
 }
 
 // Перевод с памятью книги — это два этапа подряд, и на первом модель занята не переводом.
 export function jobStage(job: { kind: string; progress?: { stage?: string | null } }): string {
-  if (job.kind === 'translate' && job.progress?.stage === 'memory') return 'память книги'
-  return KIND_WORDS[job.kind] ?? job.kind
+  if (job.kind === 'translate' && job.progress?.stage === 'memory') return pick(kit, 'stageBookMemory')
+  const key = KIND_KEYS[job.kind]
+  return key ? pick(kit, key) : job.kind
 }

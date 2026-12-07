@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { api, errText, Job } from '../api'
 import { IconBrain, IconChevronDown, IconClock, IconList, IconX } from '../icons'
-import { Btn, Card, Pill, Spinner, cx, formatEta, plural } from '../ui'
+import { Btn, Card, Pill, Spinner, cx, formatEta } from '../ui'
+import { useT } from '../i18n'
 
 type Notify = (kind: 'ok' | 'err' | 'info' | 'warn', text: string) => void
 
@@ -47,6 +48,7 @@ export default function QueuePanel({
   onChanged: () => void
   compact?: boolean
 }) {
+  const t = useT('queue')
   const [busy, setBusy] = useState('')
 
   const run = async (key: string, action: () => Promise<unknown>, done: string) => {
@@ -86,9 +88,9 @@ export default function QueuePanel({
               {estimate(job) ? formatEta(estimate(job)) : '—'}
             </span>
             <button
-              onClick={() => run(`x${job.id}`, () => api.queueRemove(job.id), 'Снята из очереди')}
+              onClick={() => run(`x${job.id}`, () => api.queueRemove(job.id), t('removedFromQueue'))}
               className="shrink-0 rounded p-0.5 text-slate-600 transition hover:bg-white/5 hover:text-rose-300"
-              title="Снять с очереди"
+              title={t('removeTooltip')}
             >
               {busy === `x${job.id}` ? <Spinner className="h-3 w-3" /> : <IconX className="h-3 w-3" />}
             </button>
@@ -100,21 +102,17 @@ export default function QueuePanel({
 
   return (
     <Card
-      title="Очередь на ночь"
-      subtitle={
-        queue.length
-          ? `${queue.length} ${plural(queue.length, ['книга', 'книги', 'книг'])} ждут своей очереди`
-          : 'Книги переводятся по одной: модель и видеопамять не делятся'
-      }
+      title={t('nightQueueTitle')}
+      subtitle={queue.length ? t('waitingBooks', { n: queue.length }) : t('queueSoloHint')}
       right={
         queue.length > 0 ? (
           <Btn
             size="sm"
             variant="soft"
-            onClick={() => run('clear', () => api.queueClear(), 'Очередь очищена')}
+            onClick={() => run('clear', () => api.queueClear(), t('queueCleared'))}
             disabled={busy === 'clear'}
           >
-            Очистить очередь
+            {t('clearQueue')}
           </Btn>
         ) : undefined
       }
@@ -129,12 +127,12 @@ export default function QueuePanel({
             {active.book_title}
           </button>
           <span className="shrink-0 text-[10px] uppercase tracking-[0.12em] text-violet-300/80">
-            {active.progress?.stage === 'memory' ? 'память' : 'перевод'}
+            {active.progress?.stage === 'memory' ? t('stageMemory') : t('stageTranslate')}
           </span>
           <span className="shrink-0 font-mono text-[10px] text-slate-400">
             {active.progress?.total
               ? `${active.progress.done ?? 0}/${active.progress.total}`
-              : 'подготовка'}
+              : t('preparing')}
           </span>
           <span className="shrink-0 font-mono text-[10px] text-slate-500">
             {formatEta(active.progress?.eta)}
@@ -143,10 +141,7 @@ export default function QueuePanel({
       )}
 
       {queue.length === 0 ? (
-        <p className="mt-3 text-[11.5px] leading-relaxed text-slate-600">
-          Отметьте книги в библиотеке и нажмите «В очередь» — ночью они переведутся одна за другой,
-          каждая с памятью книги, аудитом и исправлением ошибок.
-        </p>
+        <p className="mt-3 text-[11.5px] leading-relaxed text-slate-600">{t('queueEmptyHint')}</p>
       ) : (
         <div className="mt-3 space-y-1.5">
           {queue.map((job, index) => (
@@ -163,39 +158,39 @@ export default function QueuePanel({
               </button>
               {job.meta?.build_memory && job.meta?.memory_missing && (
                 <Pill tone="violet" dot={false}>
-                  <IconBrain className="h-3 w-3" /> + память
+                  <IconBrain className="h-3 w-3" /> {t('withMemory')}
                 </Pill>
               )}
               {job.meta?.model && <span className="font-mono text-[10px] text-slate-600">{job.meta.model}</span>}
               {job.meta?.chapters ? (
-                <span className="text-[10px] text-slate-600">{job.meta.chapters} гл.</span>
+                <span className="text-[10px] text-slate-600">{t('chaptersShort', { n: job.meta.chapters })}</span>
               ) : null}
               <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-slate-500">
                 <IconClock className="h-3 w-3" />
-                {estimate(job) ? formatEta(estimate(job)) : 'нет прошлого прогона'}
+                {estimate(job) ? formatEta(estimate(job)) : t('noPreviousRun')}
               </span>
               <span className="ml-auto flex shrink-0 items-center gap-1">
                 <button
-                  onClick={() => run(`u${job.id}`, () => api.queueMove(job.id, -1), 'Порядок обновлён')}
+                  onClick={() => run(`u${job.id}`, () => api.queueMove(job.id, -1), t('orderUpdated'))}
                   disabled={index === 0 || busy === `u${job.id}`}
                   className="rounded-md p-1 text-slate-600 transition enabled:hover:bg-white/5 enabled:hover:text-slate-300 disabled:opacity-30"
-                  title="Выше"
+                  title={t('moveUp')}
                 >
                   <IconChevronDown className="h-3.5 w-3.5 rotate-180" />
                 </button>
                 <button
-                  onClick={() => run(`d${job.id}`, () => api.queueMove(job.id, 1), 'Порядок обновлён')}
+                  onClick={() => run(`d${job.id}`, () => api.queueMove(job.id, 1), t('orderUpdated'))}
                   disabled={index === queue.length - 1 || busy === `d${job.id}`}
                   className="rounded-md p-1 text-slate-600 transition enabled:hover:bg-white/5 enabled:hover:text-slate-300 disabled:opacity-30"
-                  title="Ниже"
+                  title={t('moveDown')}
                 >
                   <IconChevronDown className="h-3.5 w-3.5" />
                 </button>
                 <button
-                  onClick={() => run(`x${job.id}`, () => api.queueRemove(job.id), 'Снята из очереди')}
+                  onClick={() => run(`x${job.id}`, () => api.queueRemove(job.id), t('removedFromQueue'))}
                   disabled={busy === `x${job.id}`}
                   className="rounded-md p-1 text-slate-600 transition hover:bg-white/5 hover:text-rose-300"
-                  title="Снять с очереди"
+                  title={t('removeTooltip')}
                 >
                   {busy === `x${job.id}` ? <Spinner className="h-3.5 w-3.5" /> : <IconX className="h-3.5 w-3.5" />}
                 </button>
@@ -207,15 +202,15 @@ export default function QueuePanel({
             <IconList className="h-3.5 w-3.5" />
             {total.known ? (
               <span>
-                всего ≈ {formatEta(total.seconds)} — к <span className="tabular-nums text-slate-300">{finishTime(total.seconds)}</span>
+                {t('totalEta', { eta: formatEta(total.seconds) })} {t('totalEtaUntil')}{' '}
+                <span className="tabular-nums text-slate-300">{finishTime(total.seconds)}</span>
               </span>
             ) : (
               <span>
-                часть книг переводится впервые — время по прошлому прогону неизвестно.
-                {total.seconds > 0 ? ` Остальное ≈ ${formatEta(total.seconds)}.` : ''}
+                {t('totalUnknown')} {total.seconds > 0 ? t('totalRest', { eta: formatEta(total.seconds) }) : ''}
               </span>
             )}
-            <span className="text-slate-600">· Студию не закрывать: очередь живёт в её процессе</span>
+            <span className="text-slate-600">· {t('keepStudioOpen')}</span>
           </div>
         </div>
       )}
