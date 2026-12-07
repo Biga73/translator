@@ -134,6 +134,7 @@ def bootstrap():
             "memory": sum(1 for b in books if b.memory),
         },
         "active_job": (MANAGER.active().snapshot(0) if MANAGER.active() else None),
+        "queue": [job.snapshot(0) for job in MANAGER.queue()],
     }
 
 
@@ -198,6 +199,7 @@ def book_detail(book_id: str):
     entry = _book(book_id)
     active = MANAGER.active()
     payload["job"] = active.snapshot(0) if active and active.book_id == book_id else None
+    payload["queued"] = any(job.book_id == book_id for job in MANAGER.queue())
     payload["audit"] = library.audit_report(book_id)
     memory_payload = library.memory_data(book_id)
     summary = (payload.get("book") or {}).get("memory") or {}
@@ -273,17 +275,47 @@ def glossary(source_lang: str = "", target_lang: str = ""):
     )
 
 
-def _start(kind: str, entry: library.BookEntry, options: dict[str, Any], runner):
+def _start(
+    kind: str,
+    entry: library.BookEntry,
+    options: dict[str, Any],
+    runner,
+    *,
+    enqueue: bool = False,
+    meta: dict[str, Any] | None = None,
+):
     try:
-        job = MANAGER.start(kind, entry, options, runner)
+        job = MANAGER.start(kind, entry, options, runner, enqueue=enqueue, meta=meta)
     except Busy as exc:
         raise HTTPException(409, str(exc)) from exc
     return job.snapshot(0)
 
 
-@app.post("/api/books/{book_id}/translate")
-def start_translate(book_id: str, body: dict = Body(...)):
-    entry = _book(book_id)
+def _job_meta(entry: library.BookEntry, options: dict[str, Any]) -> dict[str, Any]:
+    """Что показать в очереди: модель, этапы и сколько это займёт."""
+    return {
+        "model": options.get("model"),
+        "chapters": options.get("chapters"),
+        "build_memory": bool(options.get("build_memory", True)),
+        "memory_missing": not entry.memory,
+        "auto_audit": bool(options.get("auto_audit", True)),
+        "auto_fix": bool(options.get("auto_fix", True)),
+        "blocks": entry.blocks,
+        "estimate_seconds": jobs.planned_seconds(entry),
+        "source_lang": options.get("source_lang") or entry.source_lang,
+        "target_lang": options.get("target_lang") or entry.target_lang,
+    }
+
+
+def _queue_state() -> dict[str, Any]:
+    active = MANAGER.active()
+    return {
+        "active": active.snapshot(0) if active else None,
+        "queue": [job.snapshot(0) for job in MANAGER.queue()],
+    }
+
+
+def _translate_options(body: dict[str, Any]) -> dict[str, Any]:
     model = str(body.get("model") or "").strip()
     if not model:
         raise HTTPException(400, "Не выбрана модель")
@@ -294,7 +326,7 @@ def start_translate(book_id: str, body: dict = Body(...)):
         raise HTTPException(400, "Неверное число глав") from None
     if chapters is not None and chapters < 1:
         chapters = None
-    options = {
+    return {
         "model": model,
         "chapters": chapters,
         "think": body.get("think"),
@@ -302,8 +334,75 @@ def start_translate(book_id: str, body: dict = Body(...)):
         "target_lang": body.get("target_lang"),
         "auto_audit": bool(body.get("auto_audit", True)),
         "auto_fix": bool(body.get("auto_fix", True)),
+        "build_memory": bool(body.get("build_memory", True)),
+        "memory_fresh": bool(body.get("memory_fresh", False)),
     }
-    return _start("translate", entry, options, jobs.translate)
+
+
+@app.post("/api/books/{book_id}/translate")
+def start_translate(book_id: str, body: dict = Body(...)):
+    entry = _book(book_id)
+    options = _translate_options(body)
+    return _start(
+        "translate",
+        entry,
+        options,
+        jobs.translate,
+        enqueue=bool(body.get("enqueue")),
+        meta=_job_meta(entry, options),
+    )
+
+
+@app.post("/api/queue")
+def queue_add(body: dict = Body(...)):
+    """Несколько книг в очередь одним запросом — запуск на ночь."""
+    options = _translate_options(body)
+    book_ids = [str(item) for item in (body.get("book_ids") or [])]
+    if not book_ids:
+        raise HTTPException(400, "Не выбраны книги")
+    taken = MANAGER.busy_books()
+    queued: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for identifier in book_ids:
+        entry = library.resolve(identifier)
+        if entry is None:
+            skipped.append({"book_id": identifier, "title": identifier, "reason": "книга не найдена"})
+            continue
+        if entry.id in taken:
+            skipped.append({"book_id": entry.id, "title": entry.title, "reason": "уже переводится или в очереди"})
+            continue
+        if entry.status == "translated" and bool(body.get("skip_done", False)):
+            skipped.append({"book_id": entry.id, "title": entry.title, "reason": "перевод уже готов"})
+            continue
+        job = _start(
+            "translate",
+            entry,
+            options,
+            jobs.translate,
+            enqueue=True,
+            meta=_job_meta(entry, options),
+        )
+        queued.append(job)
+        taken.add(entry.id)
+    return {"queued": queued, "skipped": skipped, **_queue_state()}
+
+
+@app.post("/api/queue/remove")
+def queue_remove(body: dict = Body(default={})):
+    job_id = str(body.get("job_id") or "")
+    return {"removed": MANAGER.remove(job_id), **_queue_state()}
+
+
+@app.post("/api/queue/move")
+def queue_move(body: dict = Body(default={})):
+    job_id = str(body.get("job_id") or "")
+    delta = int(body.get("delta") or 0)
+    return {"moved": MANAGER.move(job_id, delta), **_queue_state()}
+
+
+@app.post("/api/queue/clear")
+def queue_clear():
+    return {"cleared": MANAGER.clear(), **_queue_state()}
 
 
 @app.post("/api/books/{book_id}/audit")
@@ -334,7 +433,8 @@ def start_memory(book_id: str, body: dict = Body(...)):
         "fresh": bool(body.get("fresh", False)),
         "think": body.get("think"),
     }
-    return _start("memory", entry, options, jobs.build_memory)
+    meta = {"model": options["model"], "blocks": entry.blocks, "memory_missing": not entry.memory}
+    return _start("memory", entry, options, jobs.build_memory, meta=meta)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -352,8 +452,7 @@ def job_stop(job_id: str):
 
 @app.get("/api/jobs")
 def jobs_list():
-    active = MANAGER.active()
-    return {"active": active.snapshot(0) if active else None}
+    return _queue_state()
 
 
 @app.get("/api/settings")

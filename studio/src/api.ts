@@ -109,6 +109,19 @@ export type AuditReport = {
 
 export type JobLine = { i: number; t: string; tone: 'info' | 'ok' | 'warn' | 'error' }
 
+export type JobMeta = {
+  model?: string | null
+  chapters?: number | null
+  build_memory?: boolean
+  memory_missing?: boolean
+  auto_audit?: boolean
+  auto_fix?: boolean
+  blocks?: number | null
+  estimate_seconds?: number | null
+  source_lang?: string | null
+  target_lang?: string | null
+}
+
 export type Job = {
   id: string
   kind: 'translate' | 'audit' | 'fix' | 'memory'
@@ -128,9 +141,11 @@ export type Job = {
     eta?: number | null
     elapsed?: number
     updated?: number
+    stage?: string | null
   }
   result: Record<string, any> | null
   error: string | null
+  meta: JobMeta
   lines: JobLine[]
   next: number
 }
@@ -162,6 +177,7 @@ export type Bootstrap = {
   tm_records: number
   counts: { books: number; translated: number; attention: number; memory: number }
   active_job: Job | null
+  queue: Job[]
 }
 
 export type ChapterInfo = {
@@ -194,6 +210,7 @@ export type BookDetail = {
   issues_file: string | null
   output: { path: string | null; size: number; time: number | null }
   job: Job | null
+  queued: boolean
 }
 
 export type CharacterRow = {
@@ -254,6 +271,21 @@ const send = (url: string, method: string, body?: unknown) =>
 
 const bookUrl = (id: string) => `/api/books/${encodeURIComponent(id)}`
 
+export type TranslateOptions = {
+  model: string
+  chapters: number | null
+  think: boolean | null
+  source_lang?: string
+  target_lang?: string
+  auto_audit: boolean
+  auto_fix: boolean
+  build_memory: boolean
+  memory_fresh?: boolean
+  enqueue?: boolean
+}
+
+export type QueueState = { active: Job | null; queue: Job[] }
+
 export const api = {
   bootstrap: () => get('/api/bootstrap') as Promise<Bootstrap>,
   library: () => get('/api/library') as Promise<{ books: Book[]; counts: Bootstrap['counts'] }>,
@@ -266,7 +298,7 @@ export const api = {
   openBook: (id: string, target: 'output' | 'source' | 'folder' | 'memory' = 'output') =>
     send(`${bookUrl(id)}/open`, 'POST', { target }) as Promise<{ opened: string }>,
 
-  translate: (id: string, body: { model: string; chapters: number | null; think: boolean | null; source_lang?: string; target_lang?: string; auto_audit: boolean; auto_fix: boolean }) =>
+  translate: (id: string, body: TranslateOptions) =>
     send(`${bookUrl(id)}/translate`, 'POST', body) as Promise<Job>,
   runAudit: (id: string) => send(`${bookUrl(id)}/audit`, 'POST') as Promise<Job>,
   fix: (id: string, body: { keys: string[]; severity?: string; kinds?: string[]; model?: string; think?: boolean | null; dry_run?: boolean }) =>
@@ -274,9 +306,18 @@ export const api = {
   buildMemory: (id: string, body: { model?: string; fresh?: boolean; think?: boolean | null }) =>
     send(`${bookUrl(id)}/memory/build`, 'POST', body) as Promise<Job>,
 
+  queueAdd: (book_ids: string[], body: TranslateOptions & { skip_done?: boolean }) =>
+    send('/api/queue', 'POST', { book_ids, ...body }) as Promise<
+      { queued: Job[]; skipped: { book_id: string; title: string; reason: string }[] } & QueueState
+    >,
+  queueRemove: (job_id: string) => send('/api/queue/remove', 'POST', { job_id }) as Promise<QueueState>,
+  queueMove: (job_id: string, delta: number) =>
+    send('/api/queue/move', 'POST', { job_id, delta }) as Promise<QueueState>,
+  queueClear: () => send('/api/queue/clear', 'POST') as Promise<{ cleared: number } & QueueState>,
+
   job: (id: string, after: number) => get(`/api/jobs/${encodeURIComponent(id)}?after=${after}`) as Promise<Job>,
   stopJob: (id: string) => send(`/api/jobs/${encodeURIComponent(id)}/stop`, 'POST') as Promise<{ stopped: boolean }>,
-  activeJob: () => get('/api/jobs') as Promise<{ active: Job | null }>,
+  activeJob: () => get('/api/jobs') as Promise<QueueState>,
 }
 
 export function errText(error: unknown): string {

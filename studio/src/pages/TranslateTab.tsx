@@ -1,6 +1,6 @@
 import { BookDetail, Job, ModelInfo } from '../api'
 import { JobLog } from '../components/JobLog'
-import { IconBrain, IconClock, IconGauge, IconLayers, IconPlay, IconSparkles, IconStop, IconZap } from '../icons'
+import { IconBrain, IconClock, IconGauge, IconLayers, IconList, IconPlay, IconSparkles, IconStop, IconZap } from '../icons'
 import { IconStopCircle } from '../components/icons-extra'
 import {
   Bar,
@@ -29,6 +29,7 @@ export type RunOptions = {
   targetLang: string
   autoAudit: boolean
   autoFix: boolean
+  buildMemory: boolean
 }
 
 export default function TranslateTab({
@@ -51,7 +52,7 @@ export default function TranslateTab({
   online: boolean
   options: RunOptions
   onOptions: (options: RunOptions) => void
-  onStart: () => void
+  onStart: (enqueue?: boolean) => void
   onStop: () => void
   busy: boolean
   onMemory: () => void
@@ -75,31 +76,11 @@ export default function TranslateTab({
   const selectedModel = models.find((model) => model.name === options.model)
   const modelMissing = online && models.length > 0 && !selectedModel
   const needsMemory = !detail.book.memory && !detail.output.path
-  const memoryFirst = needsMemory && !running
+  const memoryStage = needsMemory && options.buildMemory
+  const memoryBroken = !!detail.book.memory?.source_changed
 
   return (
     <>
-      {needsMemory && !running && (
-        <Card className="border-violet-400/20 bg-violet-500/[0.04]">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">
-              <IconBrain className="h-5 w-5" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium text-white">Сначала память книги</div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-slate-400">
-                {detail.totals.translated > 0
-                  ? 'Оставшиеся блоки будут переводиться без единых имён и терминов. Память можно собрать после остановки — прогресс в TM сохранится.'
-                  : 'Память задаёт единые имена, термины и стиль на всю книгу. Собирается до перевода за несколько минут.'}
-              </p>
-            </div>
-            <Btn variant={memoryFirst ? 'primary' : 'soft'} onClick={onMemory}>
-              <IconBrain className="h-4 w-4" /> Собрать память
-            </Btn>
-          </div>
-        </Card>
-      )}
-
       <div className="grid gap-4 xl:grid-cols-[340px_1fr]">
       <div className="space-y-4">
         <Card title="Параметры прогона" subtitle={running ? 'Задача уже выполняется' : 'Можно менять перед запуском'}>
@@ -177,6 +158,28 @@ export default function TranslateTab({
             </Field>
 
             <Switch
+              checked={options.buildMemory}
+              onChange={(buildMemory) => onOptions({ ...options, buildMemory })}
+              disabled={running}
+              label="Сначала собрать память книги"
+              hint={
+                memoryBroken
+                  ? 'Исходник менялся с тех пор — память пересоберётся перед переводом'
+                  : needsMemory
+                    ? 'Первый этап прогона: единые имена, термины и стиль на всю книгу'
+                    : 'Память уже собрана — этап просто пропустится'
+              }
+            />
+            {needsMemory && options.buildMemory && (
+              <p className="flex items-start gap-1.5 text-[10.5px] leading-relaxed text-violet-300/70">
+                <IconBrain className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Модель сначала пройдётся по книге: индекс кандидатов в глоссарий, затем батчи
+                  классификации. Для большой книги это полчаса-час до первого перевода.
+                </span>
+              </p>
+            )}
+            <Switch
               checked={options.think}
               onChange={(think) => onOptions({ ...options, think })}
               disabled={running}
@@ -212,14 +215,36 @@ export default function TranslateTab({
                 {job?.status === 'stopping' ? 'Останавливаю…' : 'Остановить после чанка'}
               </Btn>
             ) : (
-              <Btn variant={memoryFirst ? 'soft' : 'primary'} className="h-10 w-full" onClick={onStart} disabled={busy || !online || modelMissing || options.sourceLang === options.targetLang}>
-                {busy ? <Spinner /> : <IconPlay className="h-4 w-4" />}
-                {detail.book.output ? 'Перевести заново' : detail.totals.translated > 0 ? 'Продолжить перевод' : 'Запустить перевод'}
+              <Btn
+                variant="primary"
+                className="h-10 w-full"
+                onClick={() => onStart(busy)}
+                disabled={!online || modelMissing || options.sourceLang === options.targetLang}
+                title={busy ? 'Перевод начнётся автоматически, когда модель освободится' : undefined}
+              >
+                {busy ? <IconList className="h-4 w-4" /> : <IconPlay className="h-4 w-4" />}
+                {busy
+                  ? 'Поставить в очередь'
+                  : detail.book.output
+                    ? 'Перевести заново'
+                    : detail.totals.translated > 0
+                      ? 'Продолжить перевод'
+                      : memoryStage
+                        ? 'Память книги + перевод'
+                        : 'Запустить перевод'}
               </Btn>
+            )}
+            {detail.book.memory && (
+              <button
+                onClick={onMemory}
+                className="text-[10.5px] text-slate-600 underline decoration-dotted underline-offset-4 transition hover:text-violet-300"
+              >
+                Проверить память книги перед прогоном
+              </button>
             )}
             <p className="text-[10.5px] leading-relaxed text-slate-600">
               Повторный запуск не тратит модель на блоках, которые уже есть в памяти переводов. Остановка мягкая:
-              текущий чанк дописывается, TM сохраняется.
+              текущий чанк дописывается, TM сохраняется. Несколько книг можно отправить одной очередью на ночь.
             </p>
           </div>
         </Card>
@@ -258,9 +283,19 @@ export default function TranslateTab({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 {running ? (
-                  <Pill tone="violet" pulse>
-                    {job?.status === 'stopping' ? 'останавливается' : 'модель работает'}
-                  </Pill>
+                  job?.status === 'queued' ? (
+                    <Pill tone="gray" pulse>
+                      ждёт очереди
+                    </Pill>
+                  ) : (
+                    <Pill tone="violet" pulse>
+                      {job?.status === 'stopping'
+                        ? 'останавливается'
+                        : progress.stage === 'memory'
+                          ? 'память книги'
+                          : 'модель работает'}
+                    </Pill>
+                  )
                 ) : job?.status === 'done' && job.kind === 'translate' ? (
                   <Pill tone="green">прогон завершён</Pill>
                 ) : job?.status === 'cancelled' && job.kind === 'translate' ? (

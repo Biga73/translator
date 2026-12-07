@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, BookDetail, Bootstrap, errText, Job, ModelInfo } from '../api'
 import { Cover } from '../Cover'
 import { useInterval, useJob } from '../hooks'
-import { IconAlertCircle, IconArrowLeft, IconBrain, IconFolder, IconShield, IconSparkles } from '../icons'
+import { IconAlertCircle, IconArrowLeft, IconBrain, IconFolder, IconList, IconShield, IconSparkles } from '../icons'
 import {
   Bar,
   Btn,
@@ -62,6 +62,7 @@ export default function BookPage({
     targetLang: bootstrap.config.target_lang,
     autoAudit: true,
     autoFix: true,
+    buildMemory: true,
   })
   const pairBook = useRef('')
 
@@ -101,8 +102,7 @@ export default function BookPage({
       const kind = activeHere ? active.kind : detail.job?.kind
       if (kind === 'memory') setTab('memory')
       else if (kind === 'audit' || kind === 'fix') setTab('quality')
-      else if (kind === 'translate') setTab('translate')
-      else setTab(detail.book.memory || detail.output.path ? 'translate' : 'memory')
+      else setTab('translate')
     }
     setAutoTab(false)
   }, [detail, autoTab, active, id])
@@ -167,11 +167,12 @@ export default function BookPage({
     history.replaceState(null, '', `#/book/${id}/${key}`)
   }
 
-  const startTranslate = async () => {
+  const startTranslate = async (enqueue = false) => {
     if (options.sourceLang === options.targetLang) {
       notify('err', 'Выберите разные языки источника и перевода')
       return
     }
+    const intoQueue = enqueue || othersBusy
     try {
       const created = await api.translate(id, {
         model: options.model,
@@ -181,10 +182,20 @@ export default function BookPage({
         target_lang: options.targetLang,
         auto_audit: options.autoAudit,
         auto_fix: options.autoFix,
+        build_memory: options.buildMemory,
+        memory_fresh: false,
+        enqueue: intoQueue,
       })
       setJobId(created.id)
       changeTab('translate')
-      notify('info', 'Перевод запущен')
+      notify(
+        'info',
+        intoQueue
+          ? 'Книга в очереди: начнётся, когда модель освободится'
+          : options.buildMemory && !detail?.book.memory
+            ? 'Этап 1 — память книги, затем перевод'
+            : 'Перевод запущен',
+      )
     } catch (err) {
       notify('err', errText(err))
     }
@@ -222,9 +233,6 @@ export default function BookPage({
       notify('err', errText(err))
     }
   }
-
-  const quickMemory = () =>
-    startMemory({ model: bootstrap.config.glossary_model || undefined, think: false, fresh: false })
 
   const stop = async () => {
     if (!job) return
@@ -274,14 +282,13 @@ export default function BookPage({
   const memory = detail.memory
   const memCount = (memory?.characters.length ?? 0) + (memory?.terms.length ?? 0)
   const memoryNeeded = !memory && !detail.output.path
-  const freshStart = memoryNeeded && !(running && job?.kind === 'translate')
 
   const tabs: { key: TabKey; label: string; count?: number; tone?: 'green' | 'red' | 'amber' | 'violet' }[] = [
-    { key: 'memory', label: '1 · Память книги', count: memCount || undefined, tone: 'violet' },
-    { key: 'translate', label: '2 · Перевод' },
+    { key: 'memory', label: 'Память книги', count: memCount || undefined, tone: 'violet' },
+    { key: 'translate', label: 'Перевод' },
     {
       key: 'quality',
-      label: '3 · Качество',
+      label: 'Качество',
       count: detail.audit ? auditErrors + auditWarnings : undefined,
       tone: auditErrors ? 'red' : 'amber',
     },
@@ -315,10 +322,15 @@ export default function BookPage({
                     </Pill>
                   ) : (
                     <Pill tone="amber" dot={false}>
-                      <IconBrain className="h-3 w-3" /> память не собрана
+                      <IconBrain className="h-3 w-3" /> память соберётся при переводе
                     </Pill>
                   )}
-                  {othersBusy && <Pill tone="amber">модель занята другой книгой</Pill>}
+                  {detail.queued && (
+                    <Pill tone="violet" dot={false}>
+                      <IconList className="h-3 w-3" /> в очереди
+                    </Pill>
+                  )}
+                  {othersBusy && !detail.queued && <Pill tone="amber">модель занята другой книгой</Pill>}
                 </div>
                 <h1 className="mt-2.5 text-[22px] font-semibold leading-tight tracking-tight text-white">{book.title}</h1>
                 <p className="mt-1 text-[13px] text-slate-500">{book.author || 'Автор не указан'}</p>
@@ -338,26 +350,32 @@ export default function BookPage({
                     {running && job?.kind === 'audit' ? <Spinner className="h-3.5 w-3.5" /> : <IconShield className="h-3.5 w-3.5" />}
                     Проверить
                   </Btn>
-                ) : freshStart ? (
-                  <>
-                    <Btn
-                      size="sm"
-                      variant="soft"
-                      onClick={startTranslate}
-                      disabled={running || othersBusy || !online}
-                      title="Перевод без памяти книги: имена и термины могут расходиться между главами"
-                    >
-                      <IconSparkles className="h-3.5 w-3.5" /> Перевести без памяти
-                    </Btn>
-                    <Btn size="sm" variant="primary" onClick={quickMemory} disabled={running || othersBusy || !online}>
-                      {running && job?.kind === 'memory' ? <Spinner className="h-3.5 w-3.5" /> : <IconBrain className="h-3.5 w-3.5" />}
-                      {running && job?.kind === 'memory' ? 'Собираю память' : 'Собрать память'}
-                    </Btn>
-                  </>
                 ) : (
-                  <Btn size="sm" variant="primary" onClick={startTranslate} disabled={running || othersBusy || !online}>
-                    {running && job?.kind === 'translate' ? <Spinner className="h-3.5 w-3.5" /> : <IconSparkles className="h-3.5 w-3.5" />}
-                    {detail.totals.translated > 0 ? 'Продолжить перевод' : 'Перевести'}
+                  <Btn
+                    size="sm"
+                    variant="primary"
+                    onClick={() => startTranslate()}
+                    disabled={running || !online}
+                    title={
+                      othersBusy
+                        ? 'Модель занята другой книгой — эта подождёт в очереди'
+                        : 'Один прогон: память книги, перевод, аудит и исправление ошибок'
+                    }
+                  >
+                    {running && job?.kind === 'translate' ? (
+                      <Spinner className="h-3.5 w-3.5" />
+                    ) : (
+                      <IconSparkles className="h-3.5 w-3.5" />
+                    )}
+                    {running && job?.kind === 'translate'
+                      ? job?.progress?.stage === 'memory'
+                        ? 'Собираю память'
+                        : 'Перевожу'
+                      : othersBusy
+                        ? 'В очередь на перевод'
+                        : detail.totals.translated > 0
+                          ? 'Продолжить перевод'
+                          : 'Перевести'}
                   </Btn>
                 )}
               </div>
@@ -394,8 +412,10 @@ export default function BookPage({
                   )}
                 </>
               ) : memoryNeeded ? (
-                <span className="text-amber-300/70">
-                  Память книги не собрана — имена и термины могут расходиться между главами.
+                <span className={options.buildMemory ? 'text-slate-500' : 'text-amber-300/70'}>
+                  {options.buildMemory
+                    ? 'Первый прогон начнётся с памяти книги: имена, термины и стиль задаются один раз на всю книгу.'
+                    : 'Память книги выключена в параметрах — имена и термины могут расходиться между главами.'}
                 </span>
               ) : (
                 <span>Перевод ещё не создан. Запустите прогон — модель и память книги готовы.</span>

@@ -2,7 +2,9 @@
 
 Only one heavy job runs at a time: a single RTX 3090 is shared by the
 translation and the glossary model, so a second LLM run would only thrash
-VRAM. Audit and repair still go through the same queue for predictable logs.
+VRAM. Everything else waits in a queue — that is what makes an overnight run
+of several books possible: the books go to the queue, the worker takes them
+one by one in the order the user chose.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import PROJECT_ROOT, load_config, resolve_path
+from ..config import Config, PROJECT_ROOT, load_config, resolve_path
 from ..documents.loader import load_document, output_suffix
 from ..glossary.loader import default_glossary_path, load_glossary
 from ..llm.client import OllamaClient, OllamaError
@@ -102,6 +104,7 @@ class Job:
     progress: dict[str, Any] = field(default_factory=dict)
     result: dict[str, Any] | None = None
     error: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -136,15 +139,26 @@ class Job:
                 "progress": dict(self.progress),
                 "result": self.result,
                 "error": self.error,
+                "meta": dict(self.meta),
                 "lines": lines,
                 "next": self.seq,
             }
+
+
+@dataclass
+class _Pending:
+    job: Job
+    entry: BookEntry
+    options: dict[str, Any]
+    runner: Callable[[Job, BookEntry, dict[str, Any]], None]
 
 
 class JobManager:
     def __init__(self) -> None:
         self._jobs: "OrderedDict[str, Job]" = OrderedDict()
         self._active: Job | None = None
+        self._waiting: list[_Pending] = []
+        self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
         self._counter = 0
 
@@ -158,7 +172,7 @@ class JobManager:
             book_title=entry.title,
         )
         self._jobs[job.id] = job
-        while len(self._jobs) > 20:
+        while len(self._jobs) > 60:
             old_id, old = self._jobs.popitem(last=False)
             if old.status in ("queued", "running", "stopping"):
                 self._jobs[old_id] = old
@@ -176,35 +190,71 @@ class JobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def queue(self) -> list[Job]:
+        """Ждущие задачи в том порядке, в котором они будут запущены."""
+        with self._lock:
+            return [item.job for item in self._waiting]
+
+    def busy_books(self) -> set[str]:
+        """Книги, которые уже заняты: переводятся или ждут своей очереди."""
+        with self._lock:
+            ids = {item.job.book_id for item in self._waiting}
+            if self._active and self._active.status in ("queued", "running", "stopping"):
+                ids.add(self._active.book_id)
+            return ids
+
     def start(
         self,
         kind: str,
         entry: BookEntry,
         options: dict[str, Any],
         runner: Callable[[Job, BookEntry, dict[str, Any]], None],
+        *,
+        enqueue: bool = False,
+        meta: dict[str, Any] | None = None,
     ) -> Job:
+        """Запускает задачу сразу или ставит в очередь.
+
+        Модель одна и VRAM одна, поэтому одновременно работает только одна
+        задача; `enqueue` говорит, что ждать незачем — книга постоит в очереди.
+        """
         with self._lock:
-            if self._active and self._active.status in ("queued", "running", "stopping"):
-                raise Busy("Уже выполняется другая задача — дождитесь её окончания.")
+            busy = bool(self._active and self._active.status in ("queued", "running", "stopping"))
+            if busy and not enqueue:
+                raise Busy(
+                    "Модель уже занята другой книгой — поставьте эту в очередь."
+                )
             job = self._create(kind, entry)
-            self._active = job
-        thread = threading.Thread(
-            target=self._run, args=(job, runner, entry, options), daemon=True
-        )
-        thread.start()
+            job.meta = dict(meta or {})
+            self._waiting.append(_Pending(job, entry, options, runner))
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._work, daemon=True)
+                self._worker.start()
         return job
 
-    def _run(
-        self,
-        job: Job,
-        runner: Callable[[Job, BookEntry, dict[str, Any]], None],
-        entry: BookEntry,
-        options: dict[str, Any],
-    ) -> None:
-        job.status = "running"
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if not self._waiting:
+                    self._worker = None
+                    return
+                item = self._waiting.pop(0)
+                item.job.status = "running"
+                self._active = item.job
+            self._execute(item)
+            with self._lock:
+                self._active = None
+
+    def _execute(self, item: _Pending) -> None:
+        job = item.job
+        if job.cancel.is_set():
+            job.status = "cancelled"
+            job.finished = time.time()
+            job.emit("Задача снята из очереди до запуска")
+            return
         job.started = time.time()
         try:
-            runner(job, entry, options)
+            item.runner(job, item.entry, item.options)
             job.status = "cancelled" if job.cancel.is_set() else "done"
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI log
             job.status = "error"
@@ -214,19 +264,71 @@ class JobManager:
                 job.emit(traceback.format_exc())
         finally:
             job.finished = time.time()
-            library.invalidate(entry.id)
-            with self._lock:
-                if self._active is job:
-                    self._active = None
+            library.invalidate(item.entry.id)
+            if job.status == "error":
+                self._drop_book(item.job.book_id, f"из-за ошибки: {job.error}")
+
+    def _drop_book(self, book_id: str, reason: str) -> None:
+        """Убирает повторные задачи той же книги, если первая упала."""
+        with self._lock:
+            victims = [item for item in self._waiting if item.job.book_id == book_id]
+            self._waiting = [item for item in self._waiting if item.job.book_id != book_id]
+        for item in victims:
+            item.job.cancel.set()
+            item.job.status = "cancelled"
+            item.job.finished = time.time()
+            item.job.emit(f"Снята из очереди: {reason}")
 
     def stop(self, job_id: str) -> bool:
+        """Активную задачу останавливает мягко, ждущую — снимает из очереди."""
         job = self.get(job_id)
-        if job is None or job.status not in ("queued", "running"):
+        if job is None:
+            return False
+        if job.status == "queued":
+            return self.remove(job_id)
+        if job.status != "running":
             return False
         job.cancel.set()
         job.status = "stopping"
         job.emit("Останавливаю: текущий чанк будет дописан, прогресс сохранится в TM")
         return True
+
+    def remove(self, job_id: str) -> bool:
+        with self._lock:
+            for index, item in enumerate(self._waiting):
+                if item.job.id == job_id:
+                    del self._waiting[index]
+                    break
+            else:
+                return False
+        job = item.job
+        job.cancel.set()
+        job.status = "cancelled"
+        job.finished = time.time()
+        job.emit("Снята из очереди")
+        return True
+
+    def move(self, job_id: str, delta: int) -> bool:
+        with self._lock:
+            for index, item in enumerate(self._waiting):
+                if item.job.id == job_id:
+                    target = min(max(index + int(delta), 0), len(self._waiting) - 1)
+                    if target == index:
+                        return False
+                    self._waiting.insert(target, self._waiting.pop(index))
+                    return True
+        return False
+
+    def clear(self) -> int:
+        """Снимает всё, что ещё не началось. Текущий перевод не трогает."""
+        with self._lock:
+            items, self._waiting = self._waiting, []
+        for item in items:
+            item.job.cancel.set()
+            item.job.status = "cancelled"
+            item.job.finished = time.time()
+            item.job.emit("Снята из очереди")
+        return len(items)
 
 
 MANAGER = JobManager()
@@ -242,6 +344,23 @@ def _output_path(entry: BookEntry, lang: str) -> Path:
 
 def _audit_path(entry: BookEntry) -> Path:
     return DATA / "audit" / f"{Path(entry.path).stem}.json"
+
+
+def planned_seconds(entry: BookEntry) -> int | None:
+    """Сколько займёт перевод книги — по прошлому прогону той же книги.
+
+    Нужно, чтобы вечером понять, влезут ли 4–5 книг до утра. Если книга
+    переводилась частично, время масштабируется по числу блоков.
+    """
+    stats = (entry.run or {}).get("stats") or {}
+    seconds = float(stats.get("seconds") or 0)
+    if seconds <= 0:
+        return None
+    segments = int(stats.get("segments") or 0)
+    blocks = int(entry.blocks or 0)
+    if segments and blocks and segments != blocks:
+        seconds = seconds * blocks / segments
+    return round(seconds)
 
 
 def _last_jsonl(path: Path) -> dict[str, Any]:
@@ -469,6 +588,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     chapters = int(chapters) if chapters else None
     auto_audit = bool(options.get("auto_audit", True))
     auto_fix = bool(options.get("auto_fix", True))
+    want_memory = bool(options.get("build_memory", True))
 
     document = load_document(entry.path)
     if not document.chapters:
@@ -491,19 +611,6 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
             f"{len(glossary.keep)} имён"
         )
 
-    memory_path = default_memory_path(entry.path, cfg.target_lang)
-    memory = None
-    if memory_path.exists():
-        try:
-            memory = load_memory(memory_path)
-        except ValueError as exc:
-            job.emit(f"Внимание: память книги не прочитана: {exc}")
-        if memory:
-            job.emit(
-                f"Память книги: персонажей {len(memory.characters)}, "
-                f"терминов {len(memory.terms)}"
-            )
-
     client = OllamaClient(
         base_url=cfg.ollama_url,
         model=cfg.model,
@@ -522,6 +629,28 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         raise RuntimeError(
             f"Модель «{cfg.model}» не найдена в Ollama. Скачайте её: ollama pull {cfg.model}"
         )
+
+    # Память строится до перевода: иначе первые главы идут без единых имён,
+    # и их потом приходится переводить заново. Сбой этапа не останавливает
+    # перевод — книга выйдет без памяти, но выйдет.
+    memory_path = default_memory_path(entry.path, cfg.target_lang)
+    memory = None
+    if want_memory and not _memory_stage(job, entry, cfg, options, memory_path):
+        tm.close()
+        job.result = {"cancelled": True, "stage": "memory"}
+        return
+    job.update(stage="translate")
+
+    if memory_path.exists():
+        try:
+            memory = load_memory(memory_path)
+        except ValueError as exc:
+            job.emit(f"Внимание: память книги не прочитана: {exc}")
+        if memory:
+            job.emit(
+                f"Память книги: персонажей {len(memory.characters)}, "
+                f"терминов {len(memory.terms)}"
+            )
 
     issue_log = IssueLog(issues_log_path(entry.path), document.chapters, progress=job.emit)
     started = now_iso()
@@ -762,7 +891,8 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         job.result = {"audit": None}
 
 
-def build_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
+def _build_book_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> dict | None:
+    """Тот же путь, что и `translator glossary`: кандидаты + батчи классификации."""
     cfg = load_config()
     model = (options.get("model") or cfg.glossary_model or cfg.model).strip()
     args = [
@@ -783,12 +913,65 @@ def build_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     job.emit("Это долгий этап: индексатор + батчи по 40 кандидатов")
     _run_cli(job, args)
     if job.cancel.is_set():
-        job.result = {"cancelled": True}
-        return
+        return None
     summary = library.memory_summary(entry.id)
-    job.result = {"memory": summary}
     if summary:
         job.emit(
             f"Память готова: персонажей {summary['characters']}, "
             f"терминов {summary['terms']}"
         )
+    return summary
+
+
+def build_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
+    summary = _build_book_memory(job, entry, options)
+    if job.cancel.is_set():
+        job.result = {"cancelled": True}
+        return
+    job.result = {"memory": summary}
+
+
+def memory_reason(entry: BookEntry, *, exists: bool, options: dict[str, Any]) -> str | None:
+    """Зачем строить память книги перед переводом (None — строить не нужно)."""
+    if options.get("memory_fresh"):
+        return "пересборка по запросу"
+    if not exists:
+        return "памяти ещё нет"
+    if (entry.memory or {}).get("source_changed"):
+        return "исходник книги изменился"
+    return None
+
+
+def _memory_stage(
+    job: Job,
+    entry: BookEntry,
+    cfg: Config,
+    options: dict[str, Any],
+    memory_path: Path,
+) -> bool:
+    """Этап памяти внутри перевода. False — задача отменена, перевод не начинается."""
+    reason = memory_reason(
+        entry, exists=memory_path.exists(), options=options
+    )
+    if not reason:
+        job.emit("Память книги уже собрана — этап памяти пропущен")
+        return True
+    job.emit(f"Этап 1 из 2: память книги ({reason})")
+    job.update(stage="memory", done=0, total=0, eta=None)
+    try:
+        _build_book_memory(
+            job,
+            entry,
+            {
+                "model": options.get("memory_model") or cfg.glossary_model,
+                "fresh": bool(options.get("memory_fresh")),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - перевод важнее памяти
+        job.emit(f"Внимание: память не собрана: {exc}")
+        job.emit("Продолжаю перевод без неё — имена могут расходиться между главами")
+    if job.cancel.is_set():
+        job.emit("Остановлено на этапе памяти: перевод не начинался")
+        return False
+    job.emit("Этап 2 из 2: перевод")
+    return True
