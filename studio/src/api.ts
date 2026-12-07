@@ -301,6 +301,12 @@ export const api = {
   translate: (id: string, body: TranslateOptions) =>
     send(`${bookUrl(id)}/translate`, 'POST', body) as Promise<Job>,
   runAudit: (id: string) => send(`${bookUrl(id)}/audit`, 'POST') as Promise<Job>,
+  qualityIssue: (id: string, keys: string[]) =>
+    send(`${bookUrl(id)}/quality-issue`, 'POST', { keys }) as Promise<{
+      url: string
+      opened: boolean
+      count: number
+    }>,
   fix: (id: string, body: { keys: string[]; severity?: string; kinds?: string[]; model?: string; think?: boolean | null; dry_run?: boolean }) =>
     send(`${bookUrl(id)}/fix`, 'POST', body) as Promise<Job>,
   buildMemory: (id: string, body: { model?: string; fresh?: boolean; think?: boolean | null }) =>

@@ -86,7 +86,7 @@ src/translator/
   evaluation/corpus.py — эталоны из testbooks/manifest.json, группы выравнивания
   evaluation/metrics.py — chrF, BLEU, латиница, числа, реплики, заимствование n-грамм
   evaluation/runner.py — прогон модели по эталонам, сводка и markdown-отчёт
-  support.py         — окружение и ссылка на GitHub issue (translator report, кнопка в студии)
+  support.py         — окружение и ссылки на GitHub issue (translator report, кнопки студии: ошибка задачи и замечания аудита)
   studio/server.py   — FastAPI на 127.0.0.1:8765: библиотека, детали книг, задания
   studio/library.py  — файловое представление книг: вход, выход, аудит, память, обложки
   studio/jobs.py     — JobManager: один активный перевод, прогресс, мягкая остановка
@@ -222,6 +222,13 @@ studio/              — React 18 + Vite + TypeScript + Tailwind (сборка �
     отчёта обязаны так же проходить через `scrub_paths` и `issue_url`. Сборка
     отчёта не должна требовать сети: `gpu_line` и `ollama_version` молча возвращают
     «не определена», а тесты заглушают их monkeypatch-ем.
+    Кнопка «В issue» на замечаниях аудита (`quality_url` + `findings_list`,
+    `POST /api/books/{id}/quality-issue`) подчиняется тому же правилу: из `finding`
+    берутся только `chapter`/`block`/`kind`/`detail`, поля `source` и `target` —
+    это абзацы книги, в ссылку они не попадают. Поля issue-формы адресуются по
+    `id` из YAML-шаблона (`template`, `labels`, `title`, `model`, `stage`,
+    `audit`), а не по заголовку; обязательные к заполнению человеком поля
+    автоматически не заполняются.
 
 ## Проверка изменений
 

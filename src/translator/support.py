@@ -207,6 +207,59 @@ def open_in_browser(url: str) -> bool:
         return False
 
 
+# Поля формы «Качество перевода»: id -> значение из URL query.
+QUALITY_TEMPLATE = "translation-quality.yml"
+QUALITY_LABELS = "translation-quality"
+LOCATION_LINES = 25
+DETAIL_CHARS = 160
+
+
+def findings_list(findings: list[dict], limit: int = LOCATION_LINES) -> str:
+    """Замечания аудита списком «гл. N, абзац M · тип: формулировка».
+
+    Поля `source`/`target` — это абзацы книги, в отчёт они не берутся.
+    """
+    rows: list[str] = []
+    for item in findings[:limit]:
+        try:
+            chapter = int(item.get("chapter", 0)) + 1
+            block = int(item.get("block", -1))
+        except (TypeError, ValueError):
+            continue
+        where = f"гл. {chapter}" if block < 0 else f"гл. {chapter}, абзац {block + 1}"
+        kind = str(item.get("kind") or "").strip()
+        detail = " ".join(str(item.get("detail") or "").split())[:DETAIL_CHARS]
+        head = f"{where} · {kind}" if kind else where
+        rows.append(f"{head}: {detail}" if detail else head)
+    if len(findings) > limit:
+        rows.append(f"… и ещё {len(findings) - limit}")
+    return "\n".join(rows)
+
+
+def quality_url(*, book: str, model: str, stage: str, findings: str, title: str = "") -> str:
+    """Ссылка на форму «Качество перевода». Фрагмент книги и «как правильно»
+    остаются пустыми: их человек вставляет сам уже в браузере."""
+    params = {
+        "template": QUALITY_TEMPLATE,
+        "labels": QUALITY_LABELS,
+        "title": (title or f"Качество перевода: {Path(book).name}")[:100],
+        "model": model,
+        "stage": stage,
+        "audit": findings,
+    }
+
+    def build(size: int) -> str:
+        trimmed = {key: str(value) for key, value in params.items()}
+        trimmed["audit"] = findings[:size]
+        return f"{ISSUE_URL}?{urllib.parse.urlencode({k: scrub_paths(v) for k, v in trimmed.items()})}"
+
+    for size in (len(findings), 2000, 800, 0):
+        url = build(size)
+        if len(url) <= URL_LIMIT:
+            return url
+    return build(0)
+
+
 def report_command(text: str) -> str:
     """Готовая команда, которую можно вставить в терминал после сообщения об ошибке."""
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'

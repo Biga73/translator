@@ -98,3 +98,89 @@ def test_issue_command_mirrors_the_buttons_settings():
         'translator translate "Book.epub" --to ru --model gemma4:31b --limit-chapters 3 '
         "--no-think --no-memory"
     )
+
+
+# --- замечания аудита -> форма «Качество перевода» -----------------------
+
+
+REPORT = {
+    "checked_blocks": 512,
+    "glossary_coverage": 0.9,
+    "glossary": [{"original": "deep work", "translation": "глубокая работа", "kind": "term"}],
+    "findings": [
+        {
+            "chapter": 7, "block": 6, "kind": "числа", "severity": "error",
+            "detail": "пропали числа: 1945",
+            "source": "In 1945 he left the city for good",
+            "target": "В 1945 он навсегда уехал из города",
+        },
+        {
+            "chapter": 7, "block": 9, "kind": "длина", "severity": "warning",
+            "detail": "слишком короткий перевод (x0.31)",
+            "source": "A long paragraph of the book", "target": "Короткий абзац",
+        },
+        {
+            "chapter": 12, "block": 2, "kind": "числа", "severity": "error",
+            "detail": "пропали числа: 3",
+            "source": "Three days later", "target": "Три дня спустя",
+        },
+    ],
+}
+
+
+def _quality(monkeypatch, keys=None, report=REPORT, run=None, memory=None):
+    entry = BookEntry(
+        id="book", path="D:/books/Deep Work.epub", title="Deep Work", author="",
+        size=1, target_lang="ru", run=run if run is not None else {"model": "gemma4:31b"},
+        memory=memory,
+    )
+    monkeypatch.setattr(server.library, "resolve", lambda book_id: entry)
+    monkeypatch.setattr(server.library, "audit_report", lambda book_id: report)
+    return server.book_quality_issue("book", {"keys": keys} if keys else {}, open_browser=False)
+
+
+def _query(url: str) -> dict[str, list[str]]:
+    return urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+
+
+def test_quality_issue_lists_findings_without_book_text(monkeypatch):
+    result = _quality(monkeypatch)
+    assert result["count"] == 3 and result["opened"] is False
+    assert len(result["url"]) <= support.URL_LIMIT
+    query = _query(result["url"])
+    assert query["template"] == ["translation-quality.yml"]
+    assert query["labels"] == ["translation-quality"]
+    assert query["model"] == ["gemma4:31b"]
+    assert "гл. 8, абзац 7 · числа: пропали числа: 1945" in query["audit"][0]
+    assert "длина ×1, числа ×2" in query["stage"][0]
+    assert "главы 8, 13" in query["stage"][0]
+    assert "покрытие глоссария 90%" in query["stage"][0]
+    assert "Book Memory не собрана" in query["stage"][0]
+    assert query["title"] == ["Качество перевода: Deep Work.epub"]
+    for secret in ("In 1945 he left", "навсегда уехал", "Три дня спустя", "D:/books"):
+        assert secret not in result["url"]
+
+
+def test_quality_issue_follows_the_selection(monkeypatch):
+    result = _quality(monkeypatch, keys=["12:2"])
+    query = _query(result["url"])
+    assert result["count"] == 1
+    assert query["audit"][0] == "гл. 13, абзац 3 · числа: пропали числа: 3"
+    assert "числа ×1" in query["stage"][0]
+
+
+def test_quality_issue_mentions_a_fresh_memory(monkeypatch):
+    result = _quality(monkeypatch, run=None, memory={"names": 12})
+    assert "Book Memory собрана" in _query(result["url"])["stage"][0]
+
+
+def test_quality_issue_without_audit_is_not_found(monkeypatch):
+    with pytest.raises(HTTPException) as err:
+        _quality(monkeypatch, report=None)
+    assert err.value.status_code == 404
+
+
+def test_quality_issue_rejects_stale_selection(monkeypatch):
+    with pytest.raises(HTTPException) as err:
+        _quality(monkeypatch, keys=["99:99"])
+    assert err.value.status_code == 400
