@@ -6,6 +6,8 @@
 > Book translator for EPUB/DOCX running entirely on your own hardware via
 > [Ollama](https://ollama.com). Windows, NVIDIA GPU, no cloud APIs.
 
+[![тесты](https://github.com/Biga73/translator/actions/workflows/ci.yml/badge.svg)](https://github.com/Biga73/translator/actions/workflows/ci.yml)
+
 ## Что нужно
 
 | | минимум | рекомендуется |
@@ -426,6 +428,15 @@ TranslateGemma выпускается в трёх размерах — 27B, 12B 
 - `num_ctx` и размер чанка связаны: при контексте меньше ~3000 токенов чанк из 24
   блоков не перестаёт размечаться корректно, поэтому для слабых карт уменьшайте
   `max_blocks`/`max_chars` в `configs\default.yaml` вместе с моделью.
+
+## Сообщать об ошибках
+
+[Новая issue](https://github.com/Biga73/translator/issues/new/choose): два
+шаблона — баг и разбор качества перевода. Баг-репорт просит команду с флагами,
+текст ошибки, модель и видеокарту: переводчик работает локально, и без этих
+четырёх пунктов проблему не воспроизвести. В разделе про качество нужен конкретный
+фрагмент «оригинал / перевод / как правильно» — «переводит плохо» без примера
+остается без ответа.
 
 ## Лицензия
 
