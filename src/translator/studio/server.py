@@ -16,6 +16,7 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
+from .. import support
 from ..config import PROJECT_ROOT, load_config, resolve_path
 from ..llm.client import OllamaClient, OllamaError
 from ..llm.prompts import LANG_NAMES
@@ -448,6 +449,47 @@ def job_state(job_id: str, after: int = 0):
 @app.post("/api/jobs/{job_id}/stop")
 def job_stop(job_id: str):
     return {"stopped": MANAGER.stop(job_id)}
+
+
+def _issue_command(snap: dict[str, Any], meta: dict[str, Any], name: str) -> str:
+    """Команда, равная нажатию кнопки в интерфейсе, — чтобы её можно было повторить."""
+    kind = str(snap.get("kind") or "translate")
+    parts = ["translator", kind, f'"{name}"']
+    if meta.get("target_lang"):
+        parts += ["--to", str(meta["target_lang"])]
+    if meta.get("model"):
+        parts += ["--model", str(meta["model"])]
+    if kind == "translate" and meta.get("chapters"):
+        parts += ["--limit-chapters", str(meta["chapters"])]
+    if kind == "translate" and meta.get("think") is False:
+        parts.append("--no-think")
+    if kind == "translate" and not meta.get("build_memory", True):
+        parts.append("--no-memory")
+    return " ".join(parts)
+
+
+@app.post("/api/jobs/{job_id}/issue")
+def job_issue(job_id: str, open_browser: bool = True):
+    """Баг-репорт по завершившейся задаче: открывает GitHub с уже собранным текстом."""
+    job = MANAGER.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Задача не найдена")
+    snap = job.snapshot(0)
+    meta = snap.get("meta") or {}
+    entry = library.resolve(str(snap.get("book_id") or ""))
+    name = Path(entry.path).name if entry else str(snap.get("book_title") or "книга")
+    cfg = load_config()
+    error = str(snap.get("error") or "").strip() or "Задача завершилась без текста ошибки — см. журнал."
+    body = support.issue_body(
+        command=_issue_command(snap, meta, name),
+        error=error,
+        detail=support.last_log_lines(snap.get("lines") or []),
+        env=support.environment(cfg, model=str(meta.get("model") or cfg.model)),
+        book=name,
+    )
+    url = support.issue_url(title=error.splitlines()[0][:80], body=body)
+    opened = bool(support.open_in_browser(url)) if open_browser else False
+    return {"url": url, "opened": opened}
 
 
 @app.get("/api/jobs")

@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import urllib.parse
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from translator import support
+from translator.studio import server
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch):
+    """Ссылка собирается без Ollama и без nvidia-smi."""
+    monkeypatch.setattr(support, "gpu_line", lambda: "RTX 3090, свободно 21000 из 24576 MiB")
+    monkeypatch.setattr(support, "ollama_version", lambda url: "0.40.0")
+
+
+def _error_job(monkeypatch) -> object:
+    monkeypatch.setattr(server.library, "resolve", lambda book_id: None)
+    with server.MANAGER._lock:
+        job = server.MANAGER._create(
+            "translate", SimpleNamespace(id="book", path="D:/in/book.epub", title="Book")
+        )
+    job.status = "error"
+    job.error = "Ollama недоступна\nпроверьте модель"
+    job.meta = {"model": "gemma4:31b", "chapters": 2, "think": False, "build_memory": False}
+    job.emit("чанк 3 не отвечал")
+    return job
+
+
+def test_issue_endpoint_builds_the_report_from_the_snapshot(monkeypatch):
+    job = _error_job(monkeypatch)
+    try:
+        result = server.job_issue(job.id, open_browser=False)
+    finally:
+        server.MANAGER._jobs.pop(job.id, None)
+
+    assert result["opened"] is False
+    assert len(result["url"]) <= support.URL_LIMIT
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(result["url"]).query)
+    body = query["body"][0]
+    assert (
+        'translator translate "Book" --model gemma4:31b --limit-chapters 2 --no-think --no-memory'
+        in body
+    )
+    assert "Ollama недоступна" in body and "чанк 3 не отвечал" in body
+    assert "| Видеокарта | RTX 3090, свободно 21000 из 24576 MiB |" in body
+    assert query["title"] == ["Ollama недоступна"]
+
+
+def test_issue_endpoint_opens_the_browser_only_when_allowed(monkeypatch):
+    job = _error_job(monkeypatch)
+    opened: list[str] = []
+    monkeypatch.setattr(support, "open_in_browser", lambda url: opened.append(url) or True)
+    try:
+        result = server.job_issue(job.id, open_browser=True)
+    finally:
+        server.MANAGER._jobs.pop(job.id, None)
+    assert result["opened"] is True and len(opened) == 1
+
+
+def test_issue_endpoint_without_error_text_still_returns_a_url(monkeypatch):
+    job = _error_job(monkeypatch)
+    job.error = None
+    job.meta = {}
+    try:
+        result = server.job_issue(job.id, open_browser=False)
+    finally:
+        server.MANAGER._jobs.pop(job.id, None)
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(result["url"]).query)
+    assert "без текста ошибки" in query["body"][0]
+    assert query["title"] == ["Задача завершилась без текста ошибки — см. журнал."]
+
+
+def test_unknown_job_is_rejected():
+    with pytest.raises(HTTPException) as err:
+        server.job_issue("нет-такой")
+    assert err.value.status_code == 404
+
+
+def test_issue_command_mirrors_the_buttons_settings():
+    assert server._issue_command({"kind": "audit"}, {}, "Book.epub") == 'translator audit "Book.epub"'
+    meta = {
+        "target_lang": "ru",
+        "model": "gemma4:31b",
+        "chapters": 3,
+        "think": False,
+        "build_memory": False,
+    }
+    assert server._issue_command({"kind": "translate"}, meta, "Book.epub") == (
+        'translator translate "Book.epub" --to ru --model gemma4:31b --limit-chapters 3 '
+        "--no-think --no-memory"
+    )
