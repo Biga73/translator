@@ -228,6 +228,61 @@ def book_audit(book_id: str):
     return report
 
 
+@app.post("/api/books/{book_id}/quality-issue")
+def book_quality_issue(
+    book_id: str,
+    body: dict | None = Body(default=None),
+    open_browser: bool = True,
+):
+    """Issue по шаблону «Качество перевода» по замечаниям аудита.
+
+    Из отчёта берутся глава, абзац, тип и формулировка замечания; абзацы
+    оригинала и перевода (`source`/`target`) в ссылку не попадают.
+    """
+    entry = _book(book_id)
+    report = library.audit_report(book_id)
+    if report is None:
+        raise HTTPException(404, "Аудит ещё не выполнялся")
+    findings = report.get("findings") or []
+    keys = {str(key) for key in ((body or {}).get("keys") or [])}
+    chosen = [
+        item
+        for item in findings
+        if not keys or f"{item.get('chapter')}:{item.get('block')}" in keys
+    ]
+    if not chosen:
+        raise HTTPException(400, "Под выбранные замечания ничего не подошло")
+
+    cfg = load_config()
+    model = str((entry.run or {}).get("model") or cfg.model)
+    kinds: dict[str, int] = {}
+    for item in chosen:
+        kind = str(item.get("kind") or "—")
+        kinds[kind] = kinds.get(kind, 0) + 1
+    kinds_line = ", ".join(f"{kind} ×{count}" for kind, count in sorted(kinds.items()))
+    chapters = sorted({int(item.get("chapter", 0)) + 1 for item in chosen})
+    shown = ", ".join(str(chapter) for chapter in chapters[:8])
+    if len(chapters) > 8:
+        shown += "…"
+    glossary = report.get("glossary") or []
+    stage = (
+        f"Студия, `translator audit`: замечаний {len(chosen)} ({kinds_line}), "
+        f"главы {shown}. Проверено блоков {report.get('checked_blocks', 0)}, "
+        f"покрытие глоссария {round(float(report.get('glossary_coverage', 1.0)) * 100)}%. "
+        f"Перевод: модель {model}, Book Memory "
+        f"{'собрана' if entry.memory else 'не собрана'}, имён в глоссарие {len(glossary)}, "
+        f"translator {support.package_version()}."
+    )
+    url = support.quality_url(
+        book=Path(entry.path).name,
+        model=model,
+        stage=stage,
+        findings=support.findings_list(chosen),
+    )
+    opened = bool(support.open_in_browser(url)) if open_browser else False
+    return {"url": url, "opened": opened, "count": len(chosen)}
+
+
 @app.get("/api/books/{book_id}/memory")
 def book_memory(book_id: str):
     _book(book_id)

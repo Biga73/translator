@@ -184,6 +184,56 @@ def test_run_note_skips_fields_the_log_does_not_have():
     assert "Журналов прогона нет" in cli._run_note({})
 
 
+# --- качество перевода ---------------------------------------------------
+
+
+def test_findings_list_drops_paragraph_text():
+    findings = [
+        {"chapter": 7, "block": 6, "kind": "числа", "detail": "пропали числа: 1945",
+         "source": "In 1945 he left.", "target": "В 1945 он уехал."},
+        {"chapter": 3, "block": -1, "kind": "структура", "detail": "блоков стало меньше"},
+        {"chapter": 9, "block": 1, "kind": "длина", "detail": "x" * 400},
+    ]
+    out = support.findings_list(findings)
+    assert out.splitlines()[0] == "гл. 8, абзац 7 · числа: пропали числа: 1945"
+    assert out.splitlines()[1] == "гл. 4 · структура: блоков стало меньше"
+    assert len(out.splitlines()[2]) <= support.DETAIL_CHARS + 30
+    assert "In 1945" not in out and "он уехал" not in out
+
+
+def test_findings_list_caps_the_report_and_counts_the_rest():
+    findings = [{"chapter": 0, "block": i, "kind": "длина", "detail": "x"} for i in range(40)]
+    out = support.findings_list(findings)
+    assert len(out.splitlines()) == support.LOCATION_LINES + 1
+    assert "и ещё 15" in out
+
+
+def test_quality_url_fills_the_form_fields():
+    url = support.quality_url(
+        book="D:\\books\\Book.epub",
+        model="translategemma:27b",
+        stage="Студия, `translator audit`: замечаний 2 (числа ×2), главы 8.",
+        findings="гл. 8, абзац 7 · числа: пропали числа: 1945",
+    )
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["template"] == ["translation-quality.yml"]
+    assert query["labels"] == ["translation-quality"]
+    assert query["model"] == ["translategemma:27b"]
+    assert "гл. 8, абзац 7" in query["audit"][0]
+    assert query["title"] == ["Качество перевода: Book.epub"]
+    assert "D:\\books" not in url
+    # Фрагмент книги и «как правильно» человек вставляет сам.
+    assert "fragment" not in query and "expected" not in query
+
+
+def test_quality_url_trims_the_findings_when_too_long():
+    findings = "\n".join(f"гл. {i}, абзац {i}: очень длинная формулировка замечания" for i in range(200))
+    url = support.quality_url(book="b.epub", model="m", stage="этап", findings=findings)
+    assert len(url) <= support.URL_LIMIT
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["model"] == ["m"] and query["stage"] == ["этап"]
+
+
 # --- CLI -----------------------------------------------------------------
 
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AuditReport, BookDetail, Finding, Job, ModelInfo } from '../api'
+import { api, AuditReport, BookDetail, errText, Finding, Job, ModelInfo } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconAlertCircle, IconCheck, IconCheckCircle, IconRefresh, IconSearch, IconShield, IconWand } from '../icons'
 import { IconFilter, IconStopCircle } from '../components/icons-extra'
@@ -91,6 +91,25 @@ export default function QualityTab({
   const [fixModel, setFixModel] = useState('')
   const [think, setThink] = useState<'auto' | 'on' | 'off'>('auto')
   const [dryRun, setDryRun] = useState(false)
+  const [issueBusy, setIssueBusy] = useState(false)
+  const [issueMsg, setIssueMsg] = useState('')
+
+  async function reportQuality(keys: string[]) {
+    setIssueBusy(true)
+    setIssueMsg('Собираю обращение…')
+    try {
+      const res = await api.qualityIssue(detail.book.id, keys)
+      setIssueMsg(
+        res.opened
+          ? `Открыл форму по ${res.count} замечаниям — вставь фрагмент оригинала/перевода и свой вариант.`
+          : `Браузер не открылся. Ссылка: ${res.url}`,
+      )
+    } catch (error) {
+      setIssueMsg(errText(error))
+    } finally {
+      setIssueBusy(false)
+    }
+  }
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const fixRunning = running && job?.kind === 'fix'
@@ -104,6 +123,7 @@ export default function QualityTab({
 
   useEffect(() => {
     setSelected(new Set())
+    setIssueMsg('')
   }, [report?.checked_blocks, report?.errors, report?.warnings, detail.book.id, lastFix?.time])
 
   useEffect(() => {
@@ -309,14 +329,38 @@ export default function QualityTab({
                 />
               </div>
 
+              <Btn
+                variant="ghost"
+                size="sm"
+                className="ml-auto"
+                disabled={issueBusy || !filtered.length}
+                onClick={() =>
+                  reportQuality(selected.size ? [...selected] : filtered.map((group) => group.key))
+                }
+                title="Заполнит шаблон «Качество перевода» замечаниями аудита: модель, настройки прогона, главы и абзацы. Текст книги в issue не попадает."
+              >
+                {issueBusy ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : (
+                  <IconAlertCircle className="h-3.5 w-3.5" />
+                )}
+                В issue · {selected.size || filtered.length}
+              </Btn>
+
               <button
                 onClick={toggleAll}
                 disabled={!filtered.length}
-                className="ml-auto rounded-lg px-2 py-1 text-[11px] text-slate-500 transition hover:bg-white/5 hover:text-slate-300 disabled:opacity-40"
+                className="rounded-lg px-2 py-1 text-[11px] text-slate-500 transition hover:bg-white/5 hover:text-slate-300 disabled:opacity-40"
               >
                 {allFilteredSelected ? 'Снять выбор' : 'Выбрать всё'}
               </button>
             </div>
+
+            {issueMsg && (
+              <p className="break-words border-b border-white/[0.05] bg-ink-900/60 px-4 py-2 text-[11px] leading-snug text-slate-400">
+                {issueMsg}
+              </p>
+            )}
 
             {filtered.length === 0 ? (
               <div className="flex flex-col items-center gap-2 px-6 py-14 text-center">
@@ -340,6 +384,8 @@ export default function QualityTab({
                     onToggle={() => toggle(group.key)}
                     fixedBefore={residual.has(group.key)}
                     unchanged={unchanged.has(group.key)}
+                    busy={issueBusy}
+                    onReport={(key) => reportQuality([key])}
                   />
                 ))}
               </div>
@@ -453,17 +499,22 @@ function FindingRow({
   onToggle,
   fixedBefore,
   unchanged,
+  busy,
+  onReport,
 }: {
   group: Group
   checked: boolean
   onToggle: () => void
   fixedBefore?: boolean
   unchanged?: boolean
+  busy: boolean
+  onReport: (key: string) => void
 }) {
   const first = group.findings[0]
   const error = group.severity === 'error'
   return (
-    <label
+    <div className="group relative">
+      <label
       className={cx(
         'flex cursor-pointer gap-3 border-b border-white/[0.035] px-4 py-3 transition last:border-0',
         checked ? 'bg-violet-500/[0.06]' : 'hover:bg-white/[0.02]',
@@ -546,7 +597,16 @@ function FindingRow({
           </div>
         )}
       </div>
-    </label>
+      </label>
+      <button
+        onClick={() => onReport(group.key)}
+        disabled={busy}
+        title="Заполнить шаблон «Качество перевода» этим замечанием"
+        className="absolute right-3 top-2.5 hidden items-center gap-1 rounded-lg border border-white/10 bg-ink-850/95 px-2 py-1 text-[10.5px] text-slate-400 transition hover:text-rose-200 disabled:opacity-50 group-hover:flex"
+      >
+        <IconAlertCircle className="h-3.5 w-3.5" />в issue
+      </button>
+    </div>
   )
 }
 
