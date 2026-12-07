@@ -1,0 +1,96 @@
+name: Ошибка / баг
+description: Перевод падает, портит файл или работает не так, как описано в README
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Можно и по-английски. Всё локально, поэтому важны версии и точная команда —
+        без них воспроизвести обычно невозможно.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Что произошло
+      description: Ожидаемое против фактического результата
+      placeholder: |
+        Перевод остановился на 12-й главе с сообщением «...».
+        Ожидал: готовый EPUB в data\output.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Команда целиком
+      description: Включая все флаги; путь к книге можно сократить до book.epub
+      placeholder: translator translate data\input\book.epub --to ru --parallel 3
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Вывод программы
+      description: |
+        Полный текст ошибки или последние ~30 строк. Логи прогона лежат в
+        data\reports\<имя книги>.run.json и .issues.jsonl — стектрейс не нужен,
+        но без текста ошибки разбор обычно встает.
+      render: shell
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        Ниже — окружение. `translator check` печатает первые три пункта разом.
+  - type: input
+    id: translator-version
+    attributes:
+      label: Версия translator
+      description: pip show translator | findstr Version
+      placeholder: "0.1.0"
+  - type: input
+    id: model
+    attributes:
+      label: Модель и её параметры
+      description: Имя из configs\default.yaml, плюс num_ctx и parallel, если менял
+      placeholder: translategemma:27b, num_ctx 4096, parallel 3
+    validations:
+      required: true
+  - type: input
+    id: ollama
+    attributes:
+      label: Версия Ollama
+      description: ollama --version
+      placeholder: "0.13.x"
+  - type: input
+    id: gpu
+    attributes:
+      label: Видеокарта и свободная VRAM
+      placeholder: RTX 4060 Ti 8 GB, свободно 6.4 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: ОС
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+        - Другое
+    validations:
+      required: true
+  - type: dropdown
+    id: python
+    attributes:
+      label: Python
+      options: ["3.13", "3.12", "3.11", "Старее 3.11"]
+    validations:
+      required: true
+  - type: textarea
+    id: book
+    attributes:
+      label: Книга
+      description: |
+        Формат, размер, число глав, есть ли обложка и inline-разметка. Сам файл
+        не прикладывай — достаточно, например, «EPUB, 99 глав, много сносок».
+        Если проблема с числами или разметкой, приведи один абзац до и после.
