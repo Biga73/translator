@@ -46,6 +46,7 @@ from .quality.runlog import (
     run_log_path,
     write_json,
 )
+from . import support
 from .tm.store import TranslationMemory
 
 
@@ -213,6 +214,19 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("check", help="проверить Ollama и модель")
     sub.add_parser("models", help="список локальных моделей")
+
+    report = sub.add_parser(
+        "report",
+        help="открыть GitHub issue с уже собранным окружением и текстом ошибки",
+    )
+    report.add_argument("--text", help="что произошло; по умолчанию — из журнала последнего прогона")
+    report.add_argument(
+        "--command",
+        dest="command_line",
+        help="команда, на которой упало (по умолчанию — восстановим из журнала)",
+    )
+    report.add_argument("--book", help="исходная книга: в отчёт попадёт только имя файла")
+    report.add_argument("--no-open", action="store_true", help="не открывать браузер, только показать ссылку")
     return parser
 
 
@@ -1114,6 +1128,106 @@ def _cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _latest_run() -> dict:
+    """Самый свежий журнал прогона: из него достаем команду, модель и статистику."""
+    try:
+        logs = sorted(
+            reports_dir().glob("*.run.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return {}
+    for path in logs:
+        data = load_json(path)
+        if data:
+            return data
+    return {}
+
+
+def _run_command(run: dict) -> str:
+    if not run:
+        return ""
+    parts = ["translator", str(run.get("command") or "translate")]
+    source = run.get("source")
+    if source:
+        parts.append(Path(source).name)
+    if run.get("target_lang"):
+        parts += ["--to", str(run["target_lang"])]
+    if run.get("model"):
+        parts += ["--model", str(run["model"])]
+    if run.get("limit_chapters"):
+        parts += ["--limit-chapters", str(run["limit_chapters"])]
+    return " ".join(parts)
+
+
+def _run_note(run: dict) -> str:
+    if not run:
+        return "Журналов прогона нет — опишите проблему вручную в браузере."
+    stats = run.get("stats") or {}
+    labels = [
+        ("сегментов", "segments"),
+        ("отвечено моделью", "translated"),
+        ("из памяти", "cached"),
+        ("fallback", "fallbacks"),
+        ("не переведено", "failed"),
+        ("замечаний QA", "issues"),
+    ]
+    bits = [f"{label} {stats[key]}" for label, key in labels if stats.get(key) is not None]
+    if stats.get("seconds") is not None:
+        bits.append(f"времени {stats['seconds']} с")
+    return f"Последний прогон: {run.get('started', '')} — {', '.join(bits)}."
+
+
+def _run_issues(run: dict) -> str:
+    """Хвост журнала замечаний. Текст книги туда не попадает — только главы, абзацы и формулировка."""
+    path = run.get("issues_file")
+    if not path:
+        return ""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    rendered = []
+    for line in lines[-support.DETAIL_LINES:]:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        rendered.append(
+            f"гл. {int(record.get('chapter', 0)) + 1}, "
+            f"абзац {int(record.get('block', 0)) + 1}: {record.get('message', '')}"
+        )
+    return "\n".join(rendered)
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config) if args.config else None)
+    run = _latest_run()
+    error = (args.text or "").strip() or _run_note(run)
+    command = (args.command_line or "").strip() or _run_command(run) or "translator (команда не записана)"
+    book = args.book or run.get("source") or ""
+    env = support.environment(cfg, model=str(run.get("model") or cfg.model))
+    body = support.issue_body(
+        command=command,
+        error=error,
+        detail=_run_issues(run),
+        env=env,
+        book=book,
+    )
+    url = support.issue_url(title=error.splitlines()[0][:80], body=body)
+    print(url)
+    if args.no_open:
+        return 0
+    if support.open_in_browser(url):
+        print("Открыли браузер: проверьте текст и отправьте issue.")
+    else:
+        print("Браузер не открылся — скопируйте ссылку выше.", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1142,6 +1256,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_check(args)
         if args.command == "models":
             return _cmd_models(args)
+        if args.command == "report":
+            return _cmd_report(args)
     except (
         OllamaError,
         EpubException,
@@ -1152,6 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
         ValueError,
     ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
+        print(f"Сообщить об этом разработчику: {support.report_command(str(exc))}", file=sys.stderr)
         return 1
     parser.print_help()
     return 2

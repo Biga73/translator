@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+from types import SimpleNamespace
+
+from translator import cli, support
+
+CFG = SimpleNamespace(
+    ollama_url="http://127.0.0.1:11434",
+    model="translategemma:27b",
+    num_ctx=4096,
+    parallel=3,
+)
+
+
+def _offline(monkeypatch):
+    """Отчёт собирается без Ollama и без nvidia-smi: тесты не ходят в сеть."""
+    monkeypatch.setattr(support, "gpu_line", lambda: "RTX 3090, свободно 21000 из 24576 MiB")
+    monkeypatch.setattr(support, "ollama_version", lambda url: "0.40.0")
+
+
+# --- приватность ---------------------------------------------------------
+
+
+def test_scrub_paths_leaves_only_the_file_name():
+    text = "Не удалось открыть D:\\Users\\Andrew\\Books\\My Secret\\book.epub: нет такого"
+    assert support.scrub_paths(text) == "Не удалось открыть book.epub: нет такого"
+
+
+def test_scrub_paths_handles_paths_without_an_extension():
+    text = "пишу в D:\\translator\\data\\reports и D:/tm.sqlite.lock"
+    out = support.scrub_paths(text)
+    assert "translator" not in out and "Users" not in out
+    assert "reports" in out and "tm.sqlite.lock" in out
+
+
+def test_scrub_paths_keeps_non_path_text():
+    assert support.scrub_paths("модель не найдена: gemma4:31b") == "модель не найдена: gemma4:31b"
+
+
+def test_scrub_paths_leaves_urls_alone():
+    text = "Ollama 0.40.21 на http://127.0.0.1:11434 и https://example.com/docs"
+    assert support.scrub_paths(text) == text
+
+
+# --- тело и ссылка issue -------------------------------------------------
+
+
+def test_issue_body_follows_the_bug_template():
+    body = support.issue_body(
+        command='translator translate "book.epub" --to ru',
+        error="Ollama недоступна",
+        detail="гл. 3, абзац 2: не переведено",
+        env={"Модель": "translategemma:27b", "ОС": "Windows 11"},
+        book="D:\\input\\Chris Carter - I Am Death.epub",
+    )
+    for field in ("**Что произошло**", "**Команда целиком**", "**Вывод программы**", "**Окружение**"):
+        assert field in body
+    assert "| Модель | translategemma:27b |" in body
+    assert "Chris Carter - I Am Death.epub" in body and "D:\\input" not in body
+    assert "текст книги не прикладывается" in body
+
+
+def test_nested_backticks_do_not_break_the_fence():
+    body = support.issue_body(command="translator x", error="сломано ``` внутри", env={})
+    assert "````\nсломано ``` внутри\n````" in body
+
+
+def test_issue_url_stays_under_the_browser_limit():
+    detail = "\n".join(f"гл. {i}, абзац {i}: не переводится совсем долго" for i in range(4000))
+    body = support.issue_body(
+        command="translator translate book.epub --to ru",
+        error="Пала глава",
+        detail=detail,
+        env={"ОС": "Windows 11", "Видеокарта": "RTX 3090"},
+    )
+    url = support.issue_url(title="Пала глава", body=body)
+    assert url.startswith(f"{support.ISSUE_URL}?")
+    assert len(url) <= support.URL_LIMIT
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["labels"] == ["bug"]
+    assert query["title"] == ["Пала глава"]
+    assert "**Окружение**" in query["body"][0]
+    assert "| Видеокарта | RTX 3090 |" in query["body"][0]
+    assert query["body"][0].count("```") % 2 == 0
+
+
+def test_empty_title_falls_back_to_a_placeholder():
+    url = support.issue_url(title="   ", body="тело")
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["title"] == ["Ошибка в translator"]
+
+
+# --- окружение -----------------------------------------------------------
+
+
+def test_environment_reports_the_model_that_actually_ran(monkeypatch):
+    _offline(monkeypatch)
+    env = support.environment(CFG, model="gemma4:31b")
+    assert env["Модель"].startswith("gemma4:31b")
+    assert "num_ctx 4096" in env["Модель"] and "parallel 3" in env["Модель"]
+    assert env["Ollama"] == "0.40.0 на http://127.0.0.1:11434"
+    assert env["Видеокарта"].startswith("RTX 3090")
+    assert env["Python"] and env["translator"]
+
+
+def test_os_line_prefers_windows_11_over_the_release_number(monkeypatch):
+    monkeypatch.setattr(support.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(support.platform, "release", lambda: "10")
+
+    monkeypatch.setattr(support, "windows_build", lambda: 26200)
+    assert support.os_line() == "Windows 11 (сборка 26200)"
+    monkeypatch.setattr(support, "windows_build", lambda: 19045)
+    assert support.os_line() == "Windows 10 (сборка 19045)"
+    monkeypatch.setattr(support, "windows_build", lambda: 0)
+    assert support.os_line() == "Windows 10"
+
+    monkeypatch.setattr(support.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(support.platform, "release", lambda: "6.8")
+    assert support.os_line() == "Linux 6.8"
+
+
+def test_windows_build_falls_back_to_platform_version(monkeypatch):
+    monkeypatch.setattr(support.sys, "getwindowsversion", lambda: (_ for _ in ()).throw(OSError()))
+    monkeypatch.setattr(support.platform, "version", lambda: "10.0.26200")
+    assert support.windows_build() == 26200
+
+
+def test_report_command_is_copy_paste_ready():
+    assert support.report_command('нет "файла"') == 'translator report --text "нет \\"файла\\""'
+
+
+def test_last_log_lines_keeps_only_the_tail():
+    lines = [{"t": ""}] + [{"t": f"чанк {i} готов"} for i in range(40)]
+    kept = support.last_log_lines(lines).splitlines()
+    assert kept == [f"чанк {i} готов" for i in range(40 - support.DETAIL_LINES, 40)]
+
+
+# --- журнал прогона ------------------------------------------------------
+
+
+def test_run_command_rebuilds_a_repeatable_call():
+    run = {
+        "command": "translate",
+        "source": "D:/books/Book.epub",
+        "target_lang": "ru",
+        "model": "gemma4:31b",
+        "limit_chapters": 3,
+    }
+    assert cli._run_command(run) == (
+        "translator translate Book.epub --to ru --model gemma4:31b --limit-chapters 3"
+    )
+
+
+def test_run_issues_never_carries_book_text(tmp_path):
+    log = tmp_path / "book.issues.jsonl"
+    records = [
+        {"chapter": 8, "block": 6, "message": "не переведено", "source": "Тайная фраза книги."},
+        {"chapter": 9, "block": 0, "message": "пропало 2 блока", "source": "Ещё текст."},
+        "не json вообще",
+    ]
+    log.write_text("\n".join(json.dumps(r, ensure_ascii=False) if isinstance(r, dict) else r for r in records), encoding="utf-8")
+
+    out = cli._run_issues({"issues_file": str(log)})
+    assert out == "гл. 9, абзац 7: не переведено\nгл. 10, абзац 1: пропало 2 блока"
+    assert "Тайная" not in out
+
+
+def test_latest_run_picks_the_newest_log(tmp_path, monkeypatch):
+    for name, stamp, model in (("old.run.json", 1_000_000, "a"), ("new.run.json", 2_000_000, "b")):
+        path = tmp_path / name
+        path.write_text(json.dumps({"model": model}), encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+    assert cli._latest_run()["model"] == "b"
+
+
+def test_run_note_skips_fields_the_log_does_not_have():
+    note = cli._run_note({"started": "2026-12-07T10:00:00", "stats": {"segments": 120, "failed": 0}})
+    assert "сегментов 120" in note and "не переведено 0" in note
+    assert "None" not in note
+    assert "Журналов прогона нет" in cli._run_note({})
+
+
+# --- CLI -----------------------------------------------------------------
+
+
+def test_report_command_prints_a_url_and_does_not_open_without_flag(tmp_path, monkeypatch, capsys):
+    _offline(monkeypatch)
+    opened: list[str] = []
+    monkeypatch.setattr(support, "open_in_browser", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+
+    assert cli.main(["report", "--text", "Упала на главе 12", "--no-open"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith(f"{support.ISSUE_URL}?") and opened == []
+
+    assert cli.main(["report", "--text", "Упала на главе 12"]) == 0
+    captured = capsys.readouterr()
+    assert "Открыли браузер" in captured.out and len(opened) == 1
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(captured.out.splitlines()[0]).query)
+    assert "Упала на главе 12" in query["body"][0]
+
+
+def test_caught_cli_error_offers_the_report_command(tmp_path, capsys):
+    broken = tmp_path / "broken.epub"
+    broken.write_bytes(b"not a zip archive")
+    assert cli.main(["translate", str(broken), "--no-tm"]) == 1
+    assert "translator report --text" in capsys.readouterr().err
