@@ -449,3 +449,16 @@ export function jobStatusMeta(status: string): { label: string; tone: Tone; puls
       return { label: 'ожидает', tone: 'gray', pulse: true }
   }
 }
+
+const KIND_WORDS: Record<string, string> = {
+  translate: 'перевод',
+  audit: 'аудит',
+  fix: 'правка',
+  memory: 'память',
+}
+
+// Перевод с памятью книги — это два этапа подряд, и на первом модель занята не переводом.
+export function jobStage(job: { kind: string; progress?: { stage?: string | null } }): string {
+  if (job.kind === 'translate' && job.progress?.stage === 'memory') return 'память книги'
+  return KIND_WORDS[job.kind] ?? job.kind
+}

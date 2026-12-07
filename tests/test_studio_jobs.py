@@ -1,0 +1,307 @@
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from translator.studio import jobs
+from translator.studio.jobs import Busy, JobManager
+from translator.studio.library import BookEntry
+
+
+@pytest.fixture(autouse=True)
+def _no_library_scan(monkeypatch):
+    monkeypatch.setattr(jobs.library, "invalidate", lambda identifier: None)
+
+
+def _entry(book_id: str, **kwargs) -> BookEntry:
+    return BookEntry(
+        id=book_id,
+        path=f"D:/input/{book_id}.epub",
+        title=book_id.title(),
+        author="",
+        size=1024,
+        target_lang="ru",
+        **kwargs,
+    )
+
+
+def _log(job) -> str:
+    lines = [line["t"] for line in job.snapshot(0)["lines"]]
+    return " / ".join(lines)
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_queue_runs_books_one_by_one_in_order():
+    manager = JobManager()
+    gate = threading.Event()
+    order: list[str] = []
+    lock = threading.Lock()
+
+    def runner(job, entry, options):
+        if entry.id == "first":
+            assert gate.wait(5.0), "первая книга не дождалась разблокировки"
+        with lock:
+            order.append(entry.id)
+        job.result = {"ok": True}
+
+    first = manager.start("translate", _entry("first"), {}, runner)
+    second = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+    third = manager.start("translate", _entry("third"), {}, runner, enqueue=True)
+
+    assert first.status in ("queued", "running")
+    assert _wait_until(lambda: first.status == "running")
+    assert [job.book_id for job in manager.queue()] == ["second", "third"]
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None and manager.queue() == [])
+
+    assert order == ["first", "second", "third"]
+    assert [manager.get(job.id).status for job in (first, second, third)] == ["done"] * 3
+
+
+def test_busy_model_rejects_immediate_start_but_accepts_queue():
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        gate.wait(5.0)
+
+    manager.start("translate", _entry("first"), {}, runner)
+    with pytest.raises(Busy):
+        manager.start("translate", _entry("second"), {}, runner)
+
+    queued = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+    assert queued.status == "queued"
+    assert manager.busy_books() == {"first", "second"}
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None and manager.queue() == [])
+
+
+def test_remove_from_queue_cancels_only_that_job():
+    manager = JobManager()
+    gate = threading.Event()
+    done: list[str] = []
+
+    def runner(job, entry, options):
+        if entry.id == "first":
+            assert gate.wait(5.0)
+        done.append(entry.id)
+
+    manager.start("translate", _entry("first"), {}, runner)
+    dropped = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+    keeper = manager.start("translate", _entry("third"), {}, runner, enqueue=True)
+
+    assert manager.remove(dropped.id) is True
+    assert dropped.status == "cancelled"
+    assert [job.book_id for job in manager.queue()] == ["third"]
+    assert manager.remove("нет-такой") is False
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None and manager.queue() == [])
+    assert done == ["first", "third"]
+
+
+def test_move_changes_launch_order():
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        gate.wait(5.0)
+
+    manager.start("translate", _entry("first"), {}, runner)
+    second = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+    manager.start("translate", _entry("third"), {}, runner, enqueue=True)
+    assert _wait_until(lambda: [job.book_id for job in manager.queue()] == ["second", "third"])
+
+    assert manager.move(second.id, 1) is True
+    assert [job.book_id for job in manager.queue()] == ["third", "second"]
+    assert manager.move(second.id, -5) is True
+    assert [job.book_id for job in manager.queue()] == ["second", "third"]
+    assert manager.move(second.id, 0) is False
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None)
+
+
+def test_clear_removes_waiting_and_leaves_active_running():
+    manager = JobManager()
+    gate = threading.Event()
+    started: list[str] = []
+
+    def runner(job, entry, options):
+        started.append(entry.id)
+        if entry.id == "first":
+            assert gate.wait(5.0)
+
+    active = manager.start("translate", _entry("first"), {}, runner)
+    assert _wait_until(lambda: active.status == "running")
+    manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+    third = manager.start("translate", _entry("third"), {}, runner, enqueue=True)
+
+    assert manager.clear() == 2
+    assert manager.queue() == []
+    assert third.status == "cancelled"
+    assert active.status == "running"
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None)
+    assert started == ["first"]
+
+
+def test_stop_queued_job_does_not_touch_the_active_one():
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        gate.wait(5.0)
+
+    active = manager.start("translate", _entry("first"), {}, runner)
+    assert _wait_until(lambda: active.status == "running")
+    queued = manager.start("translate", _entry("second"), {}, runner, enqueue=True)
+
+    assert manager.stop(queued.id) is True
+    assert queued.status == "cancelled"
+    assert manager.queue() == []
+    assert active.status == "running"
+
+    assert manager.stop(active.id) is True
+    assert active.status == "stopping"
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None)
+    assert active.status == "cancelled"
+
+
+def test_failure_drops_later_jobs_of_the_same_book_only():
+    manager = JobManager()
+    ran: list[str] = []
+
+    def runner(job, entry, options):
+        if entry.id == "broken":
+            raise RuntimeError("модель не найдена")
+        ran.append(entry.id)
+
+    broken = manager.start("translate", _entry("broken"), {}, runner)
+    again = manager.start("translate", _entry("broken"), {}, runner, enqueue=True)
+    other = manager.start("translate", _entry("other"), {}, runner, enqueue=True)
+
+    assert _wait_until(lambda: manager.active() is None and manager.queue() == [])
+    assert broken.status == "error"
+    assert broken.error == "модель не найдена"
+    assert again.status == "cancelled"
+    assert other.status == "done"
+    assert ran == ["other"]
+
+
+def test_snapshot_carries_meta_for_the_queue_view():
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        gate.wait(5.0)
+
+    job = manager.start(
+        "translate", _entry("first"), {}, runner, enqueue=True, meta={"estimate_seconds": 120}
+    )
+    assert job.snapshot(0)["meta"] == {"estimate_seconds": 120}
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None)
+
+
+def test_history_keeps_the_latest_jobs():
+    manager = JobManager()
+    for index in range(70):
+        job = manager._create("audit", _entry(f"book{index}"))
+        job.status = "done"
+    assert len(manager._jobs) == 60
+
+
+def test_history_never_drops_a_live_job():
+    manager = JobManager()
+    live = manager._create("translate", _entry("live"))
+    live.status = "running"
+    for index in range(70):
+        job = manager._create("audit", _entry(f"book{index}"))
+        job.status = "done"
+    assert manager.get(live.id) is live
+
+
+def test_planned_seconds_prefers_the_last_real_run():
+    assert jobs.planned_seconds(_entry("fresh")) is None
+    slow = _entry("slow", run={"stats": {"seconds": 600, "segments": 100}}, blocks=100)
+    assert jobs.planned_seconds(slow) == 600
+    # Прошлый прогон был только по части книги — время масштабируется по блокам.
+    part = _entry("part", run={"stats": {"seconds": 100, "segments": 40}}, blocks=200)
+    assert jobs.planned_seconds(part) == 500
+
+
+def test_memory_reason_explains_the_stage():
+    entry = _entry("book")
+    assert jobs.memory_reason(entry, exists=False, options={}) == "памяти ещё нет"
+    assert jobs.memory_reason(entry, exists=True, options={}) is None
+    assert jobs.memory_reason(entry, exists=True, options={"memory_fresh": True}) == (
+        "пересборка по запросу"
+    )
+    changed = _entry("book", memory={"source_changed": True})
+    assert jobs.memory_reason(changed, exists=True, options={}) == "исходник книги изменился"
+
+
+class _FakeConfig:
+    model = "translategemma:27b"
+    glossary_model = "gemma4:31b"
+    ollama_url = "http://127.0.0.1:11434"
+    num_ctx = 8192
+    temperature = 0.1
+    timeout = 600
+    source_lang = "en"
+    target_lang = "ru"
+    tm_path = "data/tm.sqlite"
+
+
+def test_memory_stage_failure_does_not_stop_the_translate(tmp_path, monkeypatch):
+    calls: list[dict] = []
+
+    def build(job, entry, options):
+        calls.append(options)
+        raise RuntimeError("Ollama недоступна")
+
+    monkeypatch.setattr(jobs, "_build_book_memory", build)
+    job = jobs.Job(id="j1", kind="translate", book_id="book", book_title="Book")
+
+    assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml")
+    assert calls == [{"model": "gemma4:31b", "fresh": False}]
+    text = _log(job)
+    assert "память не собрана" in text
+    assert "Продолжаю перевод без неё" in text
+
+
+def test_memory_stage_skipped_when_memory_is_fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        jobs, "_build_book_memory", lambda job, entry, options: pytest.fail("строить не нужно")
+    )
+    job = jobs.Job(id="j2", kind="translate", book_id="book", book_title="Book")
+    (tmp_path / "memory.yaml").write_text("book: {}\n", encoding="utf-8")
+
+    assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml")
+    assert "этап памяти пропущен" in _log(job)
+
+
+def test_memory_stage_honours_stop_before_translate(tmp_path, monkeypatch):
+    def build(job, entry, options):
+        job.cancel.set()
+
+    monkeypatch.setattr(jobs, "_build_book_memory", build)
+    job = jobs.Job(id="j3", kind="translate", book_id="book", book_title="Book")
+
+    assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml") is False
+    assert "перевод не начинался" in _log(job)

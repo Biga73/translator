@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, Book, Bootstrap, errText } from '../api'
+import { api, Book, Bootstrap, errText, Job } from '../api'
 import { Cover } from '../Cover'
+import QueuePanel from '../components/QueuePanel'
 import {
   IconAlertCircle,
   IconBook,
+  IconCheck,
   IconCheckCircle,
   IconDatabase,
   IconFolder,
+  IconList,
   IconPlus,
   IconSearch,
   IconSparkles,
@@ -21,11 +24,15 @@ let cachedBooks: Book[] | null = null
 
 export default function Library({
   bootstrap,
+  active,
+  queue,
   onOpen,
   notify,
   onChanged,
 }: {
   bootstrap: Bootstrap
+  active: Job | null
+  queue: Job[]
   onOpen: (id: string) => void
   notify: Notify
   onChanged: () => void
@@ -33,6 +40,9 @@ export default function Library({
   const [books, setBooks] = useState<Book[] | null>(cachedBooks)
   const [query, setQuery] = useState('')
   const [importing, setImporting] = useState(false)
+  const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [skipDone, setSkipDone] = useState(true)
+  const [queueing, setQueueing] = useState(false)
 
   const load = () =>
     api
@@ -72,6 +82,58 @@ export default function Library({
       `${book.title} ${book.author} ${book.path}`.toLowerCase().includes(needle),
     )
   }, [books, query])
+
+  // Занятые книги нельзя поставить второй раз — они уже переводятся или ждут.
+  const busyIds = useMemo(() => {
+    const ids = new Set(queue.map((job) => job.book_id))
+    if (active) ids.add(active.book_id)
+    return ids
+  }, [active, queue])
+
+  const toggle = (id: string) =>
+    setPicked((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  const pickUntranslated = () =>
+    setPicked(new Set(filtered.filter((book) => book.status !== 'translated' && !busyIds.has(book.id)).map((book) => book.id)))
+
+  const chosen = useMemo(() => [...picked].filter((id) => !busyIds.has(id)), [picked, busyIds])
+
+  const enqueue = async () => {
+    setQueueing(true)
+    try {
+      const result = await api.queueAdd(chosen, {
+        model: bootstrap.config.model,
+        chapters: null,
+        think: false,
+        source_lang: bootstrap.config.source_lang,
+        target_lang: bootstrap.config.target_lang,
+        auto_audit: true,
+        auto_fix: true,
+        build_memory: true,
+        memory_fresh: false,
+        skip_done: skipDone,
+      })
+      const skipped = result.skipped.length
+      notify(
+        result.queued.length ? 'ok' : 'warn',
+        result.queued.length
+          ? `В очереди ${result.queued.length} ${plural(result.queued.length, ['книга', 'книги', 'книг'])}` +
+            (skipped ? `, пропущено ${skipped}` : '')
+          : `Ничего не добавлено: ${result.skipped[0]?.reason ?? 'книги уже заняты'}`,
+      )
+      setPicked(new Set())
+      onChanged()
+    } catch (error) {
+      notify('err', errText(error))
+    } finally {
+      setQueueing(false)
+    }
+  }
 
   return (
     <div className="mx-auto max-w-[1180px] space-y-7 animate-fadeIn">
@@ -118,6 +180,10 @@ export default function Library({
         />
       </div>
 
+      {(active || queue.length > 0) && (
+        <QueuePanel active={active} queue={queue} notify={notify} onOpen={onOpen} onChanged={onChanged} />
+      )}
+
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative min-w-[240px] flex-1">
           <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-600" />
@@ -129,6 +195,49 @@ export default function Library({
           />
         </div>
         <span className="text-[11px] text-slate-600">все файлы — в data\input</span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-white/[0.06] bg-ink-800/60 px-4 py-3">
+        <span className="inline-flex items-center gap-2 text-[11.5px] text-slate-400">
+          <IconList className="h-3.5 w-3.5 text-slate-600" />
+          Ночная очередь
+        </span>
+        {chosen.length > 0 ? (
+          <span className="text-[11.5px] text-slate-500">
+            выбрано {chosen.length} {plural(chosen.length, ['книга', 'книги', 'книг'])}
+          </span>
+        ) : (
+          <span className="text-[11.5px] text-slate-600">
+            отметьте книги — они переведутся одна за другой без вас
+          </span>
+        )}
+        <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
+          <input
+            type="checkbox"
+            checked={skipDone}
+            onChange={(event) => setSkipDone(event.target.checked)}
+            className="h-3.5 w-3.5 rounded border-white/20 bg-ink-850 accent-violet-400"
+          />
+          пропустить переведённые
+        </label>
+        <Btn size="sm" onClick={pickUntranslated} disabled={!filtered.length}>
+          Все непереведённые
+        </Btn>
+        {picked.size > 0 && (
+          <Btn size="sm" onClick={() => setPicked(new Set())}>
+            Снять выделение
+          </Btn>
+        )}
+        <Btn
+          size="sm"
+          variant="primary"
+          onClick={enqueue}
+          disabled={!chosen.length || queueing || !bootstrap.ollama.online}
+          title="Книги встанут в очередь после текущей: память книги, перевод, аудит и исправление ошибок"
+        >
+          {queueing ? <Spinner className="h-3.5 w-3.5" /> : <IconList className="h-3.5 w-3.5" />}
+          В очередь{chosen.length ? `: ${chosen.length}` : ''}
+        </Btn>
       </div>
 
       {books === null && (
@@ -161,7 +270,14 @@ export default function Library({
       {filtered.length > 0 && (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {filtered.map((book) => (
-            <BookCard key={book.id} book={book} onOpen={onOpen} />
+            <BookCard
+              key={book.id}
+              book={book}
+              onOpen={onOpen}
+              picked={picked.has(book.id)}
+              onToggle={() => toggle(book.id)}
+              queued={busyIds.has(book.id)}
+            />
           ))}
         </div>
       )}
@@ -195,7 +311,19 @@ function MiniStat({
   )
 }
 
-function BookCard({ book, onOpen }: { book: Book; onOpen: (id: string) => void }) {
+function BookCard({
+  book,
+  onOpen,
+  picked,
+  onToggle,
+  queued,
+}: {
+  book: Book
+  onOpen: (id: string) => void
+  picked: boolean
+  onToggle: () => void
+  queued: boolean
+}) {
   const status = statusMeta(book.status)
   const coverage = book.output
     ? 100
@@ -250,7 +378,30 @@ function BookCard({ book, onOpen }: { book: Book; onOpen: (id: string) => void }
         </div>
       </button>
 
-      <footer className="flex min-h-[34px] items-center gap-2 border-t border-white/[0.045] px-4 py-2">
+      <footer className="flex min-h-[38px] items-center gap-2 border-t border-white/[0.045] px-4 py-2">
+        <button
+          onClick={onToggle}
+          disabled={queued}
+          title={queued ? 'Книга уже переводится или ждёт очереди' : 'Отметить для ночной очереди'}
+          className={cx(
+            'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] transition',
+            queued
+              ? 'cursor-default border-violet-400/25 bg-violet-500/10 text-violet-200/80'
+              : picked
+                ? 'border-violet-400/40 bg-violet-500/15 text-violet-100'
+                : 'border-white/[0.07] text-slate-500 hover:border-white/15 hover:text-slate-300',
+          )}
+        >
+          <span
+            className={cx(
+              'flex h-3 w-3 items-center justify-center rounded-[4px] border',
+              picked || queued ? 'border-violet-300/70 bg-violet-400/25' : 'border-white/20',
+            )}
+          >
+            {(picked || queued) && <IconCheck className="h-2 w-2" />}
+          </span>
+          {queued ? 'в очереди' : 'в очередь'}
+        </button>
         {errors > 0 ? (
           <Pill tone="red" dot={false}>
             <IconAlertCircle className="h-3 w-3" /> {errors} {plural(errors, ['ошибка', 'ошибки', 'ошибок'])} аудита

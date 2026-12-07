@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, Bootstrap, errText, Job } from './api'
 import { useInterval } from './hooks'
 import { IconBook, IconRefresh, IconServer, IconSettings, IconSparkles } from './icons'
-import { Bar, Btn, Pill, Spinner, cx, formatDuration, pct } from './ui'
+import { Bar, Btn, Pill, Spinner, cx, formatDuration, jobStage, pct } from './ui'
+import QueuePanel from './components/QueuePanel'
 import Library from './pages/Library'
 import BookPage from './pages/BookPage'
 import ModelsPage from './pages/ModelsPage'
@@ -25,18 +26,12 @@ function navigate(path: string) {
   if (window.location.hash !== `#${path}`) window.location.hash = path
 }
 
-const KIND_LABEL: Record<string, string> = {
-  translate: 'перевод',
-  audit: 'аудит',
-  fix: 'правка',
-  memory: 'память',
-}
-
 export default function App() {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null)
   const [bootError, setBootError] = useState('')
   const [route, setRoute] = useState<Route>(parseRoute)
   const [active, setActive] = useState<Job | null>(null)
+  const [queue, setQueue] = useState<Job[]>([])
   const [refreshing, setRefreshing] = useState(false)
   const [toasts, setToasts] = useState<Toast[]>([])
   const counter = useRef(0)
@@ -57,6 +52,7 @@ export default function App() {
         setBootstrap(data)
         setBootError('')
         if (data.active_job) setActive(data.active_job)
+        setQueue(data.queue ?? [])
       } catch (err) {
         if (!quiet) setBootError(errText(err))
       } finally {
@@ -89,7 +85,10 @@ export default function App() {
   useInterval(() => {
     api
       .activeJob()
-      .then((data) => setActive(data.active))
+      .then((data) => {
+        setActive(data.active)
+        setQueue(data.queue ?? [])
+      })
       .catch(() => undefined)
   }, 2500)
 
@@ -141,6 +140,8 @@ export default function App() {
     ) : (
       <Library
         bootstrap={bootstrap}
+        active={active}
+        queue={queue}
         notify={notify}
         onOpen={(id) => navigate(`/book/${id}`)}
         onChanged={() => refresh(true)}
@@ -159,8 +160,10 @@ export default function App() {
         bootstrap={bootstrap}
         route={route}
         active={active}
+        queue={queue}
         refreshing={refreshing}
         onRefresh={() => refresh()}
+        notify={notify}
       />
 
       <div
@@ -188,14 +191,18 @@ function Sidebar({
   bootstrap,
   route,
   active,
+  queue,
   refreshing,
   onRefresh,
+  notify,
 }: {
   bootstrap: Bootstrap
   route: Route
   active: Job | null
+  queue: Job[]
   refreshing: boolean
   onRefresh: () => void
+  notify: Notify
 }) {
   const libraryActive = route.page === 'library' || route.page === 'book'
   return (
@@ -230,7 +237,7 @@ function Sidebar({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] uppercase tracking-[0.12em] text-violet-300/80">
-                {KIND_LABEL[active.kind] ?? active.kind}
+                {jobStage(active)}
               </span>
               <Pill tone={active.status === 'stopping' ? 'amber' : 'violet'} pulse>
                 {active.status === 'stopping' ? 'стоп' : 'идёт'}
@@ -260,6 +267,22 @@ function Sidebar({
         ) : (
           <div className="rounded-xl border border-dashed border-white/[0.07] px-3 py-4 text-[10.5px] leading-relaxed text-slate-600">
             Модель простаивает. Выберите книгу, чтобы запустить перевод, аудит или правку.
+          </div>
+        )}
+
+        {queue.length > 0 && (
+          <div className="mt-4">
+            <div className="mb-2 px-2 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-slate-600">
+              Очередь · {queue.length}
+            </div>
+            <QueuePanel
+              compact
+              active={null}
+              queue={queue}
+              notify={notify}
+              onOpen={(bookId) => navigate(`/book/${bookId}`)}
+              onChanged={onRefresh}
+            />
           </div>
         )}
 
@@ -383,7 +406,7 @@ function MobileBar({
             className="ml-auto flex items-center gap-2 rounded-lg border border-violet-400/20 bg-violet-500/10 px-2 py-1 text-[10px] text-violet-200"
           >
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-violet-300" />
-            {KIND_LABEL[active.kind] ?? active.kind}
+            {jobStage(active)}
             {active.progress.total ? ` · ${pct(active.progress.done ?? 0, active.progress.total)}%` : ''}
           </button>
         )}
