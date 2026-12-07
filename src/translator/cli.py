@@ -71,6 +71,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     translate.add_argument("--max-chars", type=int, help="максимум символов в чанке")
     translate.add_argument("--max-blocks", type=int, help="максимум блоков в чанке")
+    translate.add_argument(
+        "--parallel",
+        type=int,
+        help="сколько чанков переводить одновременно (нужен OLLAMA_NUM_PARALLEL в Ollama)",
+    )
     translate.add_argument("--limit-chapters", type=int, help="перевести только первые N глав")
     translate.add_argument("--dry-run", action="store_true", help="только извлечь и посчитать, без LLM")
     translate.add_argument("--no-tm", action="store_true", help="не использовать память переводов")
@@ -212,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
-    for field in ("source_lang", "target_lang", "model", "max_chars", "max_blocks"):
+    for field in ("source_lang", "target_lang", "model", "max_chars", "max_blocks", "parallel"):
         value = getattr(args, field, None)
         if value is not None:
             setattr(cfg, field, value)
@@ -271,8 +276,13 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
     if stats.verbatim:
         print(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
     if stats.seconds > 0:
+        overlap = (
+            f", запросы модели {stats.llm_seconds:.1f} c"
+            if stats.llm_seconds > stats.seconds * 1.2
+            else ""
+        )
         print(
-            f"LLM: {stats.seconds:.1f} c, {stats.eval_tokens} токенов, "
+            f"Перевод: {stats.seconds:.1f} c{overlap}, {stats.eval_tokens} токенов, "
             f"{stats.tokens_per_second:.1f} tok/s"
         )
     if output:
@@ -484,6 +494,9 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 
 def _cmd_eval(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
+    # Оценка сравнивает качество, а не скорость: чанки идут по одному, чтобы замеры
+    # оставались сопоставимы с прежними отчётами, а `gemma4:31b` не делила VRAM на слоты.
+    cfg.parallel = 1
     directory = Path(args.testbooks) if args.testbooks else PROJECT_ROOT / "testbooks"
     only = [item.strip().upper() for item in args.tests.split(",")] if args.tests else None
     cases = load_testbooks(directory, only)
