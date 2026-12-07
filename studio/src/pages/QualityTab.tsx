@@ -17,8 +17,8 @@ import {
   formatDate,
   inputCls,
   pct,
-  plural,
 } from '../ui'
+import { useNumberFormatter, useT } from '../i18n'
 
 type Group = {
   key: string
@@ -84,6 +84,9 @@ export default function QualityTab({
   onGoTranslate: () => void
 }) {
   const report = detail.audit
+  const t = useT('quality')
+  const tc = useT('common')
+  const formatNumber = useNumberFormatter()
   const [severity, setSeverity] = useState<'all' | 'error' | 'warning'>('all')
   const [kind, setKind] = useState('all')
   const [query, setQuery] = useState('')
@@ -96,13 +99,13 @@ export default function QualityTab({
 
   async function reportQuality(keys: string[]) {
     setIssueBusy(true)
-    setIssueMsg('Собираю обращение…')
+    setIssueMsg(t('issuePreparing'))
     try {
       const res = await api.qualityIssue(detail.book.id, keys)
       setIssueMsg(
         res.opened
-          ? `Открыл форму по ${res.count} замечаниям — вставь фрагмент оригинала/перевода и свой вариант.`
-          : `Браузер не открылся. Ссылка: ${res.url}`,
+          ? t('issueOpened', { n: res.count })
+          : t('issueLink', { url: res.url }),
       )
     } catch (error) {
       setIssueMsg(errText(error))
@@ -177,11 +180,11 @@ export default function QualityTab({
     return (
       <EmptyState
         icon={<IconShield className="h-5 w-5" />}
-        title="Проверять пока нечего"
-        text="Аудит сравнивает исходник с готовой книгой: блоки, числа, inline-разметку и глоссарий. Сначала запустите перевод."
+        title={t('noOutputTitle')}
+        text={t('noOutputText')}
         action={
           <Btn variant="primary" onClick={onGoTranslate}>
-            К переводу
+            {t('goTranslate')}
           </Btn>
         }
       />
@@ -193,30 +196,30 @@ export default function QualityTab({
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <Stat
-            label="Ошибки"
+            label={t('errorsLabel')}
             value={report?.errors ?? 0}
             tone={report?.errors ? 'text-rose-300' : 'text-emerald-300'}
             icon={<IconAlertCircle className="h-3.5 w-3.5" />}
-            hint="ломают смысл или структуру"
+            hint={t('errorsHint')}
           />
           <Stat
-            label="Предупреждения"
+            label={t('warningsLabel')}
             value={report?.warnings ?? 0}
             tone={report?.warnings ? 'text-amber-300' : 'text-slate-100'}
-            hint="стоит посмотреть глазами"
+            hint={t('warningsHint')}
           />
           <Stat
-            label="Проверено блоков"
-            value={(report?.checked_blocks ?? 0).toLocaleString('ru-RU')}
-            hint={report ? `из ${report.source_blocks.toLocaleString('ru-RU')} в исходнике` : 'аудит не запускался'}
+            label={t('checkedBlocks')}
+            value={formatNumber(report?.checked_blocks ?? 0)}
+            hint={report ? t('checkedBlocksOf', { n: formatNumber(report.source_blocks) }) : t('auditNotRun')}
           />
           <Stat
-            label="Глоссарий"
+            label={tc('glossary')}
             value={report ? `${Math.round(report.glossary_coverage * 100)}%` : '—'}
             tone={
               report && report.glossary_coverage < 0.8 ? 'text-amber-300' : 'text-emerald-300'
             }
-            hint="покрытие терминов и имён"
+            hint={t('glossaryHint')}
           />
         </div>
 
@@ -228,17 +231,17 @@ export default function QualityTab({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="text-[12.5px] font-medium text-slate-200">Последняя правка</span>
+                  <span className="text-[12.5px] font-medium text-slate-200">{t('lastFixTitle')}</span>
                   <span className="text-[10.5px] text-slate-600">{formatDate(lastFix.time)}</span>
                   <span className="text-[10.5px] text-slate-500">
-                    блоков {lastFix.blocks}
-                    {lastFix.translated != null && ` · переведено заново ${lastFix.translated}`}
-                    {lastFix.changed != null && ` · изменилось ${lastFix.changed}`}
+                    {t('blocksCount', { n: lastFix.blocks })}
+                    {lastFix.translated != null && t('retranslated', { n: lastFix.translated })}
+                    {lastFix.changed != null && t('changedBlocks', { n: lastFix.changed })}
                   </span>
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
                   <span>
-                    ошибки{' '}
+                    {t('errorsWord')}{' '}
                     <span className="tabular-nums text-slate-300">{lastFix.before.errors}</span> →{' '}
                     <span
                       className={cx(
@@ -250,16 +253,14 @@ export default function QualityTab({
                     </span>
                   </span>
                   <span>
-                    предупреждения{' '}
+                    {t('warningsWord')}{' '}
                     <span className="tabular-nums text-slate-300">{lastFix.before.warnings}</span> →{' '}
                     <span className="tabular-nums text-slate-300">{lastFix.after.warnings}</span>
                   </span>
                 </div>
                 {lastFix.unchanged_blocks.length > 0 && (
                   <p className="mt-1.5 text-[10.5px] leading-relaxed text-amber-200/70">
-                    Модель вернула прежний текст в {lastFix.unchanged_blocks.length}{' '}
-                    {plural(lastFix.unchanged_blocks.length, ['блоке', 'блоках', 'блоках'])} — такие
-                    замечания отмечены ниже.
+                    {t('unchangedNote', { n: lastFix.unchanged_blocks.length })}
                   </p>
                 )}
               </div>
@@ -268,14 +269,14 @@ export default function QualityTab({
         )}
 
         {!report ? (
-          <Card title="Аудит ещё не запускался" subtitle="Проверка не тратит модель — это быстрый разбор файлов">
+          <Card title={t('auditCardTitle')} subtitle={t('auditCardSubtitle')}>
             <div className="flex flex-wrap items-center gap-3">
               <Btn variant="primary" onClick={onAudit} disabled={running || busy}>
                 {auditRunning ? <Spinner /> : <IconShield className="h-4 w-4" />}
-                {auditRunning ? 'Проверяю…' : 'Запустить аудит'}
+                {auditRunning ? t('auditRunning') : t('auditStart')}
               </Btn>
               <p className="text-[11px] text-slate-600">
-                Результат сохранится в data/audit и появится здесь.
+                {t('auditSavedNote')}
               </p>
             </div>
           </Card>
@@ -285,9 +286,9 @@ export default function QualityTab({
               <div className="flex items-center gap-1 rounded-lg border border-white/[0.06] bg-ink-900/70 p-0.5">
                 {(
                   [
-                    ['all', 'Все', report.errors + report.warnings],
-                    ['error', 'Ошибки', report.errors],
-                    ['warning', 'Предупр.', report.warnings],
+                    ['all', t('filterAll'), report.errors + report.warnings],
+                    ['error', t('errorsLabel'), report.errors],
+                    ['warning', t('filterWarnings'), report.warnings],
                   ] as const
                 ).map(([key, label, count]) => (
                   <button
@@ -310,7 +311,7 @@ export default function QualityTab({
                   onChange={(event) => setKind(event.target.value)}
                   className="h-8 w-full appearance-none rounded-lg border border-white/[0.07] bg-ink-850/80 pl-8 pr-7 text-[11.5px] text-slate-300 outline-none focus:border-violet-400/50"
                 >
-                  <option value="all">Любой тип</option>
+                  <option value="all">{t('kindAny')}</option>
                   {kinds.map((item) => (
                     <option key={item} value={item}>
                       {item}
@@ -324,7 +325,7 @@ export default function QualityTab({
                 <input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Поиск по тексту замечания…"
+                  placeholder={t('searchPlaceholder')}
                   className="h-8 w-full rounded-lg border border-white/[0.07] bg-ink-850/80 pl-8 pr-3 text-[11.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-violet-400/50"
                 />
               </div>
@@ -337,14 +338,14 @@ export default function QualityTab({
                 onClick={() =>
                   reportQuality(selected.size ? [...selected] : filtered.map((group) => group.key))
                 }
-                title="Заполнит шаблон «Качество перевода» замечаниями аудита: модель, настройки прогона, главы и абзацы. Текст книги в issue не попадает."
+                title={t('issueHint')}
               >
                 {issueBusy ? (
                   <Spinner className="h-3.5 w-3.5" />
                 ) : (
                   <IconAlertCircle className="h-3.5 w-3.5" />
                 )}
-                В issue · {selected.size || filtered.length}
+                {t('issueButton', { n: selected.size || filtered.length })}
               </Btn>
 
               <button
@@ -352,7 +353,7 @@ export default function QualityTab({
                 disabled={!filtered.length}
                 className="rounded-lg px-2 py-1 text-[11px] text-slate-500 transition hover:bg-white/5 hover:text-slate-300 disabled:opacity-40"
               >
-                {allFilteredSelected ? 'Снять выбор' : 'Выбрать всё'}
+                {allFilteredSelected ? t('clearSelection') : t('selectAll')}
               </button>
             </div>
 
@@ -366,12 +367,15 @@ export default function QualityTab({
               <div className="flex flex-col items-center gap-2 px-6 py-14 text-center">
                 <IconCheckCircle className="h-8 w-8 text-emerald-400/70" />
                 <p className="text-sm font-medium text-slate-300">
-                  {groups.length === 0 ? 'Замечаний нет — книга чистая' : 'Под фильтр ничего не подходит'}
+                  {groups.length === 0 ? t('noFindingsTitle') : t('noMatchTitle')}
                 </p>
                 <p className="text-[11px] text-slate-600">
                   {groups.length === 0
-                    ? `Проверено ${report.checked_blocks.toLocaleString('ru-RU')} блоков, глоссарий ${Math.round(report.glossary_coverage * 100)}%.`
-                    : 'Измените тип замечания или строку поиска.'}
+                    ? t('checkedSummary', {
+                        n: formatNumber(report.checked_blocks),
+                        pct: Math.round(report.glossary_coverage * 100),
+                      })
+                    : t('refineFilterHint')}
                 </p>
               </div>
             ) : (
@@ -396,17 +400,17 @@ export default function QualityTab({
 
       <div className="space-y-4">
         <Card
-          title="Точечная правка"
+          title={t('fixTitle')}
           subtitle={
             selected.size
-              ? `Выбрано блоков: ${selected.size}`
-              : 'Отметьте замечания слева — правка идёт по блокам'
+              ? t('selectedBlocks', { n: selected.size })
+              : t('pickFindingsHint')
           }
         >
           <div className="space-y-3">
-            <Field label="Модель" hint="По умолчанию — та, что переводила книгу">
+            <Field label={tc('model')} hint={t('fixModelHint')}>
               <select value={fixModel} onChange={(event) => setFixModel(event.target.value)} className={inputCls}>
-                <option value="">как при переводе / из конфига</option>
+                <option value="">{t('modelAsConfig')}</option>
                 {models.map((model) => (
                   <option key={model.name} value={model.name}>
                     {model.name}
@@ -415,29 +419,29 @@ export default function QualityTab({
               </select>
             </Field>
 
-            <Field label="Размышления">
+            <Field label={t('thinkLabel')}>
               <select
                 value={think}
                 onChange={(event) => setThink(event.target.value as typeof think)}
                 className={inputCls}
               >
-                <option value="auto">как настроено</option>
-                <option value="on">включены</option>
-                <option value="off">выключены</option>
+                <option value="auto">{t('thinkAuto')}</option>
+                <option value="on">{t('thinkOn')}</option>
+                <option value="off">{t('thinkOff')}</option>
               </select>
             </Field>
 
             <Switch
               checked={dryRun}
               onChange={setDryRun}
-              label="Только показать план"
-              hint="Dry-run: модель предложит правки, файл не изменится"
+              label={t('dryRunLabel')}
+              hint={t('dryRunHint')}
             />
 
             {fixRunning ? (
               <Btn variant="danger" className="h-10 w-full" onClick={onStop} disabled={job?.status === 'stopping'}>
                 {job?.status === 'stopping' ? <Spinner /> : <IconStopCircle className="h-4 w-4" />}
-                {job?.status === 'stopping' ? 'Останавливаю…' : 'Остановить правку'}
+                {job?.status === 'stopping' ? t('stopping') : t('stopFix')}
               </Btn>
             ) : (
               <Btn
@@ -447,33 +451,32 @@ export default function QualityTab({
                 disabled={!selected.size || running || busy || !online}
               >
                 <IconWand className="h-4 w-4" />
-                {dryRun ? 'Пробная правка' : `Исправить ${selected.size || ''}`.trim()}
+                {dryRun ? t('dryRunAction') : t('fixSelected', { n: selected.size || '' }).trim()}
               </Btn>
             )}
 
             <p className="text-[10.5px] leading-relaxed text-slate-600">
-              Правка не переводит книгу заново: модель получает только выбранные блоки, после чего аудит
-              перезапускается автоматически.
+              {t('fixExplain')}
             </p>
 
             {!running && (
               <Btn size="sm" variant="ghost" className="w-full" onClick={onAudit} disabled={busy}>
-                <IconRefresh className="h-3.5 w-3.5" /> Перезапустить аудит
+                <IconRefresh className="h-3.5 w-3.5" /> {t('rerunAudit')}
               </Btn>
             )}
           </div>
         </Card>
 
         {report && (
-          <Card title="Структура и объём" subtitle="Сверка исходника с переводом">
+          <Card title={t('structureTitle')} subtitle={t('structureSubtitle')}>
             <div className="space-y-2.5">
-              <Compare label="Глав" a={report.source_chapters} b={report.output_chapters} />
-              <Compare label="Блоков" a={report.source_blocks} b={report.output_blocks} />
+              <Compare label={t('chaptersCompare')} a={report.source_chapters} b={report.output_chapters} />
+              <Compare label={t('blocksCompare')} a={report.source_blocks} b={report.output_blocks} />
               <div>
                 <div className="mb-1 flex items-center justify-between text-[11px]">
-                  <span className="text-slate-600">Проверено блоков</span>
+                  <span className="text-slate-600">{t('checkedBlocks')}</span>
                   <span className="tabular-nums text-slate-400">
-                    {report.checked_blocks.toLocaleString('ru-RU')} / {report.source_blocks.toLocaleString('ru-RU')}
+                    {formatNumber(report.checked_blocks)} / {formatNumber(report.source_blocks)}
                   </span>
                 </div>
                 <Bar value={report.checked_blocks} max={report.source_blocks || 1} />
@@ -484,9 +487,9 @@ export default function QualityTab({
 
         <JobLog
           job={job}
-          title={job?.kind === 'fix' ? 'Журнал правки' : 'Журнал аудита'}
+          title={job?.kind === 'fix' ? t('fixLogTitle') : t('auditLogTitle')}
           height="h-[260px]"
-          empty="Запустите аудит или правку — здесь появятся замечания и ход работы."
+          empty={t('logEmpty')}
         />
       </div>
     </div>
@@ -512,6 +515,7 @@ function FindingRow({
 }) {
   const first = group.findings[0]
   const error = group.severity === 'error'
+  const t = useT('quality')
   return (
     <div className="group relative">
       <label
@@ -537,11 +541,11 @@ function FindingRow({
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-mono text-[10.5px] text-slate-500">
-            гл. {group.chapter + 1}
-            {group.block >= 0 ? ` · абзац ${group.block + 1}` : ''}
+            {t('chapterLabel', { n: group.chapter + 1 })}
+            {group.block >= 0 ? t('paragraphLabel', { n: group.block + 1 }) : ''}
           </span>
           <Pill tone={error ? 'red' : 'amber'} dot={false}>
-            {error ? 'ошибка' : 'предупреждение'}
+            {error ? t('severityError') : t('severityWarning')}
           </Pill>
           {group.kinds.map((item) => (
             <span
@@ -560,11 +564,11 @@ function FindingRow({
                   : 'border-rose-400/20 bg-rose-400/[0.06] text-rose-300/80',
               )}
             >
-              {unchanged ? 'модель вернула тот же текст' : 'осталось после правки'}
+              {unchanged ? t('sameText') : t('residualAfterFix')}
             </span>
           )}
           {group.findings.length > 1 && (
-            <span className="text-[10px] text-slate-600">{group.findings.length} замечания</span>
+            <span className="text-[10px] text-slate-600">{t('findingsCount', { n: group.findings.length })}</span>
           )}
         </div>
 
@@ -580,7 +584,7 @@ function FindingRow({
           <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
             {first.source && (
               <div>
-                <div className="mb-0.5 text-[9px] uppercase tracking-[0.12em] text-slate-600">источник</div>
+                <div className="mb-0.5 text-[9px] uppercase tracking-[0.12em] text-slate-600">{t('sourceLabel')}</div>
                 <p className="line-clamp-2 rounded-lg border border-white/[0.05] bg-ink-950/50 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-500">
                   {first.source}
                 </p>
@@ -588,7 +592,7 @@ function FindingRow({
             )}
             {first.target && (
               <div>
-                <div className="mb-0.5 text-[9px] uppercase tracking-[0.12em] text-amber-200/40">перевод</div>
+                <div className="mb-0.5 text-[9px] uppercase tracking-[0.12em] text-amber-200/40">{t('targetLabel')}</div>
                 <p className="line-clamp-2 rounded-lg border border-amber-400/10 bg-amber-400/[0.04] px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-100/80">
                   {first.target}
                 </p>
@@ -601,10 +605,10 @@ function FindingRow({
       <button
         onClick={() => onReport(group.key)}
         disabled={busy}
-        title="Заполнить шаблон «Качество перевода» этим замечанием"
+        title={t('rowReportHint')}
         className="absolute right-3 top-2.5 hidden items-center gap-1 rounded-lg border border-white/10 bg-ink-850/95 px-2 py-1 text-[10.5px] text-slate-400 transition hover:text-rose-200 disabled:opacity-50 group-hover:flex"
       >
-        <IconAlertCircle className="h-3.5 w-3.5" />в issue
+        <IconAlertCircle className="h-3.5 w-3.5" />{t('rowReportButton')}
       </button>
     </div>
   )

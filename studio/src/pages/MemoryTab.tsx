@@ -16,6 +16,9 @@ import {
   formatDate,
   inputCls,
 } from '../ui'
+import { useT } from '../i18n'
+import { pick } from '../i18n/pack'
+import { memory as memoryPack } from '../i18n/memory'
 
 type Notify = (kind: 'ok' | 'err' | 'info' | 'warn', text: string) => void
 type MemoryView = 'characters' | 'terms' | 'style'
@@ -42,6 +45,8 @@ export default function MemoryTab({
   notify: Notify
 }) {
   const memory = detail.memory
+  const t = useT('memory')
+  const tc = useT('common')
   const [view, setView] = useState<MemoryView>('characters')
   const [query, setQuery] = useState('')
   const [model, setModel] = useState(config.glossary_model || config.model)
@@ -73,21 +78,21 @@ export default function MemoryTab({
 
   const panel = (
     <Card
-      title={memory ? 'Память книги' : 'Построение памяти'}
+      title={memory ? tc('memory') : t('buildTitle')}
       subtitle={
         memory
-          ? 'Готова — подключится к переводу автоматически'
-          : 'Соберётся сама первым этапом перевода; здесь можно построить вручную'
+          ? t('readySubtitle')
+          : t('buildSubtitle')
       }
     >
       <div className="space-y-3">
         <Field
-          label="Модель-аналитик"
-          hint="Отдельная модель для глоссария: качественнее на больших книгах"
+          label={t('analystModel')}
+          hint={t('analystModelHint')}
         >
           <select value={model} onChange={(event) => setModel(event.target.value)} className={inputCls} disabled={running}>
             {!models.some((item) => item.name === model) && model && (
-              <option value={model}>{model} (не найдена)</option>
+              <option value={model}>{model} {t('modelNotFound')}</option>
             )}
             {models.map((item) => (
               <option key={item.name} value={item.name}>
@@ -100,39 +105,37 @@ export default function MemoryTab({
         <Switch
           checked={fresh}
           onChange={setFresh}
-          label="Собрать заново"
-          hint="Удалит текущую память и пройдёт книгу с нуля; без этого новые имена добавятся к старым"
+          label={t('freshLabel')}
+          hint={t('freshHint')}
           disabled={running}
         />
         <Switch
           checked={think}
           onChange={setThink}
-          label="Размышления модели"
-          hint="Медленнее, иногда аккуратнее на спорных именах"
+          label={t('thinkLabel')}
+          hint={t('thinkHint')}
           disabled={running}
         />
 
         {!online && (
-          <Banner kind="err">Ollama недоступна — построение памяти требует локальную модель.</Banner>
+          <Banner kind="err">{t('ollamaOffline')}</Banner>
         )}
 
         {sourceChanged && (
           <Banner kind="warn">
-            Файл книги изменился после сборки памяти — обновите её, чтобы имена и термины
-            соответствовали новому тексту.
+            {t('sourceChangedNote')}
           </Banner>
         )}
         {edited && (
           <Banner kind="info">
-            YAML памяти правили после сборки — правки уже применяются при переводе. «Обновить
-            память» добавит к ним новые находки.
+            {t('editedNote')}
           </Banner>
         )}
 
         {buildRunning ? (
           <Btn variant="danger" className="h-10 w-full" onClick={onStop} disabled={job?.status === 'stopping'}>
             {job?.status === 'stopping' ? <Spinner /> : <IconStopCircle className="h-4 w-4" />}
-            {job?.status === 'stopping' ? 'Останавливаю…' : 'Остановить сбор'}
+            {job?.status === 'stopping' ? t('stopping') : t('stopBuild')}
           </Btn>
         ) : (
           <Btn
@@ -142,38 +145,38 @@ export default function MemoryTab({
             disabled={running || busy || !online}
           >
             <IconBrain className="h-4 w-4" />
-            {memory ? 'Обновить память' : 'Построить память'}
+            {memory ? t('refreshMemory') : t('buildMemory')}
           </Btn>
         )}
 
         <p className="text-[10.5px] leading-relaxed text-slate-600">
           {memory
             ? sourceChanged
-              ? 'Память построена для другой версии файла. После обновления имена и термины будут взяты из текущего текста.'
+              ? t('versionMismatch')
               : edited
-                ? 'Пересобирать не обязательно: правки YAML читаются при каждом запуске перевода. Обновление лишь дополнит их новыми находками.'
-                : 'Пересборка нужна, только если правили YAML вручную или в книге появились новые имена. Для перевода память уже готова.'
-            : 'Память строится один раз на книгу и подмешивается в каждый чанк: единые имена, термины и стиль диалогов. Это долгий этап — индексатор и батчи по 40 кандидатов.'}
+                ? t('editedUpToDate')
+                : t('rebuildNeeded')
+            : t('buildExplained')}
         </p>
 
         {memory && (
           <div className="space-y-1.5 border-t border-white/[0.05] pt-3 text-[10.5px] text-slate-600">
             <div className="flex items-center justify-between gap-3">
-              <span>Модель</span>
-              <span className="truncate font-mono text-slate-400">{memory.model || '—'}</span>
+              <span>{tc('model')}</span>
+              <span className="truncate font-mono text-slate-400">{memory.model || tc('empty')}</span>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <span>Создана</span>
+              <span>{t('createdLabel')}</span>
               <span className="text-slate-400">{formatDate(memory.created_at)}</span>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <span>Файл</span>
+              <span>{t('fileLabel')}</span>
               <span className="truncate font-mono text-slate-400" title={memory.path}>
                 {memory.path.split(/[\\/]/).slice(-2).join('/')}
               </span>
             </div>
             <Btn size="xs" variant="quiet" className="mt-1 w-full justify-start" onClick={revealYaml}>
-              <IconFile className="h-3 w-3" /> Открыть YAML
+              <IconFile className="h-3 w-3" /> {t('openYaml')}
             </Btn>
           </div>
         )}
@@ -186,12 +189,12 @@ export default function MemoryTab({
       <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
         <EmptyState
           icon={<IconBrain className="h-5 w-5" />}
-          title="Память книги ещё не построена"
-          text="Без памяти модель переводит каждый чанк в вакууме: имена могут плясать, термины — расходиться. Первый прогон перевода соберёт её сам; здесь это можно сделать заранее или перезапустить."
+          title={t('emptyTitle')}
+          text={t('emptyText')}
         />
         <div className="space-y-4">
           {panel}
-          <JobLog job={job} title="Журнал памяти" height="h-[240px]" empty="Здесь будет виден ход индексатора и классификации." />
+          <JobLog job={job} title={t('logTitle')} height="h-[240px]" empty={t('logEmpty')} />
         </div>
       </div>
     )
@@ -205,19 +208,19 @@ export default function MemoryTab({
     <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <Stat label="Персонажи" value={totalNames} icon={<IconUser className="h-3.5 w-3.5" />} hint="имена и обращения" />
-          <Stat label="Термины" value={totalTerms} icon={<IconType className="h-3.5 w-3.5" />} hint="мир, техника, реалии" tone="text-sky-200" />
-          <Stat label="Стиль" value={memory.style.length} icon={<IconSparkles className="h-3.5 w-3.5" />} hint="правила голоса" tone="text-violet-200" />
-          <Stat label="Диалоги" value={memory.dialogue.length} icon={<IconQuote className="h-3.5 w-3.5" />} hint="манера речи" tone="text-teal-200" />
+          <Stat label={t('charactersLabel')} value={totalNames} icon={<IconUser className="h-3.5 w-3.5" />} hint={t('charactersHint')} />
+          <Stat label={t('termsLabel')} value={totalTerms} icon={<IconType className="h-3.5 w-3.5" />} hint={t('termsHint')} tone="text-sky-200" />
+          <Stat label={t('styleLabel')} value={memory.style.length} icon={<IconSparkles className="h-3.5 w-3.5" />} hint={t('styleHint')} tone="text-violet-200" />
+          <Stat label={t('dialoguesLabel')} value={memory.dialogue.length} icon={<IconQuote className="h-3.5 w-3.5" />} hint={t('dialoguesHint')} tone="text-teal-200" />
         </div>
 
         <Card pad={false} className="overflow-hidden">
           <div className="flex flex-wrap items-center gap-3 border-b border-white/[0.05] px-4 py-3">
             <Tabs
               tabs={[
-                { key: 'characters', label: 'Персонажи', count: totalNames },
-                { key: 'terms', label: 'Термины', count: totalTerms },
-                { key: 'style', label: 'Стиль и диалоги', count: styleCount },
+                { key: 'characters', label: t('charactersLabel'), count: totalNames },
+                { key: 'terms', label: t('termsLabel'), count: totalTerms },
+                { key: 'style', label: t('styleTabLabel'), count: styleCount },
               ]}
               value={view}
               onChange={setView}
@@ -227,7 +230,7 @@ export default function MemoryTab({
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Найти имя или термин…"
+                placeholder={t('searchPlaceholder')}
                 className="h-8 w-full rounded-lg border border-white/[0.07] bg-ink-850/80 pl-8 pr-3 text-[11.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-violet-400/50"
               />
             </div>
@@ -236,7 +239,7 @@ export default function MemoryTab({
           <div className="max-h-[640px] overflow-y-auto p-3">
             {view === 'characters' && (
               <>
-                {characters.length === 0 && <EmptyLine text={query ? 'Имена не найдены' : 'В памяти нет персонажей'} />}
+                {characters.length === 0 && <EmptyLine text={query ? t('namesNotFound') : t('noCharacters')} />}
                 <div className="grid gap-2 sm:grid-cols-2">
                   {characters.map((character, index) => (
                     <CharacterCard key={`${character.name}-${index}`} character={character} />
@@ -247,12 +250,12 @@ export default function MemoryTab({
 
             {view === 'terms' && (
               <>
-                {terms.length === 0 && <EmptyLine text={query ? 'Термины не найдены' : 'В памяти нет терминов'} />}
+                {terms.length === 0 && <EmptyLine text={query ? t('termsNotFound') : t('noTerms')} />}
                 <div className="space-y-1">
                   <div className="grid grid-cols-[1.1fr_1.1fr_0.7fr_auto] gap-3 px-2 pb-1 text-[9.5px] uppercase tracking-[0.12em] text-slate-600">
-                    <span>Оригинал</span>
-                    <span>Перевод</span>
-                    <span>Тип</span>
+                    <span>{t('colOriginal')}</span>
+                    <span>{t('colTranslation')}</span>
+                    <span>{t('colKind')}</span>
                     <span className="text-right">N</span>
                   </div>
                   {terms.map((term, index) => (
@@ -264,9 +267,9 @@ export default function MemoryTab({
 
             {view === 'style' && (
               <div className="grid gap-4 lg:grid-cols-2">
-                <StyleList title="Голос книги" items={memory.style} query={query} />
-                <StyleList title="Диалоги" items={memory.dialogue} query={query} />
-                {styleCount === 0 && <EmptyLine text="Правил стиля нет" />}
+                <StyleList title={t('voiceTitle')} items={memory.style} query={query} />
+                <StyleList title={t('dialoguesLabel')} items={memory.dialogue} query={query} />
+                {styleCount === 0 && <EmptyLine text={t('noStyleRules')} />}
               </div>
             )}
           </div>
@@ -275,7 +278,7 @@ export default function MemoryTab({
 
       <div className="space-y-4">
         {panel}
-        <JobLog job={job} title="Журнал памяти" height="h-[280px]" empty="Здесь будет виден ход индексатора и классификации." />
+        <JobLog job={job} title={t('logTitle')} height="h-[280px]" empty={t('logEmpty')} />
       </div>
     </div>
   )
@@ -287,8 +290,8 @@ function EmptyLine({ text }: { text: string }) {
 
 function genderLabel(value: string): string {
   const key = value.trim().toLowerCase()
-  if (key === 'm' || key === 'male' || key === 'м' || key === 'муж') return 'муж.'
-  if (key === 'f' || key === 'female' || key === 'ж' || key === 'жен') return 'жен.'
+  if (key === 'm' || key === 'male' || key === 'м' || key === 'муж') return pick(memoryPack, 'genderMale')
+  if (key === 'f' || key === 'female' || key === 'ж' || key === 'жен') return pick(memoryPack, 'genderFemale')
   return value
 }
 
@@ -317,6 +320,7 @@ function filterTerms(rows: TermRow[], query: string): TermRow[] {
 }
 
 function CharacterCard({ character }: { character: CharacterRow }) {
+  const t = useT('memory')
   return (
     <div className="rounded-xl border border-white/[0.055] bg-white/[0.022] p-3 transition hover:border-violet-400/20 hover:bg-white/[0.035]">
       <div className="flex items-start justify-between gap-2">
@@ -344,7 +348,7 @@ function CharacterCard({ character }: { character: CharacterRow }) {
 
       {(character.aliases ?? []).length > 0 && (
         <div className="mt-1.5 text-[10px] leading-snug text-slate-600">
-          также: <span className="text-slate-500">{character.aliases!.join(', ')}</span>
+          {t('alsoLabel')} <span className="text-slate-500">{character.aliases!.join(', ')}</span>
         </div>
       )}
 

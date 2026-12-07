@@ -3,6 +3,7 @@ import { api, Bootstrap, errText, Job } from './api'
 import { useInterval } from './hooks'
 import { IconBook, IconRefresh, IconServer, IconSettings, IconSparkles } from './icons'
 import { Bar, Btn, Pill, Spinner, cx, formatDuration, jobStage, pct } from './ui'
+import { LangSwitch, useNumberFormatter, useT } from './i18n'
 import QueuePanel from './components/QueuePanel'
 import Library from './pages/Library'
 import BookPage from './pages/BookPage'
@@ -27,6 +28,8 @@ function navigate(path: string) {
 }
 
 export default function App() {
+  const t = useT('shell')
+  const tc = useT('common')
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null)
   const [bootError, setBootError] = useState('')
   const [route, setRoute] = useState<Route>(parseRoute)
@@ -76,11 +79,11 @@ export default function App() {
   useEffect(() => {
     document.title =
       route.page === 'book'
-        ? 'Книга · Translator Studio'
+        ? t('pageTitleBook')
         : route.page === 'models'
-          ? 'Модели · Translator Studio'
-          : 'Translator Studio'
-  }, [route])
+          ? t('pageTitleModels')
+          : t('pageTitle')
+  }, [route, t])
 
   useInterval(() => {
     api
@@ -105,13 +108,13 @@ export default function App() {
             <div className="max-w-sm text-center">
               <p className="text-sm text-rose-300">{bootError}</p>
               <Btn className="mt-3" onClick={() => refresh()}>
-                Повторить
+                {tc('retry')}
               </Btn>
             </div>
           ) : (
             <>
               <Spinner className="h-5 w-5 text-violet-300" />
-              <p className="text-[12px] text-slate-500">Подключаюсь к локальному серверу…</p>
+              <p className="text-[12px] text-slate-500">{t('connecting')}</p>
             </>
           )}
         </div>
@@ -205,6 +208,9 @@ function Sidebar({
   notify: Notify
 }) {
   const libraryActive = route.page === 'library' || route.page === 'book'
+  const t = useT('shell')
+  const tc = useT('common')
+  const formatNumber = useNumberFormatter()
   return (
     <aside className="fixed inset-y-0 left-0 z-20 hidden w-[248px] flex-col border-r border-white/[0.05] bg-ink-900/80 backdrop-blur-xl lg:flex">
       <div className="flex items-center gap-3 px-5 pb-5 pt-6">
@@ -213,22 +219,22 @@ function Sidebar({
         </div>
         <div className="min-w-0">
           <div className="text-[13.5px] font-semibold tracking-tight text-white">Translator Studio</div>
-          <div className="text-[10px] text-slate-500">локальный перевод книг</div>
+          <div className="text-[10px] text-slate-500">{t('subtitle')}</div>
         </div>
       </div>
 
       <nav className="space-y-1 px-3">
         <NavBtn active={libraryActive} onClick={() => navigate('/')} icon={<IconBook className="h-4 w-4" />}>
-          Библиотека
+          {t('navLibrary')}
         </NavBtn>
         <NavBtn active={route.page === 'models'} onClick={() => navigate('/models')} icon={<IconSettings className="h-4 w-4" />}>
-          Модели и окружение
+          {t('navModels')}
         </NavBtn>
       </nav>
 
       <div className="mt-6 flex-1 overflow-y-auto px-3">
         <div className="mb-2 px-2 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-slate-600">
-          Сейчас
+          {t('now')}
         </div>
         {active ? (
           <button
@@ -240,7 +246,7 @@ function Sidebar({
                 {jobStage(active)}
               </span>
               <Pill tone={active.status === 'stopping' ? 'amber' : 'violet'} pulse>
-                {active.status === 'stopping' ? 'стоп' : 'идёт'}
+                {active.status === 'stopping' ? t('stageStopping') : t('stageRunning')}
               </Pill>
             </div>
             <div className="mt-1.5 line-clamp-2 text-[11.5px] leading-snug text-slate-200">{active.book_title}</div>
@@ -261,19 +267,19 @@ function Sidebar({
                 </div>
               </>
             ) : (
-              <div className="mt-2 text-[10px] text-slate-500">подготовка · {formatDuration(active.elapsed)}</div>
+              <div className="mt-2 text-[10px] text-slate-500">{t('preparing', { time: formatDuration(active.elapsed) })}</div>
             )}
           </button>
         ) : (
           <div className="rounded-xl border border-dashed border-white/[0.07] px-3 py-4 text-[10.5px] leading-relaxed text-slate-600">
-            Модель простаивает. Выберите книгу, чтобы запустить перевод, аудит или правку.
+            {t('idleHint')}
           </div>
         )}
 
         {queue.length > 0 && (
           <div className="mt-4">
             <div className="mb-2 px-2 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-slate-600">
-              Очередь · {queue.length}
+              {t('queueCount', { n: queue.length })}
             </div>
             <QueuePanel
               compact
@@ -288,20 +294,20 @@ function Sidebar({
 
         <div className="mt-5 space-y-2 px-1 text-[10.5px] text-slate-600">
           <div className="flex items-center justify-between">
-            <span>Книг</span>
+            <span>{t('countBooks')}</span>
             <span className="tabular-nums text-slate-400">{bootstrap.counts.books}</span>
           </div>
           <div className="flex items-center justify-between">
-            <span>Переведено</span>
+            <span>{t('countTranslated')}</span>
             <span className="tabular-nums text-emerald-300/80">{bootstrap.counts.translated}</span>
           </div>
           <div className="flex items-center justify-between">
-            <span>Память книг</span>
+            <span>{t('countMemory')}</span>
             <span className="tabular-nums text-violet-300/80">{bootstrap.counts.memory}</span>
           </div>
           <div className="flex items-center justify-between">
-            <span>Записей в TM</span>
-            <span className="tabular-nums text-sky-300/80">{bootstrap.tm_records.toLocaleString('ru-RU')}</span>
+            <span>{t('countTm')}</span>
+            <span className="tabular-nums text-sky-300/80">{formatNumber(bootstrap.tm_records)}</span>
           </div>
         </div>
       </div>
@@ -313,22 +319,26 @@ function Sidebar({
             <div className="text-[10.5px] font-medium text-slate-300">Ollama</div>
             <div className="truncate text-[9.5px] text-slate-600">
               {bootstrap.ollama.online
-                ? `${bootstrap.config.ollama_url.replace('http://', '')} · ${bootstrap.ollama.models.length} моделей`
-                : 'недоступна'}
+                ? t('modelsCount', {
+                    url: bootstrap.config.ollama_url.replace('http://', ''),
+                    n: bootstrap.ollama.models.length,
+                  })
+                : tc('offline')}
             </div>
           </div>
           <button
             onClick={onRefresh}
             className="rounded-md p-1 text-slate-600 transition hover:bg-white/5 hover:text-slate-300"
-            title="Обновить состояние"
+            title={t('refreshState')}
           >
             {refreshing ? <Spinner className="h-3.5 w-3.5" /> : <IconRefresh className="h-3.5 w-3.5" />}
           </button>
         </div>
         <div className="mt-2 flex items-center justify-between px-1 text-[9.5px] text-slate-700">
           <span className="inline-flex items-center gap-1">
-            <IconSparkles className="h-3 w-3" /> полностью офлайн
+            <IconSparkles className="h-3 w-3" /> {t('fullyOffline')}
           </span>
+          <LangSwitch />
           <span className="font-mono">v0.1.0</span>
         </div>
       </div>
@@ -372,6 +382,7 @@ function MobileBar({
   active: Job | null
   onClick: (path: string) => void
 }) {
+  const t = useT('shell')
   return (
     <div className="sticky top-0 z-30 border-b border-white/[0.05] bg-ink-950/85 backdrop-blur-xl lg:hidden">
       <div className="flex items-center gap-2 px-4 py-3">
@@ -388,7 +399,7 @@ function MobileBar({
                 : 'text-slate-500',
             )}
           >
-            Библиотека
+            {t('navLibrary')}
           </button>
           <button
             onClick={() => onClick('/models')}
@@ -397,7 +408,7 @@ function MobileBar({
               route.page === 'models' ? 'bg-white/[0.08] text-white' : 'text-slate-500',
             )}
           >
-            Модели
+            {t('navModelsShort')}
           </button>
         </div>
         {active && (
@@ -410,12 +421,14 @@ function MobileBar({
             {active.progress.total ? ` · ${pct(active.progress.done ?? 0, active.progress.total)}%` : ''}
           </button>
         )}
+        <LangSwitch className={active ? '' : 'ml-auto'} />
       </div>
     </div>
   )
 }
 
 function ToastCard({ toast, onClose }: { toast: Toast; onClose: () => void }) {
+  const t = useT('shell')
   const tone = {
     ok: 'border-emerald-400/30 bg-emerald-500/[0.12] text-emerald-100',
     err: 'border-rose-400/30 bg-rose-500/[0.12] text-rose-100',
@@ -430,7 +443,7 @@ function ToastCard({ toast, onClose }: { toast: Toast; onClose: () => void }) {
       )}
     >
       <div className="min-w-0 flex-1 break-words">{toast.text}</div>
-      <button onClick={onClose} className="opacity-60 transition hover:opacity-100" aria-label="Закрыть">
+      <button onClick={onClose} className="opacity-60 transition hover:opacity-100" aria-label={t('closeToast')}>
         ×
       </button>
     </div>

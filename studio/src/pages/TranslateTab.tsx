@@ -18,8 +18,8 @@ import {
   formatEta,
   inputCls,
   pct,
-  plural,
 } from '../ui'
+import { useNumberFormatter, useT } from '../i18n'
 
 export type RunOptions = {
   model: string
@@ -57,6 +57,9 @@ export default function TranslateTab({
   busy: boolean
   onMemory: () => void
 }) {
+  const t = useT('translate')
+  const tc = useT('common')
+  const formatNumber = useNumberFormatter()
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const stats = job?.result?.stats
   const runStats = stats ?? detail.book.run?.stats
@@ -83,9 +86,9 @@ export default function TranslateTab({
     <>
       <div className="grid gap-4 xl:grid-cols-[340px_1fr]">
       <div className="space-y-4">
-        <Card title="Параметры прогона" subtitle={running ? 'Задача уже выполняется' : 'Можно менять перед запуском'}>
+        <Card title={t('runParams')} subtitle={running ? t('jobAlreadyRunning') : t('editableBeforeRun')}>
           <div className="space-y-3">
-            <Field label="Модель" hint={modelMissing ? 'Этой модели нет в Ollama — скачайте её заранее' : undefined}>
+            <Field label={tc('model')} hint={modelMissing ? t('modelMissingHint') : undefined}>
               <select
                 value={options.model}
                 onChange={(event) => onOptions({ ...options, model: event.target.value })}
@@ -93,7 +96,7 @@ export default function TranslateTab({
                 className={inputCls}
               >
                 {!models.some((model) => model.name === options.model) && (
-                  <option value={options.model}>{options.model} (не найдена)</option>
+                  <option value={options.model}>{t('modelNotFound', { name: options.model })}</option>
                 )}
                 {models.map((model) => (
                   <option key={model.name} value={model.name}>
@@ -103,14 +106,17 @@ export default function TranslateTab({
               </select>
             </Field>
 
-            <Field label="Языки" hint={options.sourceLang === options.targetLang ? 'Выберите разные языки' : 'Память и глоссарий хранятся отдельно для каждой пары'}>
+            <Field
+              label={t('languagesLabel')}
+              hint={options.sourceLang === options.targetLang ? t('langsSameHint') : t('langsPairHint')}
+            >
               <div className="flex items-center gap-2">
                 <select
                   value={options.sourceLang}
                   onChange={(event) => onOptions({ ...options, sourceLang: event.target.value })}
                   disabled={running}
                   className={cx(inputCls, 'min-w-0 flex-1')}
-                  aria-label="Язык источника"
+                  aria-label={t('sourceLangAria')}
                 >
                   {languages.map((lang) => (
                     <option key={lang.code} value={lang.code}>
@@ -124,7 +130,7 @@ export default function TranslateTab({
                   onChange={(event) => onOptions({ ...options, targetLang: event.target.value })}
                   disabled={running}
                   className={cx(inputCls, 'min-w-0 flex-1')}
-                  aria-label="Язык перевода"
+                  aria-label={t('targetLangAria')}
                 >
                   {languages.map((lang) => (
                     <option key={lang.code} value={lang.code}>
@@ -135,7 +141,7 @@ export default function TranslateTab({
               </div>
             </Field>
 
-            <Field label="Сколько глав" hint="Пусто или 0 — вся книга">
+            <Field label={t('chaptersLimitLabel')} hint={t('chaptersLimitHint')}>
               <div className="relative">
                 <input
                   type="number"
@@ -148,11 +154,11 @@ export default function TranslateTab({
                     })
                   }
                   disabled={running}
-                  placeholder={`все ${detail.totals.chapters}`}
+                  placeholder={t('allChaptersPlaceholder', { n: detail.totals.chapters })}
                   className={cx(inputCls, 'pr-14')}
                 />
                 <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] uppercase tracking-wider text-slate-600">
-                  глав
+                  {t('chaptersUnit')}
                 </span>
               </div>
             </Field>
@@ -161,58 +167,55 @@ export default function TranslateTab({
               checked={options.buildMemory}
               onChange={(buildMemory) => onOptions({ ...options, buildMemory })}
               disabled={running}
-              label="Сначала собрать память книги"
+              label={t('buildMemoryLabel')}
               hint={
                 memoryBroken
-                  ? 'Исходник менялся с тех пор — память пересоберётся перед переводом'
+                  ? t('memoryStaleHint')
                   : needsMemory
-                    ? 'Первый этап прогона: единые имена, термины и стиль на всю книгу'
-                    : 'Память уже собрана — этап просто пропустится'
+                    ? t('memoryFirstStageHint')
+                    : t('memoryReadyHint')
               }
             />
             {needsMemory && options.buildMemory && (
               <p className="flex items-start gap-1.5 text-[10.5px] leading-relaxed text-violet-300/70">
                 <IconBrain className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>
-                  Модель сначала пройдётся по книге: индекс кандидатов в глоссарий, затем батчи
-                  классификации. Для большой книги это полчаса-час до первого перевода.
-                </span>
+                <span>{t('memoryStageNote')}</span>
               </p>
             )}
             <Switch
               checked={options.think}
               onChange={(think) => onOptions({ ...options, think })}
               disabled={running}
-              label="Размышления модели"
-              hint="Для gemma4:31b лучше выключить: +0.4 chrF шума, но вчетверо медленнее"
+              label={t('thinkLabel')}
+              hint={t('thinkHint')}
             />
             <Switch
               checked={options.autoAudit}
               onChange={(autoAudit) => onOptions({ ...options, autoAudit })}
               disabled={running}
-              label="Аудит после перевода"
-              hint="Проверит блоки, числа, разметку и глоссарий"
+              label={t('autoAuditLabel')}
+              hint={t('autoAuditHint')}
             />
             {options.autoAudit && (
               <Switch
                 checked={options.autoFix}
                 onChange={(autoFix) => onOptions({ ...options, autoFix })}
                 disabled={running}
-                label="Исправлять ошибки сразу"
-                hint="Одна точечная правка по ошибкам; предупреждения останутся на ручной разбор"
+                label={t('autoFixLabel')}
+                hint={t('autoFixHint')}
               />
             )}
             {!online && (
               <Banner kind="err">
-                Ollama недоступна по адресу <span className="font-mono">127.0.0.1:11434</span>. Запустите её и обновите
-                страницу.
+                {t('ollamaDownBefore')} <span className="font-mono">127.0.0.1:11434</span>
+                {t('ollamaDownAfter')}
               </Banner>
             )}
 
             {running ? (
               <Btn variant="danger" className="h-10 w-full" onClick={onStop} disabled={job?.status === 'stopping'}>
                 {job?.status === 'stopping' ? <Spinner /> : <IconStopCircle className="h-4 w-4" />}
-                {job?.status === 'stopping' ? 'Останавливаю…' : 'Остановить после чанка'}
+                {job?.status === 'stopping' ? t('stoppingNow') : t('stopAfterChunk')}
               </Btn>
             ) : (
               <Btn
@@ -220,18 +223,18 @@ export default function TranslateTab({
                 className="h-10 w-full"
                 onClick={() => onStart(busy)}
                 disabled={!online || modelMissing || options.sourceLang === options.targetLang}
-                title={busy ? 'Перевод начнётся автоматически, когда модель освободится' : undefined}
+                title={busy ? t('enqueueTitle') : undefined}
               >
                 {busy ? <IconList className="h-4 w-4" /> : <IconPlay className="h-4 w-4" />}
                 {busy
-                  ? 'Поставить в очередь'
+                  ? t('enqueueButton')
                   : detail.book.output
-                    ? 'Перевести заново'
+                    ? t('restartButton')
                     : detail.totals.translated > 0
-                      ? 'Продолжить перевод'
+                      ? t('continueButton')
                       : memoryStage
-                        ? 'Память книги + перевод'
-                        : 'Запустить перевод'}
+                        ? t('memoryPlusTranslate')
+                        : t('startButton')}
               </Btn>
             )}
             {detail.book.memory && (
@@ -239,30 +242,34 @@ export default function TranslateTab({
                 onClick={onMemory}
                 className="text-[10.5px] text-slate-600 underline decoration-dotted underline-offset-4 transition hover:text-violet-300"
               >
-                Проверить память книги перед прогоном
+                {t('checkMemoryLink')}
               </button>
             )}
-            <p className="text-[10.5px] leading-relaxed text-slate-600">
-              Повторный запуск не тратит модель на блоках, которые уже есть в памяти переводов. Остановка мягкая:
-              текущий чанк дописывается, TM сохраняется. Несколько книг можно отправить одной очередью на ночь.
-            </p>
+            <p className="text-[10.5px] leading-relaxed text-slate-600">{t('runFootnote')}</p>
           </div>
         </Card>
 
-        <Card title="Что в книге">
+        <Card title={t('bookContents')}>
           <div className="grid grid-cols-2 gap-2">
-            <Stat label="глав" value={detail.totals.chapters} />
-            <Stat label="блоков" value={detail.totals.blocks.toLocaleString('ru-RU')} />
-            <Stat label="в TM" value={cached.toLocaleString('ru-RU')} hint="готово к переиспользованию" />
-            <Stat label="покрытие" value={`${coverage}%`} tone={coverage === 100 ? 'text-emerald-300' : 'text-slate-100'} />
+            <Stat label={t('statChapters')} value={detail.totals.chapters} />
+            <Stat label={t('statBlocks')} value={formatNumber(detail.totals.blocks)} />
+            <Stat
+              label={t('statTm')}
+              value={formatNumber(cached)}
+              hint={t('tmReadyHint')}
+            />
+            <Stat label={t('statCoverage')} value={`${coverage}%`} tone={coverage === 100 ? 'text-emerald-300' : 'text-slate-100'} />
           </div>
           <div className="mt-3 space-y-2 border-t border-white/[0.05] pt-3 text-[11px]">
-            <Row label="Файл" value={formatBytes(detail.book.size)} />
-            <Row label="Перевод" value={detail.output.path ? formatBytes(detail.output.size) : 'ещё нет'} />
+            <Row label={t('rowFile')} value={formatBytes(detail.book.size)} />
+            <Row label={t('rowTranslation')} value={detail.output.path ? formatBytes(detail.output.size) : t('noneYet')} />
             {detail.book.memory && (
               <Row
-                label="Память книги"
-                value={`${detail.book.memory.characters} ${plural(detail.book.memory.characters, ['имя', 'имени', 'имён'])} · ${detail.book.memory.terms} ${plural(detail.book.memory.terms, ['термин', 'термина', 'терминов'])}`}
+                label={tc('memory')}
+                value={t('memoryCounts', {
+                  names: detail.book.memory.characters,
+                  terms: detail.book.memory.terms,
+                })}
               />
             )}
           </div>
@@ -276,7 +283,7 @@ export default function TranslateTab({
             <Ring value={ratio} tone={ratio >= 1 ? 'green' : 'violet'} size={156}>
               <span className="text-[30px] font-semibold leading-none tabular-nums text-white">{Math.round(ratio * 100)}%</span>
               <span className="mt-1 text-[10px] uppercase tracking-[0.14em] text-slate-500">
-                {complete ? 'готово' : running ? 'в памяти' : 'покрытие TM'}
+                {complete ? tc('done') : running ? t('ringInMemory') : t('ringCoverage')}
               </span>
             </Ring>
 
@@ -285,84 +292,81 @@ export default function TranslateTab({
                 {running ? (
                   job?.status === 'queued' ? (
                     <Pill tone="gray" pulse>
-                      ждёт очереди
+                      {t('pillWaitingQueue')}
                     </Pill>
                   ) : (
                     <Pill tone="violet" pulse>
                       {job?.status === 'stopping'
-                        ? 'останавливается'
+                        ? tc('stopping')
                         : progress.stage === 'memory'
-                          ? 'память книги'
-                          : 'модель работает'}
+                          ? t('pillMemoryStage')
+                          : t('pillModelWorking')}
                     </Pill>
                   )
                 ) : job?.status === 'done' && job.kind === 'translate' ? (
-                  <Pill tone="green">прогон завершён</Pill>
+                  <Pill tone="green">{t('pillRunDone')}</Pill>
                 ) : job?.status === 'cancelled' && job.kind === 'translate' ? (
-                  <Pill tone="amber">остановлено</Pill>
+                  <Pill tone="amber">{tc('cancelled')}</Pill>
                 ) : detail.book.output ? (
                   complete ? (
-                    <Pill tone="green">перевод готов</Pill>
+                    <Pill tone="green">{t('pillTranslationReady')}</Pill>
                   ) : (
-                    <Pill tone="blue">перевод частичный</Pill>
+                    <Pill tone="blue">{t('pillTranslationPartial')}</Pill>
                   )
                 ) : (
-                  <Pill tone="gray">ожидание запуска</Pill>
+                  <Pill tone="gray">{t('pillAwaitingStart')}</Pill>
                 )}
                 {job?.progress?.chunks ? (
                   <span className="font-mono text-[11px] text-slate-500">
-                    чанк {job.progress.chunk}/{job.progress.chunks}
+                    {t('chunkProgress', { i: job.progress.chunk ?? 0, total: job.progress.chunks ?? 0 })}
                   </span>
                 ) : null}
                 {running && (
                   <span className="ml-auto inline-flex items-center gap-1.5 text-xs text-violet-200">
                     <IconClock className="h-3.5 w-3.5" />
-                    осталось ≈ {formatEta(progress.eta)}
+                    {t('etaLeft', { eta: formatEta(progress.eta) })}
                   </span>
                 )}
               </div>
 
               <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat
-                  label={limited ? 'блоков в прогоне' : 'блоков'}
-                  value={(running && runDone !== undefined ? runDone : overallDone).toLocaleString('ru-RU')}
-                  hint={`из ${(limited ? runTotal! : overallTotal).toLocaleString('ru-RU')}`}
+                  label={limited ? t('statBlocksInRun') : t('statBlocks')}
+                  value={formatNumber(running && runDone !== undefined ? runDone : overallDone)}
+                  hint={`${tc('of')} ${formatNumber(limited ? runTotal! : overallTotal)}`}
                 />
                 <Stat
-                  label="переведено"
-                  value={(running ? translatedNow : lastTranslated).toLocaleString('ru-RU')}
-                  hint={running ? 'в этом прогоне' : 'в последнем прогоне'}
+                  label={t('statTranslated')}
+                  value={formatNumber(running ? translatedNow : lastTranslated)}
+                  hint={running ? t('thisRunHint') : t('lastRunHint')}
                   tone="text-violet-200"
                   icon={<IconZap className="h-3.5 w-3.5" />}
                 />
                 <Stat
-                  label="из памяти"
-                  value={cached.toLocaleString('ru-RU')}
-                  hint="без запросов к модели"
+                  label={t('statFromMemory')}
+                  value={formatNumber(cached)}
+                  hint={t('noModelCallsHint')}
                   icon={<IconLayers className="h-3.5 w-3.5" />}
                 />
                 <Stat
-                  label="скорость"
+                  label={tc('speed')}
                   value={
                     runStats?.seconds
                       ? `${((runStats.eval_tokens ?? 0) / Math.max(runStats.seconds, 0.01)).toFixed(1)}`
                       : '—'
                   }
-                  hint={runStats?.seconds ? 'токенов/с' : 'появится после прогона'}
+                  hint={runStats?.seconds ? t('tokensPerSec') : t('speedAfterRun')}
                   icon={<IconGauge className="h-3.5 w-3.5" />}
                 />
               </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-slate-600">
-                <span>fallback: {stats?.fallbacks ?? 0}</span>
-                <span>ошибок: {stats?.failed ?? 0}</span>
-                {stats?.seconds ? <span>время модели: {Math.round(stats.seconds)} с</span> : null}
+                <span>{t('fallbacksLine', { n: stats?.fallbacks ?? 0 })}</span>
+                <span>{t('errorsLine', { n: stats?.failed ?? 0 })}</span>
+                {stats?.seconds ? <span>{t('modelTimeLine', { n: Math.round(stats.seconds) })}</span> : null}
                 {job?.status === 'done' && job.result?.audit ? (
                   <span className={job.result.audit.errors ? 'text-rose-300' : 'text-emerald-300'}>
-                    аудит: {job.result.audit.errors}{' '}
-                    {plural(job.result.audit.errors, ['ошибка', 'ошибки', 'ошибок'])},{' '}
-                    {job.result.audit.warnings}{' '}
-                    {plural(job.result.audit.warnings, ['предупреждение', 'предупреждения', 'предупреждений'])}
+                    {t('auditLine', { errors: job.result.audit.errors, warnings: job.result.audit.warnings })}
                   </span>
                 ) : null}
               </div>
@@ -372,8 +376,11 @@ export default function TranslateTab({
 
         <div className="grid gap-4 2xl:grid-cols-[1fr_1fr]">
           <Card
-            title="Главы"
-            subtitle={`${detail.totals.chapters} глав · ${detail.totals.blocks.toLocaleString('ru-RU')} блоков`}
+            title={tc('chapters')}
+            subtitle={t('chaptersSubtitle', {
+              chapters: detail.totals.chapters,
+              blocks: formatNumber(detail.totals.blocks),
+            })}
             pad={false}
           >
             <div className="max-h-[330px] overflow-y-auto">
@@ -403,7 +410,7 @@ export default function TranslateTab({
           <JobLog
             job={job}
             height="h-[330px]"
-            empty="Запустите перевод — здесь появятся чанки, fallback-и и ошибки модели."
+            empty={t('logEmpty')}
           />
         </div>
       </div>
