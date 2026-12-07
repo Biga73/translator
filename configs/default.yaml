@@ -3,10 +3,16 @@ ollama_url: http://127.0.0.1:11434
 model: translategemma:27b
 # Классификация кандидатов в глоссарий: переводческая модель для этого слабее.
 glossary_model: gemma4:31b
-num_ctx: 8192
+# 4096 хватает с запасом (чанк ~2100 знаков ≈ 620 токенов + память/глоссарий), а при
+# трёх параллельных слотах меньше 8192 обязана влезать KV-память: 3×8192 на 3090 не помещается.
+num_ctx: 4096
 temperature: 0.2
 max_chars: 3000
 max_blocks: 24
+# Сколько чанков держать в полёте. Работает только если в Ollama выставлен
+# OLLAMA_NUM_PARALLEL >= parallel (см. scripts\ollama-parallel.cmd); при параллельности 1
+# запросы в Ollama просто ждут освобождения слота.
+parallel: 3
 timeout: 900
 source_lang: en
 target_lang: ru

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from ..config import Config
@@ -10,7 +11,7 @@ from ..documents.epub import Chapter
 from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
-from ..llm.client import OllamaClient, OllamaError
+from ..llm.client import ChatResult, OllamaClient, OllamaError
 from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
@@ -29,7 +30,11 @@ class Stats:
     pending: int = 0
     fallbacks: int = 0
     failed: int = 0
+    # `seconds` — реальные часы этапа чанков: по нему студия планируют ночной прогон.
+    # `llm_seconds` — сумма длительностей запросов; при parallel > 1 они перекрываются,
+    # поэтому llm_seconds больше, чем seconds, ровно во столько раз, сколько слотов.
     seconds: float = 0.0
+    llm_seconds: float = 0.0
     prompt_tokens: int = 0
     eval_tokens: int = 0
     cancelled: bool = False
@@ -116,14 +121,10 @@ def translate_chapters(
     if on_progress:
         on_progress(stats.cached, stats.segments, 0, len(chunks))
 
-    for number, indices in enumerate(chunks, 1):
-        # Остановка мягкая: текущий чанк не начинаем, уже переведённое
-        # остаётся в TM, повторный запуск продолжит с этого места.
-        if should_stop and should_stop():
-            stats.cancelled = True
-            if progress:
-                progress("  остановлено: текущий чанк не начинался")
-            break
+    workers = max(1, cfg.parallel)
+
+    def ask_chunk(indices: list[int]) -> tuple[str, str, ChatResult | OllamaError]:
+        """Только запрос к модели: SQLite и статистика живут в главной нити."""
         marked = format_chunk(indices, segments)
         plain = strip_tokens(marked)
         context = "\n\n".join(
@@ -134,21 +135,32 @@ def translate_chapters(
             )
             if block
         )
-        parsed: list[str] | None = None
-        chunk_started = time.perf_counter()
         try:
-            result = client.chat(system, prompts.chunk_user_prompt(marked, cfg.target_lang, context))
-            stats.seconds += result.seconds
-            stats.prompt_tokens += result.prompt_tokens
-            stats.eval_tokens += result.eval_tokens
-            parsed = parse_marked(result.text, len(indices))
+            return marked, context, client.chat(
+                system, prompts.chunk_user_prompt(marked, cfg.target_lang, context)
+            )
         except OllamaError as exc:
+            return marked, context, exc
+
+    # Разбор ответа и запись в TM остаются в главной нити: sqlite3-соединение
+    # создано без check_same_thread=False, а `targets[index]` позволяет принимать
+    # ответы в любом порядке. Fallback по одному сегменту тоже отсюда — он редкий.
+    def apply_chunk(
+        indices: list[int], context: str, outcome: ChatResult | OllamaError, started: float
+    ) -> None:
+        parsed: list[str] | None = None
+        if isinstance(outcome, OllamaError):
             first = segments[indices[0]]
             _add_issue(
                 stats,
                 on_issue,
-                Issue(first.chapter, first.block, f"ошибка модели: {exc}"),
+                Issue(first.chapter, first.block, f"ошибка модели: {outcome}"),
             )
+        else:
+            stats.llm_seconds += outcome.seconds
+            stats.prompt_tokens += outcome.prompt_tokens
+            stats.eval_tokens += outcome.eval_tokens
+            parsed = parse_marked(outcome.text, len(indices))
 
         fallback_failed: set[int] = set()
         if parsed is None:
@@ -161,7 +173,7 @@ def translate_chapters(
                         system,
                         prompts.single_user_prompt(segment.text, cfg.target_lang, context),
                     )
-                    stats.seconds += single.seconds
+                    stats.llm_seconds += single.seconds
                     stats.prompt_tokens += single.prompt_tokens
                     stats.eval_tokens += single.eval_tokens
                     parsed.append(single.text.strip())
@@ -212,14 +224,52 @@ def translate_chapters(
         if tm:
             tm.commit()
 
-        if progress:
-            elapsed = time.perf_counter() - chunk_started
-            progress(
-                f"  чанк {number}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
-            )
-        if on_progress:
-            on_progress(stats.cached + stats.translated, stats.segments, number, len(chunks))
+    # Чанки книги независимы: контекст для промпта собирается по самому чанку,
+    # а перевод ложится по индексу сегмента. Поэтому порядок ответов не важен,
+    # и несколько запросов можно держать в полёте — Ollama читает веса модели
+    # один раз на шаг для всех слотов, откуда и рост суммарной скорости.
+    inflight: list[Future] = []
+    origins: dict[Future, tuple[list[int], float]] = {}
+    completed = 0
+    stopping = False
+    run_started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        cursor = 0
+        while cursor < len(chunks) or inflight:
+            while not stopping and len(inflight) < workers and cursor < len(chunks):
+                # Остановка мягкая: новые чанки не начинаем, уже в полёте
+                # дописываются, переведённое остаётся в TM.
+                if should_stop and should_stop():
+                    stopping = True
+                    stats.cancelled = True
+                    if progress:
+                        progress(
+                            f"  остановлено: дописываю {len(inflight)} чанков в полёте"
+                        )
+                    break
+                indices = chunks[cursor]
+                cursor += 1
+                future = pool.submit(ask_chunk, indices)
+                origins[future] = (indices, time.perf_counter())
+                inflight.append(future)
+            if not inflight:
+                break
+            done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+            future = next(iter(done))
+            inflight.remove(future)
+            indices, started = origins.pop(future)
+            _, context, outcome = future.result()
+            apply_chunk(indices, context, outcome, started)
+            completed += 1
+            if progress:
+                elapsed = time.perf_counter() - started
+                progress(
+                    f"  чанк {completed}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
+                )
+            if on_progress:
+                on_progress(stats.cached + stats.translated, stats.segments, completed, len(chunks))
 
+    stats.seconds = time.perf_counter() - run_started
     if tm:
         tm.commit()
     final_targets = [target if target is not None else "" for target in targets]

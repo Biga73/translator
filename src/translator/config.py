@@ -18,6 +18,7 @@ class Config:
     temperature: float = 0.2
     max_chars: int = 3000
     max_blocks: int = 24
+    parallel: int = 1
     timeout: float = 900.0
     source_lang: str = "en"
     target_lang: str = "ru"
