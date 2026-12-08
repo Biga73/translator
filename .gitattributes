@@ -1,0 +1,23 @@
+# Байты в репозитории — LF; приведение к локальным настройкам происходит на checkout.
+# Без этого файла клон на Windows с core.autocrlf=true отдаёт configs/templates/
+# translategemma.jinja с CRLF: llama.cpp подставляет \r\n в чат-шаблон, и инвариант 19
+# («шаблон сверен с токенизацией») перестаёт проверяемым по байтам.
+* text eol=lf
+
+# Обвязка cmd.exe: cmd читает метки и блоки только с Windows-переносом.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Бинарники не нормализуем и не ищем в них текст.
+*.epub binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.sqlite3 binary
+*.gguf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
