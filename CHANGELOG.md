@@ -87,6 +87,15 @@
 
 ### Чистка репозитория
 
+- **`.gitattributes`: переносы зафиксированы.** Весь текст в репозитории хранится в LF,
+  и на checkout LF остаются везде, кроме `*.cmd`/`*.bat`/`*.ps1` — тем возвращён CRLF,
+  которого требует `cmd.exe`. До этого клон на машине с `core.autocrlf=true` отдавал
+  `configs/templates/translategemma.jinja` на 8 байтов больше рабочего файла: CR попадали
+  внутрь чат-шаблона, который по инварианту 19 сверяется побайтно. На живом
+  `translategemma-4b` это не меняло ничего (`prompt_tokens` 43 и посимвольно тот же ответ
+  и с CR, и без — нормализатор SentencePiece их съедает), но после фиксации сверять
+  шаблон по байтам снова имеет смысл. Бинарники (`*.epub`, `*.png`, `*.gguf`, `*.sqlite3`,
+  шрифты) помечены `binary`.
 - Удалены `scripts\ollama-parallel.cmd`, `ollama-serial.cmd`, `ollama-parallel.ps1`,
   `ollama-serial.ps1` и `ollama-restart.ps1`: они настраивали
   `OLLAMA_NUM_PARALLEL`/`OLLAMA_FLASH_ATTENTION`/`OLLAMA_KV_CACHE_TYPE` и перезапускали
