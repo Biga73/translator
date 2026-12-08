@@ -13,7 +13,16 @@ from pathlib import Path
 import yaml
 from ebooklib.exceptions import EpubException
 
-from .config import DEFAULT_CONFIG, PROJECT_ROOT, Config, load_config, model_profile, resolve_path, server_spec
+from .config import (
+    DEFAULT_CONFIG,
+    PROJECT_ROOT,
+    Config,
+    load_config,
+    model_profile,
+    resolve_path,
+    server_spec,
+    used_models,
+)
 from .documents.loader import load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
@@ -47,7 +56,7 @@ from .quality.runlog import (
     run_log_path,
     write_json,
 )
-from . import support
+from . import support, system, weights
 from .tm.store import TranslationMemory
 
 # Ориентир для предупреждения в `check`: произведение ctx × слотов, которое llama.cpp
@@ -238,8 +247,29 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     fix.add_argument("--think", action="store_true", help="включить рассуждения модели")
 
+    sub.add_parser("doctor", help="разобрать машину и предложить, какие веса качать")
     sub.add_parser("check", help="проверить конфиг, файлы моделей и порт сервера")
     sub.add_parser("models", help="список профилей моделей и кто из них на ходу")
+
+    weight = sub.add_parser(
+        "weights", help="скачать веса и бинарник llama-server, на которые ссылается конфиг"
+    )
+    weight.add_argument(
+        "names",
+        nargs="*",
+        help="профиль модели или llama-server; без имён — недостающее для перевода и глоссария",
+    )
+    weight.add_argument(
+        "--dir", help="папка выгрузки (по умолчанию models_dir из конфига, data/models)"
+    )
+    weight.add_argument(
+        "--variant",
+        help="сборка llama.cpp: cuda-12.4, cuda-13.5, cpu, vulkan (по умолчанию — по nvidia-smi)",
+    )
+    weight.add_argument(
+        "--list", action="store_true", help="только показать каталог — весь реестр профилей"
+    )
+    weight.add_argument("--force", action="store_true", help="скачать заново, даже если файл уже есть")
 
     report = sub.add_parser(
         "report",
@@ -1173,25 +1203,32 @@ def _profile_value(profile: dict, key: str) -> Path | None:
     return resolve_path(value) if value else None
 
 
-def _profile_report(cfg: Config, name: str) -> tuple[str, list[str]]:
-    """Строка про профиль и проблемы вида «models.<имя>.<ключ> — что не так»."""
+def _profile_report(cfg: Config, name: str, *, required: bool = True) -> tuple[str, list[str]]:
+    """Строка про профиль и проблемы вида «models.<имя>.<ключ> — что не так».
+
+    `required=False` — профиль запасной: отсутствующий файл не проблема, а факт.
+    Иначе `check` краснел бы на машине, куда ступень под её карту не качают.
+    """
     profile = cfg.models.get(name)
     if not isinstance(profile, dict):
         return (
             f"{name} — вместо профиля {type(profile).__name__}",
-            [f"models.{name} — должен быть списком ключей (file, ctx, parallel)"],
+            [] if not required else [f"models.{name} — должен быть списком ключей (file, ctx, parallel)"],
         )
     problems: list[str] = []
     bits: list[str] = []
+    spare = "" if required else " (не обязателен)"
     gguf = _profile_value(profile, "file")
     if gguf is None:
-        bits.append("GGUF не задан")
-        problems.append(f"models.{name}.file — не задан путь к GGUF")
+        bits.append("GGUF не задан" + spare)
+        if required:
+            problems.append(f"models.{name}.file — не задан путь к GGUF")
     elif gguf.is_file():
         bits.append(f"{gguf.name} ({_human_size(gguf)})")
     else:
-        bits.append("GGUF не найден")
-        problems.append(f"models.{name}.file — нет файла {gguf}")
+        bits.append("GGUF не найден" + spare)
+        if required:
+            problems.append(f"models.{name}.file — нет файла {gguf}")
     for key, label in (("template", "шаблон"), ("draft", "draft")):
         path = _profile_value(profile, key)
         if path is None:
@@ -1199,8 +1236,9 @@ def _profile_report(cfg: Config, name: str) -> tuple[str, list[str]]:
         elif path.is_file():
             bits.append(f"{label} {_human_size(path)}")
         else:
-            bits.append(f"{label} не найден")
-            problems.append(f"models.{name}.{key} — нет файла {path}")
+            bits.append(f"{label} не найден" + spare)
+            if required:
+                problems.append(f"models.{name}.{key} — нет файла {path}")
     try:
         # Режимы сервинга читаем тем же кодом, которым их получает команда запуска
         # llama-server: профиль важнее общих num_ctx/parallel (инвариант 16).
@@ -1282,8 +1320,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     if cfg.models:
         print("Профили моделей:")
+        required = set(used_models(cfg))
         for name in sorted(cfg.models):
-            line, profile_problems = _profile_report(cfg, name)
+            line, profile_problems = _profile_report(cfg, name, required=name in required)
             problems.extend(profile_problems)
             roles = _profile_roles(cfg, name)
             marker = f"  <- {', '.join(roles)}" if roles else ""
@@ -1346,6 +1385,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Проблемы: {len(problems)}", file=sys.stderr)
         for item in problems:
             print(f"  {item}", file=sys.stderr)
+        command = _weights_command(cfg)
+        if command:
+            print(f"Добрать недостающее: {command}", file=sys.stderr)
         return 1
     print("Всё на месте — можно переводить")
     return 0
@@ -1361,13 +1403,170 @@ def _cmd_models(args: argparse.Namespace) -> int:
         print("Профилей нет: заполните models в configs/default.yaml", file=sys.stderr)
         return 1
     print(f"Профили моделей ({config_path.name}):")
+    required = set(used_models(cfg))
     for name in sorted(cfg.models):
         gguf = _profile_value(_profile_dict(cfg, name), "file")
-        line, _ = _profile_report(cfg, name)
+        line, _ = _profile_report(cfg, name, required=name in required)
         roles = _profile_roles(cfg, name)
         if _holds_profile(live, name, gguf):
             roles.append("на сервере")
         print(f"  {line}" + (f"   <- {', '.join(roles)}" if roles else ""))
+    command = _weights_command(cfg)
+    if command:
+        print(f"Файлов не хватает — скачать: {command}")
+    return 0
+
+
+def _missing_weights(cfg: Config) -> list[str]:
+    """Имена для `translator weights`: недостающие файлы рабочих профилей и бинарник.
+
+    Запасные профили реестра недостающими не считаем: ступени из README лежат в
+    конфиге для любой карты, и качать их все — гигабайты впустую.
+    """
+    names: list[str] = []
+    for name in used_models(cfg):
+        if _profile_missing(cfg, name):
+            names.append(name)
+    if not resolve_path(cfg.llama_bin).is_file():
+        names.append("llama-server")
+    return names
+
+
+def _profile_missing(cfg: Config, name: str) -> bool:
+    """Хотя бы один файл профиля (GGUF или черновик) не лежит по пути из конфига."""
+    if name not in (cfg.models or {}):
+        return False
+    profile = _profile_dict(cfg, name)
+    for key in ("file", "draft"):
+        path = _profile_value(profile, key)
+        if path is not None and not path.is_file():
+            return True
+    return False
+
+
+def _weights_command(cfg: Config) -> str:
+    missing = _missing_weights(cfg)
+    return f"translator weights {' '.join(missing)}" if missing else ""
+
+
+def _cmd_weights(args: argparse.Namespace) -> int:
+    """Скачать то, на что ссылается конфиг: GGUF профилей и бинарник llama-server.
+
+    Качается только недостающее: файлы, которые уже лежат по путям конфига, не
+    трогаем, поэтому машина с весами на другом диске проходит без запросов.
+    """
+    config_path = Path(args.config) if args.config else DEFAULT_CONFIG
+    cfg = load_config(config_path)
+    names = list(args.names or [])
+    try:
+        # `--list` показывает весь реестр, закачка без имён берёт только рабочие профили.
+        items = weights.collect(
+            cfg,
+            names=names or None,
+            dir_override=args.dir,
+            variant=args.variant,
+            every=args.list,
+        )
+    except weights.WeightsError as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+
+    if not items:
+        available = ", ".join(sorted(cfg.models or {}) + ["llama-server"])
+        print(f"Скачивать нечего. Доступны: {available}", file=sys.stderr)
+        return 1
+
+    folder = resolve_path(args.dir or cfg.models_dir)
+    if args.list:
+        print(f"Папка выгрузки: {folder}")
+        for item in items:
+            where = item.current if item.exists else item.target
+            state = "на диске" if item.exists else "нет"
+            print(f"  {item.label} ({item.kind}) — {state}: {where}")
+            print(f"    источник: {item.url}")
+        return 0
+
+    log_path = reports_dir() / "weights.log"
+    failed: list[str] = []
+    for item in items:
+        label = item.label
+        if item.exists and not args.force:
+            print(f"  {label}: уже есть — {item.current}")
+            continue
+        if args.force and item.exists:
+            # Скачивать заново имело бы смысл только поверх того файла, который
+            # конфиг действительно использует, а не в свободную папку выгрузки.
+            item.target = item.current
+            if item.kind == "gguf":
+                item.artifact = item.current
+        try:
+            weights.download(item, log_path=log_path)
+            if item.kind == "binary":
+                weights.unpack_binary(item)
+            changed = weights.rewrite_config(config_path, item)
+            note = f"; в конфиге: {changed}" if changed else ""
+            print(f"  {label}: готов — {item.target}{note}")
+        except (weights.WeightsError, OSError, zipfile.BadZipFile) as exc:
+            print(f"  {label}: {exc}", file=sys.stderr)
+            failed.append(label)
+
+    if failed:
+        print(f"Не скачано: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """Разобрать машину и предложить профиль под неё. Ничего не качает и не правит.
+
+    Единственный источник данных о VRAM — ключ `vram` в профиле конфига, поэтому
+    подбор работает и для новой модели: добавили профиль с измеренным пиком —
+    анализатор сразу видит ступень.
+    """
+    config_path = Path(args.config) if args.config else DEFAULT_CONFIG
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"Конфиг: {config_path} — НЕ читается: {exc}", file=sys.stderr)
+        return 1
+
+    machine = system.read_machine()
+    print("Машина:")
+    for line in system.machine_lines(machine):
+        print(f"  {line}")
+
+    if not cfg.models:
+        print("\nРеестр models пуст — подбирать нечего", file=sys.stderr)
+        return 1
+
+    suggestion = system.suggest(cfg, machine)
+    print("\nВеса (пик VRAM из ключа vram в профиле):")
+    for fit in suggestion["fits"]:
+        role = f"  <- {fit.role}" if fit.role else ""
+        verdict = "влезает" if fit.fits else "не влезает"
+        print(f"  {fit.name}: {verdict} — {fit.note}{role}")
+
+    if suggestion["warnings"]:
+        print("\nЧто поправить в конфиге:")
+        for item in suggestion["warnings"]:
+            print(f"  {item}")
+
+    translation = suggestion["translation"]
+    print()
+    if translation is None:
+        print("Ни одна ступень не подходит: или карта мала, или в профилях нет ключа vram.")
+        print("Сравните с таблицей ступеней в README и заполните vram измеренным пиком.")
+        return 1
+
+    wanted = [name for name in dict.fromkeys((translation, suggestion["glossary"])) if name]
+    missing = [name for name in wanted if _profile_missing(cfg, name)]
+    binary_missing = not resolve_path(cfg.llama_bin).is_file()
+    print(f"Перевод: {translation}; глоссарий: {suggestion['glossary'] or 'не определён'}")
+    if not missing and not binary_missing:
+        print("Всё нужное уже на диске — можно переводить.")
+        return 0
+    names = missing + (["llama-server"] if binary_missing else [])
+    print(f"Качать: translator weights {' '.join(names)}")
     return 0
 
 
@@ -1495,10 +1694,14 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_audit(args)
         if args.command == "fix":
             return _cmd_fix(args)
+        if args.command == "doctor":
+            return _cmd_doctor(args)
         if args.command == "check":
             return _cmd_check(args)
         if args.command == "models":
             return _cmd_models(args)
+        if args.command == "weights":
+            return _cmd_weights(args)
         if args.command == "report":
             return _cmd_report(args)
     except (
@@ -1509,6 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
         sqlite3.Error,
         yaml.YAMLError,
         ValueError,
+        weights.WeightsError,
     ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         print(f"Сообщить об этом разработчику: {support.report_command(str(exc))}", file=sys.stderr)

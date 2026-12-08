@@ -1,0 +1,540 @@
+"""Загрузка весов: каталог из конфига, один поток, добор из `.part`, правка конфига.
+
+Программа качает только то, на что ссылается конфиг: GGUF профилей (`file`, `draft`)
+и бинарник llama-server. Тесты ходят в локальный stub-сервер с поддержкой Range —
+наружу ни одного запроса, в CI сеть не нужна.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+import yaml
+
+import translator.cli as cli
+import translator.weights as weights
+from translator.cli import main
+from translator.config import Config
+from translator.weights import (
+    BIN_DIR,
+    WeightItem,
+    WeightsError,
+    _head_size,
+    collect,
+    download,
+    llama_asset,
+    llama_variant,
+    rewrite_config,
+    unpack_binary,
+)
+
+PAYLOAD = bytes(range(256)) * 4096  # ровно 1 МиБ
+
+
+class Stub:
+    """Локальный HTTP-сервер: отдаёт один файл, умеет Range и может врать о размере."""
+
+    def __init__(self, payload: bytes = PAYLOAD, *, ignore_range=False, declared=None, linked=None):
+        self.payload = payload
+        self.ignore_range = ignore_range
+        self.declared = len(payload) if declared is None else declared
+        self.linked = linked
+        self.requests: list[tuple[str, str | None]] = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                """Тишина в выводе pytest."""
+
+            def do_HEAD(self):
+                self._answer(head=True)
+
+            def do_GET(self):
+                self._answer()
+
+            def _answer(self, head=False):
+                stub.requests.append((self.command, self.headers.get("Range")))
+                start = 0
+                rng = self.headers.get("Range")
+                if rng and not stub.ignore_range:
+                    match = re.match(r"bytes=(\d+)-", rng)
+                    start = int(match.group(1)) if match else 0
+                body = stub.payload[start:]
+                partial = bool(start) and not stub.ignore_range
+                self.send_response(206 if partial else 200)
+                if partial:
+                    span = f"bytes {start}-{len(stub.payload) - 1}/{len(stub.payload)}"
+                    self.send_header("Content-Range", span)
+                if head and stub.linked is not None:
+                    self.send_header("X-Linked-Size", str(stub.linked))
+                else:
+                    self.send_header("Content-Length", str(stub.declared if head else len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    @property
+    def root(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    @property
+    def url(self) -> str:
+        return f"{self.root}/big.gguf"
+
+
+def make_config(tmp_path, **overrides) -> Config:
+    """Конфиг с одним профилем и источником; файлы на диске отсутствуют."""
+    data = {
+        "llama_bin": str(tmp_path / "bin" / "llama-server.exe"),
+        "llama_port": 9099,
+        "model": "big",
+        "glossary_model": "big",
+        "models": {
+            "big": {
+                "file": str(tmp_path / "models" / "big.gguf"),
+                "source": "repo/model-gguf",
+                "ctx": 4096,
+                "parallel": 1,
+            }
+        },
+        "models_dir": str(tmp_path / "download"),
+        "llama_release": "b12974",
+        "tm_path": str(tmp_path / "tm.sqlite3"),
+    }
+    data.update(overrides)
+    return Config(**data)
+
+
+def stub_item(url: str, tmp_path, **kwargs) -> WeightItem:
+    fields = {
+        "name": "big",
+        "kind": "gguf",
+        "url": url,
+        "source": "repo/model-gguf",
+        "target": tmp_path / "download" / "big.gguf",
+        "artifact": tmp_path / "download" / "big.gguf",
+        "current": tmp_path / "models" / "big.gguf",
+        "section": "big",
+        "field": "file",
+    }
+    fields.update(kwargs)
+    return WeightItem(**fields)
+
+
+def cli_config(tmp_path, **overrides) -> str:
+    """Тот же конфиг, но файлом на диске — таким его читает `main`."""
+    data = {
+        "llama_bin": str(tmp_path / "bin" / "llama-server.exe"),
+        "llama_port": 9099,
+        "model": "big",
+        "glossary_model": "big",
+        "models": {
+            "big": {
+                "file": str(tmp_path / "models" / "big.gguf"),
+                "source": "repo/model-gguf",
+                "ctx": 4096,
+            }
+        },
+        "models_dir": str(tmp_path / "download"),
+        "llama_release": "b12974",
+        "tm_path": str(tmp_path / "tm.sqlite3"),
+    }
+    data.update(overrides)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    return str(path)
+
+
+# --- каталог -----------------------------------------------------------------
+
+
+def test_collect_takes_urls_from_the_config_profiles(tmp_path):
+    items = {item.name: item for item in collect(make_config(tmp_path), variant="cpu")}
+    assert set(items) == {"big", "llama-server"}
+
+    big = items["big"]
+    assert big.kind == "gguf"
+    assert big.url == "https://huggingface.co/repo/model-gguf/resolve/main/big.gguf"
+    assert big.target == tmp_path / "download" / "big.gguf"
+    assert big.current == tmp_path / "models" / "big.gguf"
+    assert (big.section, big.field) == ("big", "file")
+    assert not big.exists
+
+    binary = items["llama-server"]
+    assert binary.kind == "binary"
+    assert binary.target == BIN_DIR / "llama-server.exe"
+    assert binary.artifact.parent == tmp_path / "download"
+    assert binary.artifact.name == "llama-b12974-bin-win-cpu-x64.zip"
+    assert binary.section is None and binary.field == "llama_bin"
+
+
+def test_collect_skips_profiles_without_a_source(tmp_path):
+    cfg = make_config(tmp_path, models={"plain": {"file": str(tmp_path / "a.gguf")}})
+    items = collect(cfg)
+    assert [item.name for item in items] == ["llama-server"]
+
+
+def test_collect_names_narrow_the_list(tmp_path):
+    cfg = make_config(tmp_path)
+    assert [item.name for item in collect(cfg, names=["big"])] == ["big"]
+    assert [item.name for item in collect(cfg, names=["llama-server"])] == ["llama-server"]
+
+
+def test_collect_dir_override_moves_the_download_folder(tmp_path):
+    items = collect(make_config(tmp_path), dir_override=str(tmp_path / "other"))
+    assert items[0].target == tmp_path / "other" / "big.gguf"
+    assert items[0].current == tmp_path / "models" / "big.gguf"
+
+
+def test_llama_asset_pins_the_release_and_rejects_the_rest():
+    asset, url = llama_asset("b12974", "cuda-12.4")
+    assert asset == "llama-b12974-bin-win-cuda-12.4-x64.zip"
+    assert url == (
+        "https://github.com/ggml-org/llama.cpp/releases/download/"
+        "b12974/llama-b12974-bin-win-cuda-12.4-x64.zip"
+    )
+    with pytest.raises(WeightsError, match="Неизвестный вариант"):
+        llama_asset("b12974", "rocm")
+
+
+def test_llama_variant_falls_back_to_cpu(monkeypatch):
+    def boom(*args, **kwargs):
+        raise OSError("nvidia-smi нет")
+
+    monkeypatch.setattr(weights.subprocess, "run", boom)
+    assert llama_variant() == "cpu"
+
+    class Done:
+        returncode = 0
+        stdout = "GPU 0: NVIDIA GeForce RTX 3090\n"
+
+    monkeypatch.setattr(weights.subprocess, "run", lambda *a, **k: Done())
+    assert llama_variant() == "cuda-12.4"
+
+
+# --- загрузка ----------------------------------------------------------------
+
+
+def test_download_writes_the_file_in_one_stream(tmp_path):
+    with Stub() as stub:
+        item = stub_item(stub.url, tmp_path)
+        landed = download(item, quiet=True)
+        assert landed.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert len(gets) == 1
+        assert gets[0][1] is None  # первый запрос без Range: поток один
+
+
+def test_download_resumes_from_the_part_file(tmp_path):
+    with Stub() as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        assert ("GET", "bytes=4096-") in stub.requests
+        assert not part.exists()
+
+
+def test_download_restarts_when_the_server_ignores_range(tmp_path):
+    with Stub(ignore_range=True) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        download(item, quiet=True)
+        # Иначе добор дописал бы середину файла к первым 4 КиБ и файл бы рассохся.
+        assert item.artifact.read_bytes() == PAYLOAD
+
+
+def test_download_keeps_the_part_file_when_the_size_does_not_match(tmp_path):
+    with Stub(declared=len(PAYLOAD) + 16) as stub:
+        item = stub_item(stub.url, tmp_path)
+        with pytest.raises(WeightsError, match="вместо обещанных"):
+            download(item, quiet=True)
+        part = Path(str(item.artifact) + ".part")
+        assert part.stat().st_size == len(PAYLOAD)
+        assert not item.artifact.exists()
+
+
+def test_download_drops_a_part_file_longer_than_the_original(tmp_path):
+    with Stub(payload=PAYLOAD[:1024]) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"x" * 4096)
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD[:1024]
+
+
+def test_download_logs_the_sha256_and_the_url(tmp_path):
+    log = tmp_path / "weights.log"
+    with Stub() as stub:
+        download(stub_item(stub.url, tmp_path), log_path=log, quiet=True)
+    text = log.read_text(encoding="utf-8")
+    assert stub.url in text
+    assert hashlib.sha256(PAYLOAD).hexdigest() in text
+
+
+def test_head_size_prefers_the_linked_header():
+    with Stub(linked=len(PAYLOAD), declared=999) as stub:
+        assert _head_size(stub.url) == len(PAYLOAD)
+    with Stub() as stub:
+        assert _head_size(stub.url) == len(PAYLOAD)
+
+
+def test_download_reports_a_dead_server(tmp_path):
+    item = stub_item("http://127.0.0.1:1/big.gguf", tmp_path)
+    with pytest.raises(WeightsError, match="сеть недоступна"):
+        download(item, quiet=True)
+
+
+# --- распаковка бинарника ----------------------------------------------------
+
+
+def make_archive(tmp_path, members: dict[str, str | bytes]) -> Path:
+    archive = tmp_path / "llama-b12974-bin-win-cpu-x64.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name, body in members.items():
+            bundle.writestr(name, body)
+    return archive
+
+
+def binary_item(archive: Path, tmp_path) -> WeightItem:
+    return WeightItem(
+        name="llama-server",
+        kind="binary",
+        url="https://example.invalid/llama.zip",
+        source="llama-b12974-bin-win-cpu-x64.zip",
+        target=tmp_path / "bin" / "llama-server.exe",
+        artifact=archive,
+        current=None,
+        section=None,
+        field="llama_bin",
+    )
+
+
+def test_unpack_binary_strips_the_release_folder(tmp_path):
+    folder = "llama-b12974-bin-win-cpu-x64/"
+    archive = make_archive(
+        tmp_path,
+        {
+            folder + "llama-server.exe": b"MZ",
+            folder + "llama-server.exe.manifest": b"xml",
+            folder + "ggml/llama.dll": b"dll",
+        },
+    )
+    landed = unpack_binary(binary_item(archive, tmp_path))
+    assert landed.read_bytes() == b"MZ"
+    assert (tmp_path / "bin" / "llama-server.exe.manifest").read_bytes() == b"xml"
+    assert (tmp_path / "bin" / "ggml" / "llama.dll").read_bytes() == b"dll"
+    assert not archive.exists()
+
+
+def test_unpack_binary_searches_when_the_exe_is_deeper(tmp_path):
+    archive = make_archive(
+        tmp_path,
+        {"build/bin/Release/llama-server.exe": b"MZ", "build/bin/Release/curl.dll": b"dll"},
+    )
+    landed = unpack_binary(binary_item(archive, tmp_path))
+    assert landed.read_bytes() == b"MZ"
+    assert (tmp_path / "bin" / "curl.dll").read_bytes() == b"dll"
+
+
+def test_unpack_binary_rejects_an_archive_without_the_exe(tmp_path):
+    archive = make_archive(tmp_path, {"llama-b12974/README.md": b"readme"})
+    with pytest.raises(WeightsError, match="нет llama-server.exe"):
+        unpack_binary(binary_item(archive, tmp_path))
+
+
+# --- правка конфига ----------------------------------------------------------
+
+CONFIG_TEXT = """llama_bin: F:/llama/bin/llama-server.exe
+
+models:
+  big:
+    # GGUF основной модели
+    file: F:/llama/models/big/big.gguf
+    draft: F:/llama/models/small/small.gguf
+    ctx: 4096
+  small:
+    file: F:/llama/models/small/small.gguf
+"""
+
+
+def write_config(tmp_path, text=CONFIG_TEXT, name="config.yaml") -> Path:
+    path = tmp_path / name
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def test_rewrite_config_replaces_one_line_and_keeps_the_rest(tmp_path):
+    path = write_config(tmp_path)
+    item = stub_item("https://example.invalid/big.gguf", tmp_path)
+    item.current = Path("F:/нет/big.gguf")
+    changed = rewrite_config(path, item)
+    assert changed is not None and changed.startswith("file: ")
+    assert changed.endswith("big.gguf")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[4] == "    # GGUF основной модели"
+    assert lines[5] == "    " + changed
+    assert lines[6] == "    draft: F:/llama/models/small/small.gguf"
+    assert lines[7] == "    ctx: 4096"
+    assert lines[8] == "  small:"
+    assert lines[9] == "    file: F:/llama/models/small/small.gguf"
+    assert "F:/llama/models/big" not in "\n".join(lines)
+
+
+def test_rewrite_config_scopes_the_section_to_one_profile(tmp_path):
+    path = write_config(tmp_path)
+    item = stub_item("https://example.invalid/small.gguf", tmp_path, section="small")
+    item.current = Path("F:/нет/small.gguf")
+    item.target = tmp_path / "download" / "small.gguf"
+    changed = rewrite_config(path, item)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    # Тот же ключ `file` встречается в двух профилях: правка обязана достать второй.
+    assert lines[5] == "    file: F:/llama/models/big/big.gguf"
+    assert lines[9].startswith("    file: ")
+    assert lines[9].endswith("download/small.gguf")
+    assert changed.endswith("small.gguf")
+
+
+def test_rewrite_config_leaves_a_machine_with_weights_alone(tmp_path):
+    (tmp_path / "models").mkdir()
+    path = write_config(tmp_path)
+    present = tmp_path / "models" / "big.gguf"
+    present.write_bytes(b"gguf")
+    item = stub_item("https://example.invalid/big.gguf", tmp_path, current=present)
+    assert rewrite_config(path, item) is None
+    assert path.read_text(encoding="utf-8") == CONFIG_TEXT
+
+
+def test_rewrite_config_rewrites_the_binary_path(tmp_path):
+    path = write_config(tmp_path)
+    item = WeightItem(
+        name="llama-server",
+        kind="binary",
+        url="https://example.invalid/llama.zip",
+        source="asset.zip",
+        target=tmp_path / "bin" / "llama-server.exe",
+        artifact=tmp_path / "asset.zip",
+        current=Path("F:/нет/llama-server.exe"),
+        section=None,
+        field="llama_bin",
+    )
+    changed = rewrite_config(path, item)
+    assert changed == "llama_bin: " + item.target.as_posix()
+    first = path.read_text(encoding="utf-8").splitlines()[0]
+    assert first == changed
+    assert "F:/llama/bin" not in path.read_text(encoding="utf-8")
+
+
+def test_rewrite_config_keeps_crlf_endings(tmp_path):
+    path = write_config(tmp_path, CONFIG_TEXT.replace("\n", "\r\n"))
+    item = stub_item("https://example.invalid/big.gguf", tmp_path)
+    item.current = Path("F:/нет/big.gguf")
+    rewrite_config(path, item)
+    raw = path.read_bytes()
+    assert raw.count(b"\r\n") == CONFIG_TEXT.count("\n")
+    assert raw.count(b"\n") == raw.count(b"\r\n")
+    assert b"download/big.gguf" in raw
+
+
+def test_rewrite_config_fails_when_the_key_is_absent(tmp_path):
+    path = write_config(tmp_path)
+    item = stub_item("https://example.invalid/big.gguf", tmp_path, field="template")
+    item.current = Path("F:/нет/template")
+    with pytest.raises(WeightsError, match="не нашлась строка"):
+        rewrite_config(path, item)
+
+
+# --- команда -----------------------------------------------------------------
+
+
+def test_weights_list_needs_no_network(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    code = main(["--config", cli_config(tmp_path), "weights", "--list"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"Папка выгрузки: {tmp_path / 'download'}" in out
+    assert "https://huggingface.co/repo/model-gguf/resolve/main/big.gguf" in out
+    assert "нет: " in out
+    assert not (tmp_path / "download").exists()
+
+
+def test_weights_skips_files_that_are_already_there(tmp_path, monkeypatch, capsys):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(b"gguf")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+    asked: list[str] = []
+    monkeypatch.setattr(
+        weights, "download", lambda item, **kwargs: asked.append(item.name) or item.target
+    )
+    code = main(["--config", cli_config(tmp_path), "weights"])
+    assert code == 0
+    assert asked == []
+    assert "уже есть" in capsys.readouterr().out
+
+
+def test_weights_names_an_unknown_profile(tmp_path, monkeypatch, capsys):
+    code = main(["--config", cli_config(tmp_path), "weights", "nope"])
+    assert code == 1
+    assert "Доступны: big, llama-server" in capsys.readouterr().err
+
+
+def test_weights_downloads_a_missing_gguf_and_fixes_the_config(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+    config = cli_config(tmp_path)
+    with Stub() as stub:
+        monkeypatch.setattr(weights, "HF_RESOLVE", stub.root + "/{name}")
+        assert main(["--config", config, "weights", "big"]) == 0
+        out = capsys.readouterr().out
+        assert "готов" in out
+        assert (tmp_path / "download" / "big.gguf").read_bytes() == PAYLOAD
+        # Конфиг теперь указывает на скачанный файл: повторный запуск ничего не качает.
+        assert "big.gguf" in Path(config).read_text(encoding="utf-8")
+        before = len(stub.requests)
+        assert main(["--config", config, "weights", "big"]) == 0
+        assert len(stub.requests) == before
+
+
+def test_check_points_at_the_weights_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    config = cli_config(tmp_path, llama_bin=str(__file__))
+    code = main(["--config", config, "check"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "Добрать недостающее: translator weights big" in err
+
+
+def test_check_stays_quiet_when_everything_is_there(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(b"gguf")
+    config = cli_config(tmp_path, llama_bin=str(__file__))
+    assert main(["--config", config, "check"]) == 0
+    assert "Добрать недостающее" not in capsys.readouterr().err
