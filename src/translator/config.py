@@ -28,6 +28,9 @@ class Config:
     source_lang: str = "en"
     target_lang: str = "ru"
     tm_path: str = "data/tm.sqlite3"
+    # Куда `translator weights` кладёт скачанные файлы, и какой релиз llama.cpp берёт.
+    models_dir: str = "data/models"
+    llama_release: str = "b12974"
 
     @property
     def llama_url(self) -> str:
@@ -59,6 +62,19 @@ def model_profile(cfg: Config, name: str | None = None) -> dict:
     if not isinstance(profile or {}, dict):
         raise ValueError(f"Профиль модели '{name}' должен быть списком ключей, а не {type(profile).__name__}")
     return dict(profile or {})
+
+
+def used_models(cfg: Config) -> list[str]:
+    """Профили, без которых программа не работает: перевод и классификация глоссария.
+
+    Остальные профили реестра запасные, их файлы не обязательны — поэтому `translator
+    weights` без имён и `translator check` берут только это.
+    """
+    names: list[str] = []
+    for name in (cfg.model, cfg.glossary_model):
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def server_spec(cfg: Config, name: str | None = None, *, num_ctx: int | None = None, parallel: int | None = None) -> ServerSpec:

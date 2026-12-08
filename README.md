@@ -17,74 +17,120 @@
 | | минимум | рекомендуется |
 |---|---|---|
 | ОС | Windows 10/11 x64 | то же |
-| Python | 3.11 | 3.11+ |
+| Python | 3.11 (ставит [uv](https://docs.astral.sh/uv/)) | 3.11+ |
 | GPU (VRAM) | 6 ГБ (модель 4B) | 24 ГБ (модель 27B с черновиком) |
 | RAM | 16 ГБ | 32 ГБ |
 | Диск | 4 ГБ | 20 ГБ под веса GGUF |
-| [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) | сборка с CUDA | та же, что в проекте: b12974 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) | сборка с CUDA | та же, что в проекте: b12974 (качает `translator weights`) |
 
-Единственная внешняя программа — `llama-server.exe` из релиза llama.cpp: её кладут куда
-угодно и указывают путь в `llama_bin` в `configs\default.yaml`. Всё остальное — файлы
-моделей GGUF с Hugging Face (см. «Установка»); сервер общается с проектом по
-OpenAI-совместимому HTTP на localhost, наружу из него ничего не выходит.
+Единственная внешняя программа — `llama-server.exe` из релиза llama.cpp, и GGUF-веса
+моделей. Оба программа скачивает сама командой `translator weights` (см. «Установка»):
+сервер общается с проектом по OpenAI-совместимому HTTP на localhost, наружу из него
+ничего не выходит.
 
-Других моделей под слабые GPU две: TranslateGemma-12B (около 8.6 ГБ VRAM) и
-TranslateGemma-4B (2.5–2.9 ГБ) — см. «Ступени под слабые GPU» ниже. Linux и macOS
-не тестировались; код не использует Windows-specific API в пайплайне, но студия
-рассчитана на pywebview/WebView2.
+Какая ступень нужна именно вашей карте — `translator doctor`: он смотрит GPU и её VRAM,
+RAM, диск и Python, сверяет это с измеренным пиком VRAM каждого профиля (ключ `vram`
+в конфиге) и печатает готовую команду `translator weights`. Сам ничего не качает и
+конфиг не правит.
+
+Других моделей под слабые GPU две: TranslateGemma-12B (6.8 ГБ весов, около 8.6 ГБ VRAM)
+и TranslateGemma-4B (2.0–2.5 ГБ весов, 2.5–2.9 ГБ VRAM) — см. «Ступени под слабые GPU»
+ниже. Linux и macOS не тестировались; код не использует Windows-specific API в
+пайплайне, но студия рассчитана на pywebview/WebView2. `doctor` читает RAM через
+`GlobalMemoryStatusEx` и карту через `nvidia-smi`, так что вне Windows первая строка
+будет «RAM: не определена».
 
 ## Установка
+
+Нужен только [uv](https://docs.astral.sh/uv/): Python ставить отдельно не требуется,
+`uv venv` скачает нужную версию сам.
 
 ```bat
 git clone https://github.com/Biga73/translator.git
 cd translator
-python -m venv .venv
+uv venv
 .venv\Scripts\activate
-pip install -e ".[dev]"
+uv pip install -e ".[dev]"
 ```
 
-Веса программа не скачивает: GGUF берёте с Hugging Face, кладёте куда угодно, а путь
-прописываете в конфиге. На этой машине приняты папки `F:\llama\models`, но подойдут
-любые другие:
+Дальше программа сама добирает то, на что ссылается конфиг, — только недостающее:
 
 ```bat
-mkdir F:\llama\models\translategemma-27b
-rem скачайте translategemma-27b-it-Q4_K_M.gguf (~16.5 ГБ) туда же
+translator doctor                      :: разбор машины и готовая команда на закачку
+translator weights                     :: недостающее для перевода и глоссария + llama-server
+translator weights --list              :: весь каталог: что и откуда качается, файлы не трогает
+translator weights translategemma-12b  :: только один профиль
 ```
 
-`configs\default.yaml` — единственное место, где эти пути записаны:
+Без имён качаются веса только тех профилей, без которых программа не работает
+(`model` и `glossary_model`), и бинарник сервера. Запасные ступени реестра
+(12B, 4B) на вашей карте могут не поместиться, поэтому сами не закачиваются —
+`--list` показывает весь реестр, а конкретная ступень берётся по имени.
+
+Веса кладутся в `data\models` (другая папка — ключ `models_dir` в конфиге или флаг
+`--dir`), бинарник распаковывается в `bin\`, и после закачки новый путь сам
+прописывается в `configs\default.yaml`. Обрыв соединения закачку не обнуляет:
+недокачанный файл добирается с того байта, на котором всё сорвалось, размер
+сверяется с обещанным, а размер и sha256 каждого файла пишутся в
+`data\reports\weights.log`.
+
+Сколько качается: 16.5 ГБ на `translategemma-27b`, 19.6 ГБ на `gemma4-31b`, 6.8 ГБ на
+двенадцимиллиардник, 2.3 ГБ на четырёхмиллиардник и ~360 МБ на бинарник llama.cpp.
+Сборку сервера программа подбирает по `nvidia-smi` (CUDA) или берёт CPU-вариант;
+переопределяется `--variant`.
+
+`configs\default.yaml` — единственное место, где пути записаны:
 
 ```yaml
 llama_bin: F:/llama/bin/llama-server.exe   # бинарник llama.cpp
 llama_port: 8081                            # сервер на localhost, порт выбираете вы
 model: translategemma-27b                   # профиль перевода
 glossary_model: gemma4-31b                  # профиль классификации глоссария
+models_dir: data/models                     # куда `translator weights` кладёт скачанное
+llama_release: b12974                       # тег релиза llama.cpp
 models:
   translategemma-27b:
     file: F:/llama/models/translategemma-27b/translategemma-27b-it-Q4_K_M.gguf
+    source: bullerwins/translategemma-27b-it-GGUF   # откуда качать, если файла нет
     template: configs/templates/translategemma.jinja   # чат-шаблон из репозитория
     draft: F:/llama/models/translategemma-4b/translategemma-4b-it.Q3_K_M.gguf
+    draft_source: mradermacher/translategemma-4b-it-GGUF
     ctx: 4096       # контекст на слот; сервер получит ctx × parallel
     parallel: 3
+    vram: 23.1      # измеренный пик VRAM — по нему doctor подбирает ступень
   gemma4-31b:
     file: F:/llama/models/gemma-4-31b/google_gemma-4-31B-it-Q4_K_M.gguf
+    source: bartowski/google_gemma-4-31B-it-GGUF
     ctx: 8192
     parallel: 1
+    vram: 22.1
+  translategemma-12b:
+    file: F:/llama/models/translategemma-12b/translategemma-12b-it-Q4_K_M.gguf
+    source: bullerwins/translategemma-12b-it-GGUF
+    template: configs/templates/translategemma.jinja
+    ctx: 4096
+    parallel: 2
+    vram: 8.6
   translategemma-4b:
     file: F:/llama/models/translategemma-4b/translategemma-4b-it.Q4_K_M.gguf
+    source: mradermacher/translategemma-4b-it-GGUF
     template: configs/templates/translategemma.jinja
     ctx: 4096
     parallel: 3
+    vram: 2.9
 ```
 
 | Профиль | Что это | GGUF | Размер |
 |---|---|---|---:|
 | `translategemma-27b` | модель перевода по умолчанию | `translategemma-27b-it-Q4_K_M.gguf` | 16 546 704 032 Б |
 | `gemma4-31b` | классификация кандидатов в глоссарий | `google_gemma-4-31B-it-Q4_K_M.gguf` | 19 598 489 952 Б |
+| `translategemma-12b` | ступень для карт 12–16 ГБ | `translategemma-12b-it-Q4_K_M.gguf` | 7 300 793 664 Б |
 | `translategemma-4b` | быстрые эксперименты; он же черновик для спекуляции у 27B | `translategemma-4b-it.Q3_K_M.gguf` / `…Q4_K_M.gguf` | 2 098 475 520 Б / 2 489 909 760 Б |
 
-Пути в конфиге машинные и абсолютные, а сами веса в репозиторий не попадают — клон
-весит мегабайты, а не десятки гигабайт. Если файлы лежат иначе, правьте `file`, а не код.
+Пути в конфиге машинные: в репозитории они указывают на диски этой машины, а сами веса
+в git не попадают — клон весит мегабайты, а не десятки гигабайт. На чужой машине
+`translator weights` заменяет их на скачанные; если файлы лежат иначе, правьте `file`,
+а не код.
 
 ## Сколько чанков в полёте
 
@@ -110,14 +156,23 @@ scripts\llama-stop.cmd                         rem снять зависший l
 ## Проверка окружения
 
 ```bat
-translator check
-translator models
+translator doctor    :: разбор машины: карта, RAM, диск и подходящая ступень
+translator check     :: конфиг, файлы моделей и порт сервера
+translator models    :: профили и кто из них на ходу
 ```
+
+`doctor` читает карту через `nvidia-smi`, RAM через `GlobalMemoryStatusEx`, свободный
+диск и версию Python, сверяет VRAM с ключом `vram` каждого профиля и печатает готовую
+команду закачки — вместе с правками конфига, если рабочая ступень в карту не влезает.
+Ничего не качает и конфиг не правит, только предлагает.
 
 `check` сверяет конфиг, наличие `llama-server.exe` и GGUF по путям из `models.*`, и то,
 кто отвечает на `llama_port`; `models` перечисляет профили и помечает, какой из них сейчас
-на ходу. Обе команды только смотрят: веса они не скачивают и новый процесс сервера не
-поднимают — если порт занят чужим `llama-server`, `check` об этом скажет.
+на ходу. Обе команды только смотрят: новый процесс сервера не поднимают — если порт занят
+чужим `llama-server`, `check` об этом скажет. Проблемой считается отсутствующий файл
+рабочего профиля (`model` и `glossary_model`); запасные ступени помечены «не обязателен»
+и на `check` не влияют. Чего не хватает, та и напечатано командой:
+`Добрать недостающее: translator weights translategemma-27b`.
 
 ## Быстрый старт
 
@@ -154,7 +209,7 @@ translator translate data\input\my-book.epub --to ru
 studio.cmd
 rem или
 .venv\Scripts\activate
-pip install -e ".[studio]"
+uv pip install -e ".[studio]"
 translator-studio
 ```
 
@@ -457,8 +512,10 @@ T03 — то есть требует своего профиля (0.7, расс�
   записи и пустые переводы.
 - Перевод идёт чанками по 24 блока: соседние абзацы видны модели только внутри
   чанка, а связность по всей книге держится на Book Memory и глоссарии.
-- Встроенного скачивания моделей нет: GGUF кладутся руками, путь к ним — в `models.*.file`.
-  Программа умеет только запускать то, что уже лежит на диске.
+- Ступень под карту программа сама не выбирает: `translator doctor` только предлагает
+  профиль и печатает готовую команду, а какой профиль станет рабочим — решает человек
+  (`model`, `glossary_model`, `models.*.file`). Веса качает `translator weights`, но
+  16.5 ГБ на 27B всё равно нужно держать на диске.
 
 ## Проверено на этой машине (RTX 3090)
 
@@ -472,8 +529,10 @@ T03 — то есть требует своего профиля (0.7, расс�
 - `--load-mode mlock` — не украшение: на обычном mmap первые минуты прогона после простоя
   дают 5–9 ток/с вместо ~47, потому что веса выгружаются и читаются с диска заново.
 - `gemma4-31b` (классификатор глоссария): поднимается за 6.6 с, занимает 22.1 ГиБ VRAM,
-  один слот. Рассуждения выключаются в запросе (`chat_template_kwargs`): 136 токенов
-  ответа против 1028 с reasoning, JSON в `content` при этом остаётся чистым.
+  один слот. Рассуждения выключаются полем запроса `reasoning_effort: "none"` (флаг
+  `--no-think`): 127 токенов ответа и пустое `reasoning_content` против 665 токенов и
+  1849 знаков рассуждений, 3.9 с вместо 20.7. `chat_template_kwargs` больше не
+  отправляется — на b12974 он ничего не добавляет к `reasoning_effort`.
 - Eval на четырёх эталонах: chrF **41.6** / BLEU 6.8, этап LLM 109 с. Прежний прогон
   `translategemma:27b` через Ollama на тех же весах — 41.8 / 6.4 и 125 c: разница
   в пределах шума. Латиница 0.0%, реплики 62/62, блоков без перевода 0.
@@ -494,9 +553,14 @@ TranslateGemma выпускается в трёх размерах — 27B, 12B 
 | Модель | квант | chrF | файл | VRAM | время корпуса |
 |---|---|---:|---:|---:|---:|
 | TranslateGemma 27B | Q4_K_M | 42.1 | 16.6 ГБ | ~17–18 ГБ | 131 c |
-| TranslateGemma 12B | Q4 | 41.6 | ~8 ГБ | ~8.6 ГБ | 77 c |
+| TranslateGemma 12B | Q4 | 41.6 | 7.30 ГБ | ~8.6 ГБ | 77 c |
 | TranslateGemma 4B | Q4_K_M | 37.5 | 2.49 ГБ | ~2.9 ГБ | 29 c |
 | TranslateGemma 4B | Q3_K_M | 37.4 | 2.00 ГБ | ~2.5 ГБ | 30 c |
+
+Размер 12B — точный, по файлу `translategemma-12b-it-Q4_K_M.gguf` из
+`bullerwins/translategemma-12b-it-GGUF`: 7 300 793 664 Б. Ступени 12B и 4B есть в
+реестре профилей конфига, а `translator doctor` сверяет VRAM карты с ключом `vram`
+и предлагает, что из этого качать.
 
 Что из этого следует для подбора железа:
 

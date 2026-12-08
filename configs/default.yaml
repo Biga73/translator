@@ -11,30 +11,51 @@ glossary_model: gemma4-31b
 models:
   translategemma-27b:
     file: F:/llama/models/translategemma-27b/translategemma-27b-it-Q4_K_M.gguf
+    source: bullerwins/translategemma-27b-it-GGUF
     # Родной шаблон TranslateGemma требует коды языков и не оставляет места для правил
     # про маркеры, поэтому подставляем jinja-перенос шаблона из Ollama Modelfile.
     template: configs/templates/translategemma.jinja
     # Черновик для спекуляции — тот же TranslateGemma младшего размера: у Gemma-3-1b
     # вокаб 262144 против 262208 у цели, и сервер такую пару отвергает.
     draft: F:/llama/models/translategemma-4b/translategemma-4b-it.Q3_K_M.gguf
+    draft_source: mradermacher/translategemma-4b-it-GGUF
     # ctx — контекст на слот, сервер получает ctx × parallel. 4096 хватает с запасом
     # (чанк ~2100 знаков ≈ 620 токенов + память/глоссарий). Три слота по 8192 на 3090
     # не помещаются: KV-память вытесняет слои на CPU.
     ctx: 4096
     parallel: 3
+    # Измеренный пик VRAM: 23.1 ГиБ с черновиком, 20.3 без него (3 слота, mlock).
+    # По этому ключу `translator doctor` подбирает профиль под карту.
+    vram: 23.1
   gemma4-31b:
     file: F:/llama/models/gemma-4-31b/google_gemma-4-31B-it-Q4_K_M.gguf
+    source: bartowski/google_gemma-4-31B-it-GGUF
     ctx: 8192
     # 18.6 ГБ весов: второй модели рядом места нет, слот один.
     parallel: 1
     # Инвариант 9: рассуждения множат ответ впятеро (665 токенов против 127) и время
     # вчетверо. Клиент берёт значение, когда флаг `--no-think` не передан.
     think: false
+    # Пик VRAM 22.1 ГиБ при старте 6.6 с — только карта на 24 ГБ.
+    vram: 22.1
+  translategemma-12b:
+    file: F:/llama/models/translategemma-12b/translategemma-12b-it-Q4_K_M.gguf
+    source: bullerwins/translategemma-12b-it-GGUF
+    template: configs/templates/translategemma.jinja
+    ctx: 4096
+    parallel: 2
+    # Ступень для карт 12–16 ГБ (README, «Ступени под слабые GPU»): chrF 41.6.
+    # Пик VRAM 8.6 ГиБ снят на Ollama при одном слоте и на llama.cpp не проверялся,
+    # поэтому слотов всего два: параллельные слоты добавляют KV-память сверху.
+    vram: 8.6
   translategemma-4b:
     file: F:/llama/models/translategemma-4b/translategemma-4b-it.Q4_K_M.gguf
+    source: mradermacher/translategemma-4b-it-GGUF
     template: configs/templates/translategemma.jinja
     ctx: 4096
     parallel: 3
+    # Пик VRAM ~2.9 ГиБ: проходит даже в 6-гигабайтную карту.
+    vram: 2.9
 
 temperature: 0.2
 max_chars: 3000
@@ -46,3 +67,8 @@ timeout: 900
 source_lang: en
 target_lang: ru
 tm_path: data/tm.sqlite3
+# Куда `translator weights` кладёт скачанные GGUF и архив llama.cpp (в git не попадает).
+models_dir: data/models
+# Тег релиза llama.cpp: asset `cudart-llama-bin-*` не закреплён за тегом, поэтому
+# берётся `llama-<tag>-bin-win-cuda-*-x64.zip` — он воспроизводит сборку b12974.
+llama_release: b12974

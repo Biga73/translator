@@ -10,6 +10,8 @@ body:
         Проще всего запустить `translator report` прямо после ошибки: команда соберёт
         окружение и откроет эту форму уже заполненной. Заполненные поля всё равно
         стоит прочитать — текст книги и пути к файлам в них попадать не должны.
+        Если программа пишет, что веса или сервер не найдены, это не баг: сначала
+        `translator doctor`, затем предложенную им команду `translator weights`.
   - type: textarea
     id: what-happened
     attributes:
@@ -42,7 +44,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Ниже — окружение. `translator check` печатает первые три пункта разом.
+        Ниже — окружение. `translator doctor` печатает разом карту с её VRAM, RAM,
+        диск и версию Python, а также влезает ли профиль перевода в эту карту;
+        `translator check` говорит, на месте ли веса и бинарник сервера.
   - type: input
     id: translator-version
     attributes:
@@ -67,6 +71,9 @@ body:
     id: gpu
     attributes:
       label: Видеокарта и свободная VRAM
+      description: |
+        `translator doctor` выводит её строкой вида «GPU: RTX 3090 — 24.0 ГиБ VRAM».
+        Свободную память смотрите в момент ошибки, а не после.
       placeholder: RTX 4060 Ti 8 GB, свободно 6.4 GB
     validations:
       required: true
