@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from translator.config import Config, load_config
+from translator.config import load_config, resolve_path, server_spec
 from translator.documents.inline import (
     CHUNK_MARKER,
     MALFORMED_CLOSING,
@@ -23,7 +23,8 @@ from translator.documents.inline import (
 )
 from translator.evaluation import runner
 from translator.evaluation.corpus import load_testbooks
-from translator.llm.client import ChatResult, OllamaClient, OllamaError
+from translator.llm.client import ChatResult, LlamaError, connect
+from translator.llm.server import get_manager
 
 
 class GatewayError(RuntimeError):
@@ -63,6 +64,9 @@ class GatewayClient:
     def list_models(self) -> list[str]:
         data = self._request("/v1/models", timeout=60)
         return sorted(str(item.get("id", "")) for item in data.get("data", []))
+
+    def models(self) -> list[str]:
+        return self.list_models()
 
     def has_model(self, name: str | None = None) -> bool:
         return (name or self.model) in self.list_models()
@@ -124,8 +128,8 @@ class TrackedClient:
         self.label = label
         self.stats = ClientStats()
 
-    def list_models(self) -> list[str]:
-        return self.inner.list_models()
+    def models(self) -> list[str]:
+        return self.inner.models()
 
     def has_model(self, name: str | None = None) -> bool:
         return self.inner.has_model(name)
@@ -175,10 +179,13 @@ def stats_dict(stats) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=("gateway", "ollama"), required=True)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--backend", choices=("gateway", "llama"), required=True)
+    parser.add_argument("--model", required=True, help="профиль из models в конфиге (backend=llama)")
     parser.add_argument("--tests", help="ID тестов через запятую")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8090")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8090", help="адрес шлюза")
+    parser.add_argument(
+        "--parallel", type=int, help="сколько чанков в полёте (llama: столько же слотов у сервера)"
+    )
     parser.add_argument("--config", type=Path, default=ROOT / "configs" / "default.yaml")
     parser.add_argument("--out", type=Path, default=ROOT / "data" / "eval")
     parser.add_argument("--tag", default="")
@@ -190,6 +197,8 @@ def main() -> int:
     args = build_parser().parse_args()
     cfg = load_config(args.config)
     cfg.model = args.model
+    if args.parallel:
+        cfg.parallel = args.parallel
     only = [item.strip() for item in args.tests.split(",")] if args.tests else None
     cases = load_testbooks(ROOT / "testbooks", only=only)
     if not cases:
@@ -203,21 +212,28 @@ def main() -> int:
         if not key:
             raise RuntimeError("Нет локального ключа шлюза в Credential Manager")
         inner = GatewayClient(args.base_url, cfg.model, key, timeout=cfg.timeout)
-        available = inner.list_models()
+        available = inner.models()
         if cfg.model not in available:
             raise RuntimeError(f"Модель {cfg.model!r} недоступна; есть: {', '.join(available)}")
     else:
-        inner = OllamaClient(
-            base_url=cfg.ollama_url,
-            model=cfg.model,
-            num_ctx=cfg.num_ctx,
+        # Сервер поднимает проект: профиль берётся из configs/default.yaml, там же
+        # GGUF, контекст на слот и число слотов. Живой процесс с тем же профилем
+        # переиспользуется, под другую модель сервер перезапускается.
+        spec = server_spec(cfg, cfg.model, parallel=cfg.parallel)
+        manager = get_manager(log_path=str(resolve_path("data/reports/llama-server.log")))
+        inner = connect(
+            spec,
+            manager,
             temperature=cfg.temperature,
             timeout=cfg.timeout,
             think=False if args.no_think else None,
         )
-        available = inner.list_models()
-        if cfg.model not in available and f"{cfg.model}:latest" not in available:
-            raise RuntimeError(f"Модель {cfg.model!r} не установлена в Ollama")
+        available = inner.models()
+        if not inner.has_model():
+            raise RuntimeError(
+                f"Сервер отвечает не моделью {cfg.model!r}; на порту {spec.port}: "
+                f"{', '.join(available) or 'никто'}"
+            )
 
     client = TrackedClient(inner, args.backend)
     captured: dict[str, object] = {}
@@ -309,4 +325,7 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except GatewayError as exc:
         print(f"ОШИБКА ШЛЮЗА (HTTP {exc.status}): {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    except LlamaError as exc:
+        print(f"ОШИБКА LLAMA-SERVER: {exc}", file=sys.stderr)
         raise SystemExit(2)

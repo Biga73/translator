@@ -6,7 +6,7 @@ from ebooklib import epub
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
-from translator.llm.client import ChatResult, OllamaError
+from translator.llm.client import ChatResult, LlamaError
 from translator.pipeline.runner import translate_chapters
 from translator.tm.store import TranslationMemory
 
@@ -50,7 +50,7 @@ class ExplodingClient:
 
 class FailingClient:
     def chat(self, system: str, user: str) -> ChatResult:
-        raise OllamaError("Ollama недоступна")
+        raise LlamaError("сервер недоступен")
 
 
 class RefusingClient:

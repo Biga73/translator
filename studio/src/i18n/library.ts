@@ -33,6 +33,8 @@ export const library = makePack(
     clearSelection: 'Снять выделение',
     enqueueTooltip:
       'Книги встанут в очередь после текущей: память книги, перевод, аудит и исправление ошибок',
+    enqueueBlocked:
+      'Нет ни одного профиля модели с GGUF на диске: задайте models в configs/default.yaml',
     enqueueButton: (p: Params) => (Number(p.n) ? `В очередь: ${p.n}` : 'В очередь'),
     emptySearchTitle: 'Ничего не нашлось',
     emptySearchText: 'Попробуйте часть названия или имя автора.',
@@ -85,6 +87,8 @@ export const library = makePack(
     clearSelection: 'Clear selection',
     enqueueTooltip:
       'Books line up after the current one: book memory, translation, audit and error repair',
+    enqueueBlocked:
+      'No model profile has a GGUF file on disk: define models in configs/default.yaml',
     enqueueButton: (p: Params) => (Number(p.n) ? `Add to queue: ${p.n}` : 'Add to queue'),
     emptySearchTitle: 'Nothing found',
     emptySearchText: 'Try part of a title or an author name.',

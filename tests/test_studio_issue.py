@@ -17,9 +17,9 @@ from translator.studio.library import BookEntry  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
-    """Ссылка собирается без Ollama и без nvidia-smi."""
+    """Ссылка собирается без живого сервера и без nvidia-smi."""
     monkeypatch.setattr(support, "gpu_line", lambda: "RTX 3090, свободно 21000 из 24576 MiB")
-    monkeypatch.setattr(support, "ollama_version", lambda url: "0.40.0")
+    monkeypatch.setattr(support, "llama_version", lambda binary="": "b12974 (72a780e6)")
 
 
 def _error_job(monkeypatch) -> object:
@@ -29,8 +29,8 @@ def _error_job(monkeypatch) -> object:
             "translate", SimpleNamespace(id="book", path="D:/in/book.epub", title="Book")
         )
     job.status = "error"
-    job.error = "Ollama недоступна\nпроверьте модель"
-    job.meta = {"model": "gemma4:31b", "chapters": 2, "think": False, "build_memory": False}
+    job.error = "llama-server не поднялся\nпроверьте VRAM"
+    job.meta = {"model": "gemma4-31b", "chapters": 2, "think": False, "build_memory": False}
     job.emit("чанк 3 не отвечал")
     return job
 
@@ -47,12 +47,12 @@ def test_issue_endpoint_builds_the_report_from_the_snapshot(monkeypatch):
     query = urllib.parse.parse_qs(urllib.parse.urlparse(result["url"]).query)
     body = query["body"][0]
     assert (
-        'translator translate "Book" --model gemma4:31b --limit-chapters 2 --no-think --no-memory'
+        'translator translate "Book" --model gemma4-31b --limit-chapters 2 --no-think --no-memory'
         in body
     )
-    assert "Ollama недоступна" in body and "чанк 3 не отвечал" in body
+    assert "llama-server не поднялся" in body and "чанк 3 не отвечал" in body
     assert "| Видеокарта | RTX 3090, свободно 21000 из 24576 MiB |" in body
-    assert query["title"] == ["Ollama недоступна"]
+    assert query["title"] == ["llama-server не поднялся"]
 
 
 def test_issue_endpoint_opens_the_browser_only_when_allowed(monkeypatch):
@@ -89,13 +89,13 @@ def test_issue_command_mirrors_the_buttons_settings():
     assert server._issue_command({"kind": "audit"}, {}, "Book.epub") == 'translator audit "Book.epub"'
     meta = {
         "target_lang": "ru",
-        "model": "gemma4:31b",
+        "model": "gemma4-31b",
         "chapters": 3,
         "think": False,
         "build_memory": False,
     }
     assert server._issue_command({"kind": "translate"}, meta, "Book.epub") == (
-        'translator translate "Book.epub" --to ru --model gemma4:31b --limit-chapters 3 '
+        'translator translate "Book.epub" --to ru --model gemma4-31b --limit-chapters 3 '
         "--no-think --no-memory"
     )
 
@@ -131,7 +131,7 @@ REPORT = {
 def _quality(monkeypatch, keys=None, report=REPORT, run=None, memory=None):
     entry = BookEntry(
         id="book", path="D:/books/Deep Work.epub", title="Deep Work", author="",
-        size=1, target_lang="ru", run=run if run is not None else {"model": "gemma4:31b"},
+        size=1, target_lang="ru", run=run if run is not None else {"model": "gemma4-31b"},
         memory=memory,
     )
     monkeypatch.setattr(server.library, "resolve", lambda book_id: entry)
@@ -150,7 +150,7 @@ def test_quality_issue_lists_findings_without_book_text(monkeypatch):
     query = _query(result["url"])
     assert query["template"] == ["translation-quality.yml"]
     assert query["labels"] == ["translation-quality"]
-    assert query["model"] == ["gemma4:31b"]
+    assert query["model"] == ["gemma4-31b"]
     assert "гл. 8, абзац 7 · числа: пропали числа: 1945" in query["audit"][0]
     assert "длина ×1, числа ×2" in query["stage"][0]
     assert "главы 8, 13" in query["stage"][0]

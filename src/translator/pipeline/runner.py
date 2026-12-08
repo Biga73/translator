@@ -11,7 +11,7 @@ from ..documents.epub import Chapter
 from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
-from ..llm.client import ChatResult, OllamaClient, OllamaError
+from ..llm.client import ChatResult, LlamaClient, LlamaError
 from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
@@ -70,7 +70,7 @@ def _add_issue(
 def translate_chapters(
     chapters: list[Chapter],
     cfg: Config,
-    client: OllamaClient | None = None,
+    client: LlamaClient | None = None,
     tm: TranslationMemory | None = None,
     glossary: Glossary | None = None,
     memory: BookMemory | None = None,
@@ -123,7 +123,7 @@ def translate_chapters(
 
     workers = max(1, cfg.parallel)
 
-    def ask_chunk(indices: list[int]) -> tuple[str, str, ChatResult | OllamaError]:
+    def ask_chunk(indices: list[int]) -> tuple[str, str, ChatResult | LlamaError]:
         """Только запрос к модели: SQLite и статистика живут в главной нити."""
         marked = format_chunk(indices, segments)
         plain = strip_tokens(marked)
@@ -139,17 +139,17 @@ def translate_chapters(
             return marked, context, client.chat(
                 system, prompts.chunk_user_prompt(marked, cfg.target_lang, context)
             )
-        except OllamaError as exc:
+        except LlamaError as exc:
             return marked, context, exc
 
     # Разбор ответа и запись в TM остаются в главной нити: sqlite3-соединение
     # создано без check_same_thread=False, а `targets[index]` позволяет принимать
     # ответы в любом порядке. Fallback по одному сегменту тоже отсюда — он редкий.
     def apply_chunk(
-        indices: list[int], context: str, outcome: ChatResult | OllamaError, started: float
+        indices: list[int], context: str, outcome: ChatResult | LlamaError, started: float
     ) -> None:
         parsed: list[str] | None = None
-        if isinstance(outcome, OllamaError):
+        if isinstance(outcome, LlamaError):
             first = segments[indices[0]]
             _add_issue(
                 stats,
@@ -177,7 +177,7 @@ def translate_chapters(
                     stats.prompt_tokens += single.prompt_tokens
                     stats.eval_tokens += single.eval_tokens
                     parsed.append(single.text.strip())
-                except OllamaError as exc:
+                except LlamaError as exc:
                     parsed.append(segment.text)
                     fallback_failed.add(index)
                     stats.failed += 1
@@ -226,8 +226,8 @@ def translate_chapters(
 
     # Чанки книги независимы: контекст для промпта собирается по самому чанку,
     # а перевод ложится по индексу сегмента. Поэтому порядок ответов не важен,
-    # и несколько запросов можно держать в полёте — Ollama читает веса модели
-    # один раз на шаг для всех слотов, откуда и рост суммарной скорости.
+    # и несколько запросов можно держать в полёте — llama-server читает веса модели
+    # один раз на шаг для всех слотов (-parallel), откуда и рост суммарной скорости.
     inflight: list[Future] = []
     origins: dict[Future, tuple[list[int], float]] = {}
     completed = 0

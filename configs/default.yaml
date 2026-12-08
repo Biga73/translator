@@ -1,17 +1,46 @@
 # Параметры по умолчанию. CLI-флаги переопределяют эти значения.
-ollama_url: http://127.0.0.1:11434
-model: translategemma:27b
+# Движок — llama.cpp: проект сам поднимает llama-server и останавливает его.
+llama_bin: F:/llama/bin/llama-server.exe
+llama_port: 8081
+model: translategemma-27b
 # Классификация кандидатов в глоссарий: переводческая модель для этого слабее.
-glossary_model: gemma4:31b
-# 4096 хватает с запасом (чанк ~2100 знаков ≈ 620 токенов + память/глоссарий), а при
-# трёх параллельных слотах меньше 8192 обязана влезать KV-память: 3×8192 на 3090 не помещается.
-num_ctx: 4096
+glossary_model: gemma4-31b
+
+# Реестр профилей: имя → GGUF и режим сервинга. Имя попадает в --alias, поэтому
+# его же передают как model в запросах. Файлы вне репозитория, пути машинные.
+models:
+  translategemma-27b:
+    file: F:/llama/models/translategemma-27b/translategemma-27b-it-Q4_K_M.gguf
+    # Родной шаблон TranslateGemma требует коды языков и не оставляет места для правил
+    # про маркеры, поэтому подставляем jinja-перенос шаблона из Ollama Modelfile.
+    template: configs/templates/translategemma.jinja
+    # Черновик для спекуляции — тот же TranslateGemma младшего размера: у Gemma-3-1b
+    # вокаб 262144 против 262208 у цели, и сервер такую пару отвергает.
+    draft: F:/llama/models/translategemma-4b/translategemma-4b-it.Q3_K_M.gguf
+    # ctx — контекст на слот, сервер получает ctx × parallel. 4096 хватает с запасом
+    # (чанк ~2100 знаков ≈ 620 токенов + память/глоссарий). Три слота по 8192 на 3090
+    # не помещаются: KV-память вытесняет слои на CPU.
+    ctx: 4096
+    parallel: 3
+  gemma4-31b:
+    file: F:/llama/models/gemma-4-31b/google_gemma-4-31B-it-Q4_K_M.gguf
+    ctx: 8192
+    # 18.6 ГБ весов: второй модели рядом места нет, слот один.
+    parallel: 1
+    # Инвариант 9: рассуждения множат ответ впятеро (665 токенов против 127) и время
+    # вчетверо. Клиент берёт значение, когда флаг `--no-think` не передан.
+    think: false
+  translategemma-4b:
+    file: F:/llama/models/translategemma-4b/translategemma-4b-it.Q4_K_M.gguf
+    template: configs/templates/translategemma.jinja
+    ctx: 4096
+    parallel: 3
+
 temperature: 0.2
 max_chars: 3000
 max_blocks: 24
-# Сколько чанков держать в полёте. Работает только если в Ollama выставлен
-# OLLAMA_NUM_PARALLEL >= parallel (см. scripts\ollama-parallel.cmd); при параллельности 1
-# запросы в Ollama просто ждут освобождения слота.
+# Сколько чанков держать в полёте. Сервер поднимается с -parallel >= parallel,
+# иначе запросы просто ждут освобождения слота.
 parallel: 3
 timeout: 900
 source_lang: en

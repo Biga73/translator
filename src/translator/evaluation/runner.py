@@ -7,7 +7,7 @@ from datetime import datetime
 from ..config import Config
 from ..documents.epub import EpubDocument
 from ..documents.inline import strip_tokens
-from ..llm.client import OllamaClient
+from ..llm.client import LlamaClient
 from ..pipeline.runner import translate_chapters
 from . import metrics
 from .corpus import TestCase
@@ -67,7 +67,7 @@ class EvalReport:
     seconds: float
 
 
-def evaluate_case(case: TestCase, cfg: Config, client: OllamaClient, progress=print) -> TestResult:
+def evaluate_case(case: TestCase, cfg: Config, client: LlamaClient, progress=print) -> TestResult:
     document = EpubDocument(case.en_epub)
     stats, chapter_targets = translate_chapters(
         document.chapters, cfg, client=client, tm=None, glossary=None, progress=progress
@@ -145,7 +145,7 @@ def _pair_chrf(hypothesis: str, reference: str) -> float:
     return chrf.score()
 
 
-def run_eval(cases: list[TestCase], cfg: Config, client: OllamaClient, progress=print) -> EvalReport:
+def run_eval(cases: list[TestCase], cfg: Config, client: LlamaClient, progress=print) -> EvalReport:
     tests: list[TestResult] = []
     for case in cases:
         progress(f"{case.id} {case.work}: {len(case.en_blocks)} блоков, {len(case.groups)} групп")

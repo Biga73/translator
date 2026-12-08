@@ -53,16 +53,16 @@ body:
     id: model
     attributes:
       label: Модель и её параметры
-      description: Имя из configs\default.yaml, плюс num_ctx и parallel, если менял
-      placeholder: translategemma:27b, num_ctx 4096, parallel 3
+      description: Профиль из configs\default.yaml, плюс ctx и parallel, если менял
+      placeholder: translategemma-27b, ctx 4096, parallel 3
     validations:
       required: true
   - type: input
-    id: ollama
+    id: llama
     attributes:
-      label: Версия Ollama
-      description: ollama --version
-      placeholder: "0.13.x"
+      label: Версия llama.cpp
+      description: llama-server --version (сборка и коммит)
+      placeholder: "b12974 (72a780e6a)"
   - type: input
     id: gpu
     attributes:

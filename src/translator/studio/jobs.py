@@ -22,10 +22,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import Config, PROJECT_ROOT, load_config, resolve_path
+from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec
 from ..documents.loader import load_document, output_suffix
 from ..glossary.loader import default_glossary_path, load_glossary
-from ..llm.client import OllamaClient, OllamaError
+from ..llm.client import LlamaClient, connect
+from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
 from ..memory.analyzer import default_memory_path, file_sha256
 from ..memory.book import load_memory
@@ -260,7 +261,7 @@ class JobManager:
             job.status = "error"
             job.error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
             job.emit(f"Ошибка: {exc}")
-            if not isinstance(exc, (RuntimeError, ValueError, FileNotFoundError, OllamaError)):
+            if not isinstance(exc, (RuntimeError, ValueError, FileNotFoundError, LlamaError)):
                 job.emit(traceback.format_exc())
         finally:
             job.finished = time.time()
@@ -361,6 +362,88 @@ def planned_seconds(entry: BookEntry) -> int | None:
     if segments and blocks and segments != blocks:
         seconds = seconds * blocks / segments
     return round(seconds)
+
+
+def llama_log_path() -> str:
+    """Журнал процесса llama-server — рядом с прочими логами прогона."""
+    return str(resolve_path("data/reports/llama-server.log"))
+
+
+def llama_manager() -> ServerManager:
+    """Менеджер сервера: один процесс и один порт на всю студию.
+
+    `get_manager` — синглтон на процесс, поэтому переключение моделей
+    последовательное: под другой профиль сервер перезапускается, а не встает
+    рядом, — две 24-гигабайтные модели в VRAM не помещаются.
+    """
+    return get_manager(log_path=llama_log_path())
+
+
+def server_status() -> dict[str, Any]:
+    """Что студия знает о своём сервере. Ничего не запускает и никуда не пишет."""
+    return llama_manager().status()
+
+
+def check_model_profile(cfg: Config, model: str) -> Path:
+    """Есть ли профиль и GGUF на диске — проверка файловой системы, без HTTP.
+
+    Список моделей теперь живёт в конфиге, а не в реестре загрузок, поэтому
+    «модель доступна» означает «профиль перечислен, файл найден». Сам сервер для
+    этого не нужен: его поднимет задача.
+    """
+    profile = model_profile(cfg, model)
+    file_value = str(profile.get("file") or "")
+    if not file_value:
+        raise ValueError(
+            f"В профиле «{model}» не указан GGUF: добавьте models.{model}.file в configs/default.yaml"
+        )
+    path = resolve_path(file_value)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Не найден файл модели: {path}. Скачайте GGUF и проверьте профиль models.{model}."
+        )
+    return path
+
+
+def start_client(job: Job, cfg: Config, model: str, *, think: bool | None) -> LlamaClient:
+    """Поднять llama-server под профиль и вернуть клиента.
+
+    Живой сервер с тем же профилем переиспользуется; под другую модель процесс
+    перезапускается — две такие модели в VRAM не помещаются. На холодный старт
+    менеджер ждёт до 10 минут, поэтому в журнал пишем отдельную строку заранее:
+    иначе кажется, что задача зависла.
+    """
+    status = server_status()
+    if status.get("running"):
+        job.emit(f"llama-server уже работает: модель «{status.get('alias') or model}»")
+    else:
+        job.emit(f"Запускаю llama-server под модель «{model}»: GGUF грузится с диска")
+    spec = server_spec(cfg, model)
+    # Чанков в полёте — ровно столько, сколько слотов у сервера (инвариант 16):
+    # лишние клиенты просто ждали бы освобождения слота, а меньше слотов, чем нитей,
+    # быть не может вовсе. Значение берёт профиль модели, как и в CLI.
+    cfg.parallel = max(1, int(spec.parallel or 1))
+    return connect(
+        spec,
+        llama_manager(),
+        temperature=cfg.temperature,
+        timeout=cfg.timeout,
+        think=think,
+    )
+
+
+def release_server(job: Job, cfg: Config) -> None:
+    """Освободить порт перед дочерним процессом `translator`.
+
+    Правка и глоссарий идут отдельным процессом, и он поднимает СВОЙ
+    llama-server: два процесса на одном порту — это ошибка, а не второй слот.
+    """
+    if not server_status().get("running"):
+        return
+    llama_manager().stop()
+    job.emit(
+        f"Сервер остановлен: освобождаю порт {cfg.llama_port} — его поднимет дочерняя задача"
+    )
 
 
 def _last_jsonl(path: Path) -> dict[str, Any]:
@@ -535,6 +618,8 @@ def _run_cli(job: Job, args: list[str]) -> int:
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    # Дочерний `translator` сам поднимает llama-server, и порт у него один.
+    release_server(job, load_config())
     src = str(PROJECT_ROOT / "src")
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -611,24 +696,10 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
             f"{len(glossary.keep)} имён"
         )
 
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=cfg.model,
-        num_ctx=cfg.num_ctx,
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
-        think=think,
-    )
-    try:
-        available = client.list_models()
-    except OllamaError as exc:
-        tm.close()
-        raise RuntimeError(str(exc)) from exc
-    if cfg.model not in available and f"{cfg.model}:latest" not in available:
-        tm.close()
-        raise RuntimeError(
-            f"Модель «{cfg.model}» не найдена в Ollama. Скачайте её: ollama pull {cfg.model}"
-        )
+    # Модель проверяем по реестру конфига и по диску: сервер для этого не нужен,
+    # а ночной прогон не должен спотыкаться через полчаса о недочитанный GGUF.
+    gguf = check_model_profile(cfg, model)
+    job.emit(f"Модель: {model} — GGUF {gguf.name}")
 
     # Память строится до перевода: иначе первые главы идут без единых имён,
     # и их потом приходится переводить заново. Сбой этапа не останавливает
@@ -651,6 +722,18 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
                 f"Память книги: персонажей {len(memory.characters)}, "
                 f"терминов {len(memory.terms)}"
             )
+
+    try:
+        client = start_client(job, cfg, model, think=think)
+    except LlamaError:
+        # Сообщение уже по-русски и без стектрейса: пусть уходит в журнал задачи.
+        tm.close()
+        raise
+    if job.cancel.is_set():
+        tm.close()
+        job.result = {"cancelled": True, "stage": "translate"}
+        job.emit("Остановлено до обращения к модели")
+        return
 
     issue_log = IssueLog(issues_log_path(entry.path), document.chapters, progress=job.emit)
     started = now_iso()
@@ -957,18 +1040,29 @@ def _memory_stage(
         job.emit("Память книги уже собрана — этап памяти пропущен")
         return True
     job.emit(f"Этап 1 из 2: память книги ({reason})")
-    job.update(stage="memory", done=0, total=0, eta=None)
+    analyst = str(options.get("memory_model") or cfg.glossary_model or cfg.model)
+    problem: str | None = None
     try:
-        _build_book_memory(
-            job,
-            entry,
-            {
-                "model": options.get("memory_model") or cfg.glossary_model,
-                "fresh": bool(options.get("memory_fresh")),
-            },
-        )
-    except Exception as exc:  # noqa: BLE001 - перевод важнее памяти
-        job.emit(f"Внимание: память не собрана: {exc}")
+        check_model_profile(cfg, analyst)
+    except (ValueError, FileNotFoundError) as exc:
+        # Память — этап вспомогательный: запускать ради неё дочерний процесс,
+        # который обязан упасть, незачем. Перевод выйдет без памяти.
+        problem = str(exc)
+    if problem is None:
+        job.update(stage="memory", done=0, total=0, eta=None)
+        try:
+            _build_book_memory(
+                job,
+                entry,
+                {
+                    "model": analyst,
+                    "fresh": bool(options.get("memory_fresh")),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - перевод важнее памяти
+            problem = str(exc)
+    if problem:
+        job.emit(f"Внимание: память не собрана: {problem}")
         job.emit("Продолжаю перевод без неё — имена могут расходиться между главами")
     if job.cancel.is_set():
         job.emit("Остановлено на этапе памяти: перевод не начинался")

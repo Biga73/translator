@@ -258,10 +258,21 @@ def test_memory_reason_explains_the_stage():
     assert jobs.memory_reason(changed, exists=True, options={}) == "исходник книги изменился"
 
 
+def _existing(path: str) -> str:
+    """GGUF для проверки профиля: студия сверяет файл, а не качает веса."""
+    return path
+
+
 class _FakeConfig:
-    model = "translategemma:27b"
-    glossary_model = "gemma4:31b"
-    ollama_url = "http://127.0.0.1:11434"
+    model = "translategemma-27b"
+    glossary_model = "gemma4-31b"
+    llama_url = "http://127.0.0.1:8081"
+    llama_bin = _existing(__file__)
+    # check_model_profile сверяет files в models — реальных весов в тесте нет.
+    models = {
+        "translategemma-27b": {"file": _existing(__file__), "ctx": 4096, "parallel": 3},
+        "gemma4-31b": {"file": _existing(__file__), "ctx": 8192, "parallel": 1},
+    }
     num_ctx = 8192
     temperature = 0.1
     timeout = 600
@@ -275,13 +286,13 @@ def test_memory_stage_failure_does_not_stop_the_translate(tmp_path, monkeypatch)
 
     def build(job, entry, options):
         calls.append(options)
-        raise RuntimeError("Ollama недоступна")
+        raise RuntimeError("Сервер не отвечает")
 
     monkeypatch.setattr(jobs, "_build_book_memory", build)
     job = jobs.Job(id="j1", kind="translate", book_id="book", book_title="Book")
 
     assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml")
-    assert calls == [{"model": "gemma4:31b", "fresh": False}]
+    assert calls == [{"model": "gemma4-31b", "fresh": False}]
     text = _log(job)
     assert "память не собрана" in text
     assert "Продолжаю перевод без неё" in text

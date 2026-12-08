@@ -7,13 +7,11 @@
 
 from __future__ import annotations
 
-import json
 import platform
 import re
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 import webbrowser
 from importlib import metadata
 from pathlib import Path
@@ -58,13 +56,53 @@ def gpu_line() -> str:
     return f"{parts[0]}, свободно {parts[2]} из {parts[1]} MiB"
 
 
-def ollama_version(ollama_url: str) -> str:
+def _parse_version(text: str) -> str:
+    """Из вывода `llama-server --version` берём номер сборки и коммит.
+
+    Строка выглядит так: `version: 1.1.0-dev (build 12974, commit 72a780e6a)`.
+    Проект фиксирует сборку llama.cpp, а не семвер обёртки, поэтому «build 12974»
+    важнее, чем «1.1.0-dev»; коммит позволяет опознать тот же бинарник. Сборкой
+    считаем целое число (иногда его пишут без слова build), семвер остаётся как есть.
+    """
+    for line in (text or "").splitlines():
+        if "version" not in line.lower():
+            continue
+        build = (
+            re.search(r"\bbuild[ _-]?(\d{3,})", line, re.IGNORECASE)
+            or re.search(r"\bb(\d{3,})\b", line)
+            or re.search(r":\s*(\d{3,})\b", line)
+        )
+        if build:
+            number = f"b{build.group(1)}"
+        else:
+            numbers = re.findall(r"\d+(?:\.\d+)+", line)
+            number = numbers[0] if numbers else ""
+        commit = re.search(r"\b([0-9a-f]{7,40})\b", line)
+        return f"{number}{f' ({commit.group(1)[:8]})' if commit else ''}" if number else ""
+    return ""
+
+
+def llama_version(binary: str = "") -> str:
+    """Версия llama.cpp у бинарника сервера.
+
+    Живой сервер не спрашиваем: отчёт обязан собираться офлайн и при занятом GPU,
+    а `--version` печатает строку и выходит, не поднимая модель.
+    """
+    path = Path(binary) if binary else None
+    if path is None or not path.is_file():
+        return "не определён (бинарник не найден)"
     try:
-        request = urllib.request.Request(ollama_url.rstrip("/") + "/api/version")
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return str(json.load(response).get("version") or "не определена")
-    except Exception:  # noqa: BLE001 - отчёт не должен падать из-за недоступной службы
-        return "не отвечает"
+        result = subprocess.run(
+            [str(path), "--version"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=6,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "не определён"
+    return _parse_version(f"{result.stdout or ''}\n{result.stderr or ''}") or "не определён"
 
 
 def windows_build() -> int:
@@ -90,20 +128,29 @@ def os_line() -> str:
     return f"{name} (сборка {build})" if build else name
 
 
-def environment(cfg=None, *, model: str = "", ollama: str = "") -> dict[str, str]:
+def environment(cfg=None, *, model: str = "", url: str = "") -> dict[str, str]:
     """Окружение одной строкой на поле. cfg — объект Config или None."""
-    ollama_url = ollama or getattr(cfg, "ollama_url", "") or "http://127.0.0.1:11434"
+    server_url = url or getattr(cfg, "llama_url", "") or "http://127.0.0.1:8081"
     used_model = model or getattr(cfg, "model", "") or "не указана"
-    ctx = getattr(cfg, "num_ctx", None)
-    parallel = getattr(cfg, "parallel", None)
-    extra = [f"num_ctx {ctx}" if ctx else "", f"parallel {parallel}" if parallel else ""]
+    binary = str(getattr(cfg, "llama_bin", "") or "")
+    models = getattr(cfg, "models", None)
+    profile = models.get(used_model) if isinstance(models, dict) else None
+    profile = profile if isinstance(profile, dict) else {}
+    # ctx и parallel берём из профиля: именно с ними сервер поднимется под эту модель.
+    ctx = profile.get("ctx") or getattr(cfg, "num_ctx", None)
+    parallel = profile.get("parallel") or getattr(cfg, "parallel", None)
+    extra = [f"ctx {ctx}" if ctx else "", f"parallel {parallel}" if parallel else ""]
+    if profile.get("file"):
+        extra.append(Path(str(profile["file"])).name)
     model_line = ", ".join(part for part in extra if part)
     return {
         "translator": package_version(),
         "Python": f"{platform.python_version()} ({platform.architecture()[0]})",
         "ОС": os_line(),
         "Модель": f"{used_model}{f' ({model_line})' if model_line else ''}",
-        "Ollama": f"{ollama_version(ollama_url)} на {ollama_url}",
+        # Инвариант 17: из пути к бинарнику в отчёт попадает только имя файла.
+        "llama.cpp": f"{llama_version(binary)} на {server_url}",
+        "Бинарник": Path(binary).name if binary else "llama_bin не задан",
         "Видеокарта": gpu_line(),
     }
 

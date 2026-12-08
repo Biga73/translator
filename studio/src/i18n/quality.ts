@@ -51,6 +51,10 @@ export const quality = makePack(
     pickFindingsHint: 'Отметьте замечания слева — правка идёт по блокам',
     fixModelHint: 'По умолчанию — та, что переводила книгу',
     modelAsConfig: 'как при переводе / из конфига',
+    noGguf: 'нет GGUF',
+    modelUnavailable: (p: Params) =>
+      `Модель «${p.name}» недоступна: нет профиля или файла GGUF — правка не запустится.`,
+    binMissing: 'Не найден llama-server: укажите llama_bin в configs/default.yaml.',
     thinkLabel: 'Размышления',
     thinkAuto: 'как настроено',
     thinkOn: 'включены',
@@ -129,6 +133,10 @@ export const quality = makePack(
     pickFindingsHint: 'Tick findings on the left — repairs work per block',
     fixModelHint: 'Defaults to the model that translated the book',
     modelAsConfig: 'as in translation / from config',
+    noGguf: 'no GGUF',
+    modelUnavailable: (p: Params) =>
+      `The model "${p.name}" is unavailable: no profile or no GGUF file, so the repair cannot start.`,
+    binMissing: 'llama-server is not found: set llama_bin in configs/default.yaml.',
     thinkLabel: 'Reasoning',
     thinkAuto: 'as configured',
     thinkOn: 'on',

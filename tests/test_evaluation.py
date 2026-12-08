@@ -123,7 +123,7 @@ def test_run_eval_builds_report(testbooks, tmp_path):
     cases = load_testbooks(testbooks)
     report = run_eval(cases, make_config(tmp_path), MappingClient())
 
-    assert report.model == "translategemma:27b"
+    assert report.model == "translategemma-27b"
     assert len(report.tests) == 1
     assert 0 < report.chrf < 100
     assert "chrF" in format_report(report)

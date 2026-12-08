@@ -13,12 +13,13 @@ from pathlib import Path
 import yaml
 from ebooklib.exceptions import EpubException
 
-from .config import PROJECT_ROOT, Config, load_config, resolve_path
+from .config import DEFAULT_CONFIG, PROJECT_ROOT, Config, load_config, model_profile, resolve_path, server_spec
 from .documents.loader import load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
 from .glossary.loader import default_glossary_path, load_glossary
-from .llm.client import OllamaClient, OllamaError
+from .llm.client import LlamaClient, LlamaError, connect
+from .llm.server import get_manager
 from .llm.prompts import ensure_lang
 from .memory.analyzer import (
     MATERIAL_BUDGET,
@@ -49,11 +50,16 @@ from .quality.runlog import (
 from . import support
 from .tm.store import TranslationMemory
 
+# Ориентир для предупреждения в `check`: произведение ctx × слотов, которое llama.cpp
+# просит у GPU. На RTX 3090 24 ГБ больше 16k токенов контекста — KV-память начинает
+# вытеснять слои на CPU.
+VRAM_CTX_LIMIT = 16384
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="translator",
-        description="Локальный переводчик книг (EPUB/DOCX) на Ollama",
+        description="Локальный переводчик книг (EPUB/DOCX) на llama.cpp",
     )
     parser.add_argument("--config", help="путь к YAML-конфигу (по умолчанию configs/default.yaml)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -63,7 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
     translate.add_argument("--out", help="путь к результату")
     translate.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
     translate.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
-    translate.add_argument("--model", help="модель Ollama")
+    translate.add_argument("--model", help="профиль модели из configs/default.yaml (models.*)")
     translate.add_argument("--db", help="путь к SQLite-памяти переводов")
     translate.add_argument("--glossary", help="путь к YAML-глоссарию")
     translate.add_argument("--memory", help="путь к YAML-памяти книги (по умолчанию data/memory)")
@@ -75,7 +81,14 @@ def _build_parser() -> argparse.ArgumentParser:
     translate.add_argument(
         "--parallel",
         type=int,
-        help="сколько чанков переводить одновременно (нужен OLLAMA_NUM_PARALLEL в Ollama)",
+        help="сколько чанков переводить одновременно (по умолчанию — профиль модели)",
+    )
+    translate.add_argument(
+        "--ctx",
+        dest="num_ctx",
+        metavar="CTX",
+        type=int,
+        help="контекст на слот (по умолчанию — профиль модели)",
     )
     translate.add_argument("--limit-chapters", type=int, help="перевести только первые N глав")
     translate.add_argument("--dry-run", action="store_true", help="только извлечь и посчитать, без LLM")
@@ -92,7 +105,7 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate = sub.add_parser("eval", help="оценить перевод на эталонных текстах")
     evaluate.add_argument("--testbooks", help="каталог с manifest.json и Txx_*.txt")
     evaluate.add_argument("--tests", help="ID тестов через запятую, например T01,T03")
-    evaluate.add_argument("--model", help="модель Ollama")
+    evaluate.add_argument("--model", help="профиль модели из configs/default.yaml (models.*)")
     evaluate.add_argument("--out", help="каталог для отчётов (по умолчанию data/eval)")
     evaluate.add_argument("--max-chars", type=int, help="максимум символов в чанке")
     evaluate.add_argument("--max-blocks", type=int, help="максимум блоков в чанке")
@@ -108,7 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
     memory.add_argument("--out", help="куда сохранить YAML (по умолчанию data/memory/<имя>.yaml)")
     memory.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
     memory.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
-    memory.add_argument("--model", help="модель Ollama")
+    memory.add_argument("--model", help="профиль модели из configs/default.yaml (models.*)")
     memory.add_argument("--limit-chapters", type=int, help="анализировать только первые N глав")
     memory.add_argument("--budget", type=int, help="символов выжимки на всю книгу")
     memory.add_argument("--dry-run", action="store_true", help="показать выжимку без LLM")
@@ -147,7 +160,8 @@ def _build_parser() -> argparse.ArgumentParser:
     glossary.add_argument("--from", dest="source_lang", help="язык источника: en, ru, uk")
     glossary.add_argument("--to", dest="target_lang", help="язык перевода: en, ru, uk")
     glossary.add_argument(
-        "--model", help="модель классификации (по умолчанию glossary_model из конфига)"
+        "--model",
+        help="профиль классификации (по умолчанию glossary_model из конфига)",
     )
     glossary.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="кандидатов в запросе (40)")
     glossary.add_argument("--min-count", type=int, default=2, help="минимальная частота имён (2)")
@@ -196,13 +210,25 @@ def _build_parser() -> argparse.ArgumentParser:
     fix.add_argument(
         "--kinds", help="виды замечаний через запятую, например «числа,длина»"
     )
-    fix.add_argument("--model", help="модель Ollama (по умолчанию из журнала прогона)")
+    fix.add_argument("--model", help="профиль модели (по умолчанию из журнала прогона)")
     fix.add_argument("--db", help="путь к SQLite-памяти переводов")
     fix.add_argument(
         "--memory", help="YAML памяти книги (по умолчанию из журнала прогона)"
     )
     fix.add_argument("--glossary", help="путь к YAML-глоссарию")
     fix.add_argument("--chapters", type=int, help="чинить только первые N глав")
+    fix.add_argument(
+        "--parallel",
+        type=int,
+        help="сколько чанков переводить одновременно (по умолчанию — профиль модели)",
+    )
+    fix.add_argument(
+        "--ctx",
+        dest="num_ctx",
+        metavar="CTX",
+        type=int,
+        help="контекст на слот (по умолчанию — профиль модели)",
+    )
     fix.add_argument(
         "--max-examples", type=int, default=15, help="сколько замечаний показать (15)"
     )
@@ -212,8 +238,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     fix.add_argument("--think", action="store_true", help="включить рассуждения модели")
 
-    sub.add_parser("check", help="проверить Ollama и модель")
-    sub.add_parser("models", help="список локальных моделей")
+    sub.add_parser("check", help="проверить конфиг, файлы моделей и порт сервера")
+    sub.add_parser("models", help="список профилей моделей и кто из них на ходу")
 
     report = sub.add_parser(
         "report",
@@ -240,6 +266,41 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
     if cfg.source_lang == cfg.target_lang:
         raise ValueError("Язык источника и перевода совпадают")
     return cfg
+
+
+def _llm_client(
+    cfg: Config,
+    model: str | None = None,
+    *,
+    num_ctx: int | None = None,
+    parallel: int | None = None,
+    think: bool | None = None,
+) -> LlamaClient:
+    """Поднять llama-server под профиль модели и вернуть клиента.
+
+    Живой сервер с тем же профилем переиспользуется; под другую модель процесс
+    перезапускается — две такие модели в VRAM не помещаются.
+
+    Сервер строит `server_spec`: явный аргумент командной строки важнее профиля,
+    профиль важнее общих `num_ctx`/`parallel`. Раннер читает число чанков в полёте
+    из `cfg.parallel`, поэтому пишем результат обратно — иначе нити слали бы три
+    запроса в один слот (инвариант 16).
+    """
+    spec = server_spec(cfg, model or cfg.model, num_ctx=num_ctx, parallel=parallel)
+    cfg.parallel = max(1, int(spec.parallel or 1))
+    if think is None:
+        # Инвариант 9: gemma4-31b рассуждает, и без выключенного think ответ дороже
+        # впятеро. Флаг командной строки остаётся важнее профиля.
+        think = model_profile(cfg, model or cfg.model).get("think")
+    print(f"Сервер: {spec.alias} — слотов {spec.parallel}, ctx на слот {spec.ctx}")
+    manager = get_manager(log_path=str(resolve_path("data/reports/llama-server.log")))
+    return connect(
+        spec,
+        manager,
+        temperature=cfg.temperature,
+        timeout=cfg.timeout,
+        think=think,
+    )
 
 
 def _resolve_glossary_path(
@@ -345,6 +406,12 @@ def _auto_fix_after_translate(
         "--model",
         cfg.model,
     ]
+    # Явный флаг перевода обязан дойти и до правки: иначе автоисправление подняло бы
+    # сервер по профилю, а не по тем слотам и контексту, на которых шёл перевод.
+    if args.parallel:
+        argv += ["--parallel", str(args.parallel)]
+    if args.num_ctx:
+        argv += ["--ctx", str(args.num_ctx)]
     if args.limit_chapters:
         argv += ["--chapters", str(args.limit_chapters)]
     if args.config:
@@ -439,20 +506,19 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         return 0
 
     think = False if args.no_think else None
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=cfg.model,
-        num_ctx=cfg.num_ctx,
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
-        think=think,
-    )
-    if not client.has_model():
-        print(
-            f"Ошибка: модель '{cfg.model}' не найдена в Ollama. "
-            f"Скачайте её: ollama pull {cfg.model}",
-            file=sys.stderr,
+    try:
+        # ctx и слоты задаёт профиль выбранной модели; флаги перебивают его,
+        # а молчание — нет (см. _llm_client).
+        client = _llm_client(
+            cfg,
+            cfg.model,
+            num_ctx=args.num_ctx,
+            parallel=args.parallel,
+            think=think,
         )
+    except LlamaError as exc:
+        # Ловим ради закрытия TM: main() печатает это же сообщение одной строкой.
+        print(f"Ошибка: {exc}", file=sys.stderr)
         if tm:
             tm.close()
         return 1
@@ -509,7 +575,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 def _cmd_eval(args: argparse.Namespace) -> int:
     cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
     # Оценка сравнивает качество, а не скорость: чанки идут по одному, чтобы замеры
-    # оставались сопоставимы с прежними отчётами, а `gemma4:31b` не делила VRAM на слоты.
+    # оставались сопоставимы с прежними отчётами, а `gemma4-31b` не делила VRAM на слоты.
     cfg.parallel = 1
     directory = Path(args.testbooks) if args.testbooks else PROJECT_ROOT / "testbooks"
     only = [item.strip().upper() for item in args.tests.split(",")] if args.tests else None
@@ -524,22 +590,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             )
         return 0
 
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=cfg.model,
-        num_ctx=cfg.num_ctx,
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
-        think=False if args.no_think else None,
-    )
-    if not client.has_model():
-        print(
-            f"Ошибка: модель '{cfg.model}' не найдена в Ollama. "
-            f"Скачайте её: ollama pull {cfg.model}",
-            file=sys.stderr,
-        )
-        return 1
-
+    # parallel передаём явно (cfg.parallel = 1 выше): замеры обязаны оставаться
+    # сопоставимыми с прежними отчётами, поэтому профиль не включает параллельность.
+    # Контекст же, наоборот, берём из профиля — он и есть потолок KV-памяти модели.
+    client = _llm_client(cfg, cfg.model, parallel=cfg.parallel, think=False if args.no_think else None)
     report = run_eval(cases, cfg, client)
     print()
     print(format_report(report))
@@ -579,21 +633,15 @@ def _cmd_memory(args: argparse.Namespace) -> int:
             print(f"… ещё {len(material) - 3000} символов")
         return 0
 
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=cfg.model,
+    # Выжимка книги — один запрос на весь материал: ctx берём с запасом, а слоты
+    # не плодим, иначе KV-память на 16k×3 вытеснит слои на CPU.
+    client = _llm_client(
+        cfg,
+        cfg.model,
         num_ctx=max(cfg.num_ctx, MEMORY_NUM_CTX),
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
+        parallel=1,
         think=False if args.no_think else None,
     )
-    if not client.has_model():
-        print(
-            f"Ошибка: модель '{cfg.model}' не найдена в Ollama. "
-            f"Скачайте её: ollama pull {cfg.model}",
-            file=sys.stderr,
-        )
-        return 1
 
     print(f"Анализ книги моделью {cfg.model}…")
     memory = analyze_book(
@@ -742,21 +790,15 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         return 0
 
     model = args.model or cfg.glossary_model or cfg.model
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=model,
+    # think остаётся именно False, а не None: рассуждения портят строгий JSON и
+    # вчетверо замедляют классификацию. Батчи идут по одному — слот не нужен.
+    client = _llm_client(
+        cfg,
+        model,
         num_ctx=max(cfg.num_ctx, GLOSSARY_NUM_CTX),
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
+        parallel=1,
         think=True if args.think else False,
     )
-    if not client.has_model():
-        print(
-            f"Ошибка: модель '{model}' не найдена в Ollama. "
-            f"Скачайте её: ollama pull {model}",
-            file=sys.stderr,
-        )
-        return 1
 
     output = (
         Path(args.out)
@@ -882,7 +924,9 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     cfg.target_lang = run.get("target_lang") or cfg.target_lang
     if args.model:
         cfg.model = args.model
-    elif run.get("model"):
+    elif run.get("model") and run["model"] in cfg.models:
+        # Журналы прежних прогонов хранят теги Ollama («translategemma:27b») — это данные
+        # из прошлого движка, профиля llama.cpp в реестре под таким именем нет.
         cfg.model = run["model"]
 
     think: bool | None = None
@@ -1019,20 +1063,18 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     if missing:
         print(f"Вне памяти переводов: {missing} сегментов — они будут переведены заново")
 
-    client = OllamaClient(
-        base_url=cfg.ollama_url,
-        model=cfg.model,
-        num_ctx=cfg.num_ctx,
-        temperature=cfg.temperature,
-        timeout=cfg.timeout,
-        think=think,
-    )
-    if not client.has_model():
-        print(
-            f"Ошибка: модель '{cfg.model}' не найдена в Ollama. "
-            f"Скачайте её: ollama pull {cfg.model}",
-            file=sys.stderr,
+    try:
+        # Модель правка берёт из журнала прогона — слоты и ctx обязаны прийти из
+        # профиля именно этой модели, а не из глобальных значений конфига.
+        client = _llm_client(
+            cfg,
+            cfg.model,
+            num_ctx=args.num_ctx,
+            parallel=args.parallel,
+            think=think,
         )
+    except LlamaError as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
         tm.close()
         return 1
 
@@ -1107,24 +1149,225 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def _human_size(path: Path) -> str:
+    """Размер по-человечески: гигабайтные GGUF в байтах не прочитать."""
+    try:
+        size = float(path.stat().st_size)
+    except OSError:
+        return "нет файла"
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if size < 1024 or unit == "ТБ":
+            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
+        size /= 1024
+    return ""
+
+
+def _profile_dict(cfg: Config, name: str) -> dict:
+    profile = cfg.models.get(name)
+    return profile if isinstance(profile, dict) else {}
+
+
+def _profile_value(profile: dict, key: str) -> Path | None:
+    """Ключ профиля (file/template/draft) как абсолютный путь; пустого значения нет."""
+    value = str(profile.get(key) or "").strip()
+    return resolve_path(value) if value else None
+
+
+def _profile_report(cfg: Config, name: str) -> tuple[str, list[str]]:
+    """Строка про профиль и проблемы вида «models.<имя>.<ключ> — что не так»."""
+    profile = cfg.models.get(name)
+    if not isinstance(profile, dict):
+        return (
+            f"{name} — вместо профиля {type(profile).__name__}",
+            [f"models.{name} — должен быть списком ключей (file, ctx, parallel)"],
+        )
+    problems: list[str] = []
+    bits: list[str] = []
+    gguf = _profile_value(profile, "file")
+    if gguf is None:
+        bits.append("GGUF не задан")
+        problems.append(f"models.{name}.file — не задан путь к GGUF")
+    elif gguf.is_file():
+        bits.append(f"{gguf.name} ({_human_size(gguf)})")
+    else:
+        bits.append("GGUF не найден")
+        problems.append(f"models.{name}.file — нет файла {gguf}")
+    for key, label in (("template", "шаблон"), ("draft", "draft")):
+        path = _profile_value(profile, key)
+        if path is None:
+            bits.append(f"{label}: нет")
+        elif path.is_file():
+            bits.append(f"{label} {_human_size(path)}")
+        else:
+            bits.append(f"{label} не найден")
+            problems.append(f"models.{name}.{key} — нет файла {path}")
+    try:
+        # Режимы сервинга читаем тем же кодом, которым их получает команда запуска
+        # llama-server: профиль важнее общих num_ctx/parallel (инвариант 16).
+        spec = server_spec(cfg, name)
+        bits.append(f"ctx {spec.ctx}×{spec.parallel}")
+    except (TypeError, ValueError):
+        bits.append("ctx/parallel не число")
+        problems.append(f"models.{name}.ctx/parallel — значения должны быть числами")
+    return f"{name} — " + ", ".join(bits), problems
+
+
+def _profile_roles(cfg: Config, name: str) -> list[str]:
+    """Чем служит профиль: модель перевода, классификатор глоссария."""
+    roles = []
+    if cfg.model == name:
+        roles.append("перевод")
+    if cfg.glossary_model == name:
+        roles.append("глоссарий")
+    return roles
+
+
+def _holds_profile(live: dict, name: str, gguf: Path | None) -> bool:
+    """Держит ли живой сервер этот профиль: сверяем алиас, а путь — на всякий случай."""
+    if live.get("state") == "down":
+        return False
+    if str(live.get("alias") or "") == name:
+        return True
+    loaded = str(live.get("file") or "")
+    return bool(loaded and gguf and os.path.normcase(str(gguf)) == os.path.normcase(loaded))
+
+
+def _live_server(cfg: Config) -> dict:
+    """Что отвечает на llama_port, если отвечает. Процесс не поднимаем: проверка
+    обязана работать и при занятом GPU."""
+    client = LlamaClient(base_url=cfg.llama_url)
+    state = client.health()
+    if state == "down":
+        return {"state": "down", "alias": "", "file": ""}
+    info = {"state": state, "alias": "", "file": ""}
+    try:
+        props = client.props()
+    except LlamaError:
+        return info
+    info["alias"] = str(props.get("model_alias") or "")
+    info["file"] = str(props.get("model_path") or "")
+    return info
+
+
+def _print_live_server(cfg: Config, live: dict) -> None:
+    if live["state"] == "down":
+        print(f"Сервер: {cfg.llama_url} — не запущен (программа поднимет его сама)")
+        return
+    ready = "модель готова" if live["state"] == "ok" else "модель ещё грузится"
+    loaded = live["alias"] or Path(live["file"]).name or "не определена (на порту не llama-server?)"
+    print(f"Сервер: {cfg.llama_url} — отвечает, {ready}: {loaded}")
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config) if args.config else None)
-    client = OllamaClient(cfg.ollama_url, cfg.model)
-    models = client.list_models()
-    print(f"Ollama: {cfg.ollama_url} — отвечает, моделей: {len(models)}")
-    if cfg.model in models or f"{cfg.model}:latest" in models:
-        print(f"Модель: {cfg.model} — на месте")
-        return 0
-    print(f"Модель: {cfg.model} — НЕ найдена. Установите: ollama pull {cfg.model}", file=sys.stderr)
-    return 1
+    """Проверить окружение, не запуская llama-server: конфиг, файлы, диск, порт."""
+    config_path = Path(args.config) if args.config else DEFAULT_CONFIG
+    problems: list[str] = []
+    if sys.version_info >= (3, 11):
+        print(f"Python: {support.python_line()} — годится")
+    else:
+        print(f"Python: {support.python_line()} — нужен 3.11 или новее", file=sys.stderr)
+        problems.append(f"python — нужен 3.11+, сейчас {support.python_line()}")
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"Конфиг: {config_path} — НЕ читается: {exc}", file=sys.stderr)
+        return 1
+    print(f"Конфиг: {config_path} — читается, профилей моделей: {len(cfg.models)}")
+    binary = resolve_path(cfg.llama_bin)
+    if binary.is_file():
+        print(f"llama-server: {binary} — есть ({_human_size(binary)})")
+    else:
+        print(f"llama-server: {binary} — НЕ найден", file=sys.stderr)
+        problems.append("llama_bin — не найден бинарник llama-server")
+
+    if cfg.models:
+        print("Профили моделей:")
+        for name in sorted(cfg.models):
+            line, profile_problems = _profile_report(cfg, name)
+            problems.extend(profile_problems)
+            roles = _profile_roles(cfg, name)
+            marker = f"  <- {', '.join(roles)}" if roles else ""
+            print(f"  {line}{marker}")
+    else:
+        print("Профили моделей: реестр models пуст", file=sys.stderr)
+        problems.append("models — нет ни одного профиля с file")
+
+    for key in ("model", "glossary_model"):
+        name = str(getattr(cfg, key, "") or "")
+        if name and cfg.models and name not in cfg.models:
+            print(f"{key}: {name} — такого профиля нет в models", file=sys.stderr)
+            problems.append(f"{key} — профиля '{name}' нет в models")
+
+    # Перевод поднимает сервер по профилю модели: слоты и ctx задаёт профиль, а
+    # глобальные parallel/num_ctx — лишь фолбэк для профилей без этих ключей
+    # (инвариант 16). ctx считается на слот, поэтому произведение — это и есть
+    # запрошенный KV-резерв: три слота по 8192 в 24 ГБ не влезают.
+    active = _profile_dict(cfg, cfg.model)
+    try:
+        spec = server_spec(cfg, cfg.model)
+        ctx = int(spec.ctx)
+        slots = int(spec.parallel)
+    except (TypeError, ValueError):
+        ctx = slots = 0
+    if ctx and slots:
+        capped = bool(active.get("ctx") or active.get("parallel"))
+        origin = "профиль" if capped else "глобальные num_ctx/parallel — профиль их не задаёт"
+        print(f"Перевод: '{cfg.model}' — {slots} × ctx {ctx} (всего {ctx * slots}), источник: {origin}")
+        if ctx * slots > VRAM_CTX_LIMIT:
+            print(
+                f"Внимание: сервер попросит {ctx * slots} токенов контекста — на 24 ГБ "
+                f"KV-память вытеснит слои на CPU; задайте models.{cfg.model}.ctx/parallel"
+            )
+
+    tm_path = resolve_path(cfg.tm_path)
+    folder = tm_path.parent
+    if tm_path.exists():
+        writable = os.access(tm_path, os.W_OK)
+        detail = _human_size(tm_path)
+    else:
+        writable = folder.is_dir() and os.access(folder, os.W_OK)
+        detail = "файла ещё нет — создастся при первом переводе"
+    print(f"Память переводов: {tm_path} — {'пишется' if writable else 'НЕдоступна для записи'} ({detail})")
+    if not writable:
+        problems.append(f"tm_path — нет доступа на запись к {tm_path}")
+
+    live = _live_server(cfg)
+    _print_live_server(cfg, live)
+    if live["state"] != "down" and cfg.model in cfg.models:
+        gguf = _profile_value(_profile_dict(cfg, cfg.model), "file")
+        if not _holds_profile(live, cfg.model, gguf):
+            print(
+                f"Внимание: под модель '{cfg.model}' сервер придётся перезапустить "
+                f"(сейчас держит '{live['alias'] or 'другую'}')"
+            )
+
+    if problems:
+        print()
+        print(f"Проблемы: {len(problems)}", file=sys.stderr)
+        for item in problems:
+            print(f"  {item}", file=sys.stderr)
+        return 1
+    print("Всё на месте — можно переводить")
+    return 0
 
 
 def _cmd_models(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config) if args.config else None)
-    client = OllamaClient(cfg.ollama_url, cfg.model)
-    for name in client.list_models():
-        marker = "  <- по умолчанию" if name.rstrip(":latest") == cfg.model.rstrip(":latest") else ""
-        print(f"{name}{marker}")
+    """Профили из конфига: что где лежит и кто из них уже на ходу."""
+    config_path = Path(args.config) if args.config else DEFAULT_CONFIG
+    cfg = load_config(config_path)
+    live = _live_server(cfg)
+    _print_live_server(cfg, live)
+    if not cfg.models:
+        print("Профилей нет: заполните models в configs/default.yaml", file=sys.stderr)
+        return 1
+    print(f"Профили моделей ({config_path.name}):")
+    for name in sorted(cfg.models):
+        gguf = _profile_value(_profile_dict(cfg, name), "file")
+        line, _ = _profile_report(cfg, name)
+        roles = _profile_roles(cfg, name)
+        if _holds_profile(live, name, gguf):
+            roles.append("на сервере")
+        print(f"  {line}" + (f"   <- {', '.join(roles)}" if roles else ""))
     return 0
 
 
@@ -1259,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "report":
             return _cmd_report(args)
     except (
-        OllamaError,
+        LlamaError,
         EpubException,
         zipfile.BadZipFile,
         OSError,

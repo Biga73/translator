@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from ..llm.client import OllamaClient
+from ..llm.client import LlamaClient
 from ..llm.prompts import lang_name
 from .book import BookMemory, Character, Term
 from .index import Candidate
@@ -92,7 +92,7 @@ class GlossaryResult:
 
 def build_glossary(
     candidates: list[Candidate],
-    client: OllamaClient,
+    client: LlamaClient,
     target_lang: str = "ru",
     source_lang: str = "en",
     title: str = "",
@@ -157,7 +157,7 @@ def build_glossary(
 
 def _classify(
     batch: list[Candidate],
-    client: OllamaClient,
+    client: LlamaClient,
     system: str,
     target: str,
     title: str,

@@ -103,8 +103,8 @@ def test_issue_log_writes_source_and_message(tmp_path):
 
 def test_run_log_roundtrip(tmp_path):
     path = tmp_path / "book.run.json"
-    write_json(path, {"model": "gemma4:31b", "think": False})
-    assert load_json(path) == {"model": "gemma4:31b", "think": False}
+    write_json(path, {"model": "gemma4-31b", "think": False})
+    assert load_json(path) == {"model": "gemma4-31b", "think": False}
     assert load_json(tmp_path / "missing.json") == {}
 
 
@@ -141,7 +141,7 @@ def test_fix_retranslates_only_invalidated_block(tmp_path, monkeypatch):
     assert any(finding.kind == "не переведено" for finding in report.errors)
 
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     monkeypatch.setattr(
         "translator.cli.run_log_path", lambda path: tmp_path / "book.run.json"
     )
@@ -231,10 +231,48 @@ def _patch_fix_paths(monkeypatch, tmp_path) -> None:
     )
 
 
+def test_fix_ignores_a_model_tag_from_the_previous_engine(tmp_path, monkeypatch):
+    """Журналы прогонов до llama.cpp хранят теги вида «translategemma:27b».
+
+    Профиля с таким именем в реестре нет, и `fix` обязан взять модель из конфига,
+    а не упасть на неизвестной модели посреди ночной очереди.
+    """
+    from translator.config import load_config
+
+    source, output, database, report_json = prepare_gapped_book(tmp_path, cached_blocks=39)
+    asked: list[str] = []
+
+    def fake_client(cfg, model=None, **kwargs):
+        asked.append(model or cfg.model)
+        return FakeClient()
+
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake_client(*args, **kwargs))
+    _patch_fix_paths(monkeypatch, tmp_path)
+    write_json(tmp_path / "gapped.run.json", {"model": "translategemma:27b", "think": None})
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    assert asked, "клиент должны спросить хотя бы один раз"
+    assert asked[0] == load_config().model, "старый тег модели не должен уходить в server_spec"
+
+
 def test_fix_reuses_memory_and_fills_gap(tmp_path, monkeypatch):
     source, output, database, report_json = prepare_gapped_book(tmp_path, cached_blocks=39)
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -260,7 +298,7 @@ def test_fix_reuses_memory_and_fills_gap(tmp_path, monkeypatch):
 def test_fix_works_with_incomplete_memory(tmp_path, monkeypatch):
     source, output, database, report_json = prepare_gapped_book(tmp_path, cached_blocks=10)
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -289,7 +327,7 @@ def test_fix_works_with_empty_memory(tmp_path, monkeypatch):
     TranslationMemory(empty).close()
 
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -380,7 +418,7 @@ def test_fix_preserves_blocks_outside_selection(tmp_path, monkeypatch):
     )
 
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -427,7 +465,7 @@ def test_fix_restores_inline_link_from_source(tmp_path, monkeypatch):
     )
 
     fake = FakeClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_fix_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -503,7 +541,7 @@ def test_translate_auto_fixes_errors_after_translation(tmp_path, monkeypatch):
     database = tmp_path / "auto.sqlite3"
 
     fake = DigitDroppingClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_translate_paths(monkeypatch, tmp_path)
 
     code = main(
@@ -533,7 +571,7 @@ def test_translate_can_skip_auto_fix(tmp_path, monkeypatch):
     database = tmp_path / "skip.sqlite3"
 
     fake = DigitDroppingClient()
-    monkeypatch.setattr("translator.cli.OllamaClient", lambda **kwargs: fake)
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
     _patch_translate_paths(monkeypatch, tmp_path)
 
     code = main(
