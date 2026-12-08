@@ -6,9 +6,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-
-class OllamaError(RuntimeError):
-    pass
+from .server import LlamaError, ServerManager, ServerSpec, _probe_health, get_manager
 
 
 @dataclass
@@ -23,19 +21,19 @@ class ChatResult:
         return self.eval_tokens / self.seconds if self.seconds > 0 else 0.0
 
 
-class OllamaClient:
+class LlamaClient:
+    """Клиент OpenAI-совместимого API llama-server. Потокобезопасен: общего состояния нет."""
+
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:11434",
-        model: str = "translategemma:27b",
-        num_ctx: int = 8192,
+        base_url: str = "http://127.0.0.1:8081",
+        model: str = "translategemma-27b",
         temperature: float = 0.2,
         timeout: float = 900.0,
         think: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.num_ctx = num_ctx
         self.temperature = temperature
         self.timeout = timeout
         self.think = think
@@ -43,32 +41,46 @@ class OllamaClient:
     def _request(self, path: str, payload: dict | None = None, timeout: float | None = None) -> dict:
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}
-        )
+        headers = {"Content-Type": "application/json"} if data else {}
+        request = urllib.request.Request(url, data=data, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+                body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")[:500]
-            raise OllamaError(f"Ollama вернула HTTP {exc.code} для {path}: {body}") from exc
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            raise LlamaError(f"llama-server вернул HTTP {exc.code} для {path}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise OllamaError(f"Ollama недоступна по адресу {self.base_url}: {exc}") from exc
+            raise LlamaError(f"llama-server недоступен по адресу {self.base_url}: {exc}") from exc
         except json.JSONDecodeError as exc:
-            raise OllamaError(f"Ollama вернула не JSON для {path}") from exc
+            raise LlamaError(f"llama-server вернул не JSON для {path}") from exc
+        if not isinstance(body, dict):
+            # Прокси или заглушка могут отдать null либо список: нить, бегущая по
+            # чанкам, понимает только LlamaError — остальное убило бы весь прогон.
+            raise LlamaError(f"llama-server вернул не объект JSON для {path}")
+        return body
 
-    def tags(self) -> list[dict]:
-        data = self._request("/api/tags", timeout=15)
-        entries = data.get("models", [])
-        return entries if isinstance(entries, list) else []
+    def health(self) -> str:
+        return _probe_health(self.base_url)
 
-    def list_models(self) -> list[str]:
-        return sorted(str(entry.get("name", "")) for entry in self.tags())
+    def props(self) -> dict:
+        return self._request("/props", timeout=15)
+
+    def models(self) -> list[str]:
+        data = self._request("/v1/models", timeout=15)
+        entries = data.get("data", [])
+        # Пустой id — запись без имени: в списке моделей она только мешает.
+        ids = [str(entry.get("id") or "") for entry in entries if isinstance(entry, dict)]
+        return sorted({name for name in ids if name})
 
     def has_model(self, name: str | None = None) -> bool:
+        """Загружена ли модель: сервер держит один профиль, сверяем его алиас."""
         name = name or self.model
-        models = self.list_models()
-        return name in models or f"{name}:latest" in models
+        try:
+            props = self.props()
+        except LlamaError:
+            return False
+        loaded = str(props.get("model_alias") or props.get("model_path") or "")
+        return name == loaded or name in self.models()
 
     def chat(self, system: str, user: str, json_format: bool = False) -> ChatResult:
         payload = {
@@ -78,22 +90,43 @@ class OllamaClient:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "options": {
-                "temperature": self.temperature,
-                "num_ctx": self.num_ctx,
-            },
+            "temperature": self.temperature,
         }
-        if self.think is not None:
-            payload["think"] = self.think
+        if self.think is False:
+            # Хватает одного ключа: на llama.cpp b12974 gemma4-31b даёт 127 токенов и
+            # пустое `reasoning_content` и с `chat_template_kwargs`, и без него. Чужой
+            # шаблон (TranslateGemma) на `enable_thinking` отвечает 400, поэтому его нет.
+            payload["reasoning_effort"] = "none"
         if json_format:
-            payload["format"] = "json"
+            payload["response_format"] = {"type": "json_object"}
         started = time.perf_counter()
-        data = self._request("/api/chat", payload)
+        data = self._request("/v1/chat/completions", payload)
         elapsed = time.perf_counter() - started
-        content = (data.get("message") or {}).get("content", "")
+        choice = (data.get("choices") or [{}])[0]
+        content = (choice.get("message") or {}).get("content", "") or ""
+        usage = data.get("usage") or {}
         return ChatResult(
             text=content,
             seconds=elapsed,
-            prompt_tokens=int(data.get("prompt_eval_count") or 0),
-            eval_tokens=int(data.get("eval_count") or 0),
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            eval_tokens=int(usage.get("completion_tokens") or 0),
         )
+
+
+def connect(
+    spec: ServerSpec,
+    manager: ServerManager | None = None,
+    *,
+    temperature: float = 0.2,
+    timeout: float = 900.0,
+    think: bool | None = None,
+) -> LlamaClient:
+    """Поднять сервер под профиль (или переиспользовать живой) и вернуть клиент."""
+    handle = (manager or get_manager()).ensure(spec)
+    return LlamaClient(
+        base_url=handle.spec.url,
+        model=handle.spec.alias,
+        temperature=temperature,
+        timeout=timeout,
+        think=think,
+    )

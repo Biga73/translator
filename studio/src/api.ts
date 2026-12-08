@@ -151,20 +151,48 @@ export type Job = {
 }
 
 export type ModelInfo = {
+  // имя профиля из реестра конфига — оно же уходит в --alias
   name: string
+  file: string
+  // байты GGUF на диске; 0, если файла нет
   size: number
-  modified_at: string | null
-  family: string | null
-  parameter_size: string | null
+  present: boolean
+  modified_at: number | null
+  ctx: number
+  parallel: number
+  draft: boolean
+  template: boolean
+  // профиль выключает рассуждения (think: false); у моделей без рассуждений ключа нет
+  think_off: boolean
+  loaded: boolean
+  // квант живого сервера — известен только для загруженного профиля
   quantization: string | null
+}
+
+export type LlamaState = {
+  llama_url: string
+  llama_port: number
+  running: boolean
+  // сервер подняла эта студия, иначе на порту чужой процесс
+  owned: boolean
+  ready: boolean
+  loading: boolean
+  alias: string | null
+  quantization: string | null
+  slots: number | null
+  uptime: number | null
+  binary: string
+  binary_found: boolean
+  models: ModelInfo[]
+  error: string
 }
 
 export type Bootstrap = {
   config: {
     model: string
     glossary_model: string
-    ollama_url: string
     num_ctx: number
+    parallel: number
     temperature: number
     max_chars: number
     max_blocks: number
@@ -172,12 +200,31 @@ export type Bootstrap = {
     target_lang: string
     languages: { code: string; name: string }[]
   }
-  ollama: { online: boolean; models: ModelInfo[]; error: string }
+  llama: LlamaState
   paths: Record<string, string>
   tm_records: number
   counts: { books: number; translated: number; attention: number; memory: number }
   active_job: Job | null
   queue: Job[]
+}
+
+// задачу можно запускать, только если есть бинарник и хотя бы один GGUF из реестра
+export function llamaUsable(llama: LlamaState): boolean {
+  return llama.binary_found && llama.models.some((model) => model.present)
+}
+
+// жив ли сервер и загружена ли модель: простой — норма, а не авария
+export function serverState(llama: LlamaState): 'ready' | 'loading' | 'idle' {
+  if (llama.ready) return 'ready'
+  if (llama.running || llama.loading) return 'loading'
+  return 'idle'
+}
+
+// годен ли профиль для задачи: есть в реестре, GGUF на диске, бинарник на месте
+export function modelRunnable(llama: LlamaState, name: string | null | undefined): boolean {
+  if (!llama.binary_found || !name) return false
+  const model = llama.models.find((item) => item.name === name)
+  return !!model && model.present
 }
 
 export type ChapterInfo = {

@@ -8,17 +8,19 @@ from types import SimpleNamespace
 from translator import cli, support
 
 CFG = SimpleNamespace(
-    ollama_url="http://127.0.0.1:11434",
-    model="translategemma:27b",
+    llama_url="http://127.0.0.1:8081",
+    llama_bin="F:/llama/bin/llama-server.exe",
+    model="translategemma-27b",
     num_ctx=4096,
     parallel=3,
+    models={"translategemma-27b": {"ctx": 8192, "parallel": 2, "file": "F:/llama/models/tg.gguf"}},
 )
 
 
 def _offline(monkeypatch):
-    """Отчёт собирается без Ollama и без nvidia-smi: тесты не ходят в сеть."""
+    """Отчёт собирается без сервера и без nvidia-smi: тесты не ходят в сеть."""
     monkeypatch.setattr(support, "gpu_line", lambda: "RTX 3090, свободно 21000 из 24576 MiB")
-    monkeypatch.setattr(support, "ollama_version", lambda url: "0.40.0")
+    monkeypatch.setattr(support, "llama_version", lambda binary="": "b12974 (72a780e6)")
 
 
 # --- приватность ---------------------------------------------------------
@@ -41,7 +43,7 @@ def test_scrub_paths_keeps_non_path_text():
 
 
 def test_scrub_paths_leaves_urls_alone():
-    text = "Ollama 0.40.21 на http://127.0.0.1:11434 и https://example.com/docs"
+    text = "llama-server b12974 на http://127.0.0.1:8081 и https://example.com/docs"
     assert support.scrub_paths(text) == text
 
 
@@ -51,14 +53,14 @@ def test_scrub_paths_leaves_urls_alone():
 def test_issue_body_follows_the_bug_template():
     body = support.issue_body(
         command='translator translate "book.epub" --to ru',
-        error="Ollama недоступна",
+        error="llama-server недоступен",
         detail="гл. 3, абзац 2: не переведено",
-        env={"Модель": "translategemma:27b", "ОС": "Windows 11"},
+        env={"Модель": "translategemma-27b", "ОС": "Windows 11"},
         book="D:\\input\\Chris Carter - I Am Death.epub",
     )
     for field in ("**Что произошло**", "**Команда целиком**", "**Вывод программы**", "**Окружение**"):
         assert field in body
-    assert "| Модель | translategemma:27b |" in body
+    assert "| Модель | translategemma-27b |" in body
     assert "Chris Carter - I Am Death.epub" in body and "D:\\input" not in body
     assert "текст книги не прикладывается" in body
 
@@ -98,12 +100,34 @@ def test_empty_title_falls_back_to_a_placeholder():
 
 def test_environment_reports_the_model_that_actually_ran(monkeypatch):
     _offline(monkeypatch)
-    env = support.environment(CFG, model="gemma4:31b")
-    assert env["Модель"].startswith("gemma4:31b")
-    assert "num_ctx 4096" in env["Модель"] and "parallel 3" in env["Модель"]
-    assert env["Ollama"] == "0.40.0 на http://127.0.0.1:11434"
+    env = support.environment(CFG, model="translategemma-27b")
+    assert env["Модель"].startswith("translategemma-27b")
+    # ctx и parallel берутся из профиля: с ними сервер реально поднялся.
+    assert "ctx 8192" in env["Модель"] and "parallel 2" in env["Модель"]
+    assert "tg.gguf" in env["Модель"], "название GGUF объясняет расхождение качества"
+    assert env["llama.cpp"] == "b12974 (72a780e6) на http://127.0.0.1:8081"
+    # Инвариант 17: путь к бинарнику в отчёт не попадает, только имя файла.
+    assert env["Бинарник"] == "llama-server.exe"
     assert env["Видеокарта"].startswith("RTX 3090")
     assert env["Python"] and env["translator"]
+
+
+def test_environment_without_a_profile_falls_back_to_the_config(monkeypatch):
+    monkeypatch.setattr(support, "gpu_line", lambda: "RTX 3090, свободно 21000 из 24576 MiB")
+    plain = SimpleNamespace(llama_url="http://127.0.0.1:8081", llama_bin="", model="m", num_ctx=4096, parallel=3)
+    env = support.environment(plain, model="m")
+    assert "ctx 4096" in env["Модель"] and "parallel 3" in env["Модель"]
+    # Пустой llama_bin: версию определить нечем, но отчёт обязан собраться и без неё.
+    assert "не определён" in env["llama.cpp"]
+    assert env["Бинарник"] == "llama_bin не задан"
+
+
+def test_version_prefers_the_build_number_over_the_semver():
+    parse = support._parse_version
+    assert parse("version: 1.1.0-dev (build 12974, commit 72a780e6a)") == "b12974 (72a780e6)"
+    assert parse("version: b11598 (8a22f44a1)") == "b11598 (8a22f44a)"
+    assert parse("version: 5.4.3") == "5.4.3"
+    assert parse("") == ""
 
 
 def test_os_line_prefers_windows_11_over_the_release_number(monkeypatch):
@@ -146,11 +170,11 @@ def test_run_command_rebuilds_a_repeatable_call():
         "command": "translate",
         "source": "D:/books/Book.epub",
         "target_lang": "ru",
-        "model": "gemma4:31b",
+        "model": "gemma4-31b",
         "limit_chapters": 3,
     }
     assert cli._run_command(run) == (
-        "translator translate Book.epub --to ru --model gemma4:31b --limit-chapters 3"
+        "translator translate Book.epub --to ru --model gemma4-31b --limit-chapters 3"
     )
 
 
@@ -211,14 +235,14 @@ def test_findings_list_caps_the_report_and_counts_the_rest():
 def test_quality_url_fills_the_form_fields():
     url = support.quality_url(
         book="D:\\books\\Book.epub",
-        model="translategemma:27b",
+        model="translategemma-27b",
         stage="Студия, `translator audit`: замечаний 2 (числа ×2), главы 8.",
         findings="гл. 8, абзац 7 · числа: пропали числа: 1945",
     )
     query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     assert query["template"] == ["translation-quality.yml"]
     assert query["labels"] == ["translation-quality"]
-    assert query["model"] == ["translategemma:27b"]
+    assert query["model"] == ["translategemma-27b"]
     assert "гл. 8, абзац 7" in query["audit"][0]
     assert query["title"] == ["Качество перевода: Book.epub"]
     assert "D:\\books" not in url

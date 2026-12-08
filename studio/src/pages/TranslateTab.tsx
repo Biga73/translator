@@ -1,4 +1,4 @@
-import { BookDetail, Job, ModelInfo } from '../api'
+import { BookDetail, Job, LlamaState, ModelInfo, serverState } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconBrain, IconClock, IconGauge, IconLayers, IconList, IconPlay, IconSparkles, IconStop, IconZap } from '../icons'
 import { IconStopCircle } from '../components/icons-extra'
@@ -37,7 +37,7 @@ export default function TranslateTab({
   job,
   models,
   languages,
-  online,
+  llama,
   options,
   onOptions,
   onStart,
@@ -49,7 +49,7 @@ export default function TranslateTab({
   job: Job | null
   models: ModelInfo[]
   languages: { code: string; name: string }[]
-  online: boolean
+  llama: LlamaState
   options: RunOptions
   onOptions: (options: RunOptions) => void
   onStart: (enqueue?: boolean) => void
@@ -77,7 +77,10 @@ export default function TranslateTab({
   const limited = !!runTotal && runTotal < overallTotal
   const complete = !!detail.book.output && coverage >= 100
   const selectedModel = models.find((model) => model.name === options.model)
-  const modelMissing = online && models.length > 0 && !selectedModel
+  // профиль есть в реестре, но GGUF не на месте, — модель нечем переводить
+  const ggufMissing = !!selectedModel && !selectedModel.present
+  const profileMissing = !selectedModel
+  const canRun = llama.binary_found && !!selectedModel?.present
   const needsMemory = !detail.book.memory && !detail.output.path
   const memoryStage = needsMemory && options.buildMemory
   const memoryBroken = !!detail.book.memory?.source_changed
@@ -88,7 +91,16 @@ export default function TranslateTab({
       <div className="space-y-4">
         <Card title={t('runParams')} subtitle={running ? t('jobAlreadyRunning') : t('editableBeforeRun')}>
           <div className="space-y-3">
-            <Field label={tc('model')} hint={modelMissing ? t('modelMissingHint') : undefined}>
+            <Field
+              label={tc('model')}
+              hint={
+                profileMissing
+                  ? t('modelMissingHint')
+                  : ggufMissing
+                    ? t('ggufMissingHint')
+                    : undefined
+              }
+            >
               <select
                 value={options.model}
                 onChange={(event) => onOptions({ ...options, model: event.target.value })}
@@ -100,7 +112,7 @@ export default function TranslateTab({
                 )}
                 {models.map((model) => (
                   <option key={model.name} value={model.name}>
-                    {model.name} · {formatBytes(model.size)}
+                    {model.name} · {model.present ? formatBytes(model.size) : t('noGguf')}
                   </option>
                 ))}
               </select>
@@ -205,10 +217,24 @@ export default function TranslateTab({
                 hint={t('autoFixHint')}
               />
             )}
-            {!online && (
+            {!llama.binary_found && (
               <Banner kind="err">
-                {t('ollamaDownBefore')} <span className="font-mono">127.0.0.1:11434</span>
-                {t('ollamaDownAfter')}
+                {t('binMissingBefore')} <span className="font-mono">{llama.binary}</span> {t('binMissingAfter')}
+              </Banner>
+            )}
+            {llama.binary_found && ggufMissing && (
+              <Banner kind="err">
+                {t('ggufMissingBefore')}{' '}
+                <span className="font-mono">{selectedModel?.file || options.model}</span>{' '}
+                {t('ggufMissingAfter')}
+              </Banner>
+            )}
+            {llama.binary_found && !canRun && !ggufMissing && (
+              <Banner kind="err">{t('profileMissingBanner')}</Banner>
+            )}
+            {canRun && serverState(llama) !== 'ready' && (
+              <Banner kind="info">
+                {serverState(llama) === 'loading' ? t('serverLoadingNote') : t('serverIdleNote')}
               </Banner>
             )}
 
@@ -222,7 +248,7 @@ export default function TranslateTab({
                 variant="primary"
                 className="h-10 w-full"
                 onClick={() => onStart(busy)}
-                disabled={!online || modelMissing || options.sourceLang === options.targetLang}
+                disabled={!canRun || options.sourceLang === options.targetLang}
                 title={busy ? t('enqueueTitle') : undefined}
               >
                 {busy ? <IconList className="h-4 w-4" /> : <IconPlay className="h-4 w-4" />}

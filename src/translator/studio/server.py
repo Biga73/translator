@@ -17,8 +17,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from .. import support
-from ..config import PROJECT_ROOT, load_config, resolve_path
-from ..llm.client import OllamaClient, OllamaError
+from ..config import Config, PROJECT_ROOT, load_config, resolve_path, server_spec
+from ..llm.client import LlamaClient
 from ..llm.prompts import LANG_NAMES
 from ..memory.analyzer import default_memory_path
 from ..tm.store import TranslationMemory
@@ -56,28 +56,131 @@ def _book(identifier: str) -> library.BookEntry:
     return entry
 
 
-def _model_entries() -> tuple[bool, list[dict[str, Any]], str]:
-    cfg = load_config()
-    client = OllamaClient(base_url=cfg.ollama_url, model=cfg.model)
+def _as_int(value: Any, default: int = 0) -> int:
+    """Конфиг правится руками: кривое число не должно ронять /api/bootstrap."""
     try:
-        tags = client.tags()
-    except OllamaError as exc:
-        return False, [], str(exc)
-    models: list[dict[str, Any]] = []
-    for item in tags:
-        details = item.get("details") or {}
-        models.append(
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _profile_serving(cfg: Config, name: str) -> tuple[int, int]:
+    """ctx и слоты профиля — тем же кодом, что собирает команду запуска llama-server.
+
+    Карточка модели и реальная команда не должны расходиться: сервер строит
+    аргументы через `server_spec`, и здесь тот же резолвер (профиль важнее общих
+    num_ctx/parallel). Конфиг правится руками, поэтому кривой профиль не должен
+    ронять /api/bootstrap — откатываемся на общие значения.
+    """
+    try:
+        spec = server_spec(cfg, name)
+        return int(spec.ctx), max(1, int(spec.parallel))
+    except (AttributeError, TypeError, ValueError):
+        return (
+            _as_int(getattr(cfg, "num_ctx", 0), 0) or 4096,
+            max(1, _as_int(getattr(cfg, "parallel", 0), 0) or 1),
+        )
+
+
+def _model_profiles(cfg: Config, loaded_alias: str, props: dict[str, Any]) -> list[dict[str, Any]]:
+    """Модели из реестра конфига: он единственный источник списка.
+
+    Живой процесс добавляет только квант и признак загрузки: квант известен лишь для
+    загруженного профиля, а вытягивать его из имени файла — выдумывать второй источник
+    истины. `think_off` берётся из того же профиля: это намерение конфига, а не факт о GPU.
+    """
+    entries: list[dict[str, Any]] = []
+    for name in sorted(cfg.models):
+        profile = cfg.models.get(name)
+        profile = profile if isinstance(profile, dict) else {}
+        file_value = str(profile.get("file") or "")
+        path = resolve_path(file_value) if file_value else None
+        size = 0
+        modified: float | None = None
+        present = False
+        if path is not None:
+            try:
+                stat = path.stat()
+                present = path.is_file()
+                size = stat.st_size if present else 0
+                modified = stat.st_mtime if present else None
+            except OSError:
+                pass
+        loaded = bool(loaded_alias) and name == loaded_alias
+        ctx, slots = _profile_serving(cfg, name)
+        entries.append(
             {
-                "name": item.get("name"),
-                "size": item.get("size") or 0,
-                "modified_at": item.get("modified_at"),
-                "family": details.get("family"),
-                "parameter_size": details.get("parameter_size"),
-                "quantization": details.get("quantization_level"),
+                "name": name,
+                "file": str(path) if path else "",
+                "size": size,
+                "present": present,
+                "modified_at": modified,
+                "ctx": ctx,
+                "parallel": slots,
+                "draft": bool(profile.get("draft")),
+                "template": bool(profile.get("template")),
+                # Chip «без рассуждений» — только когда конфиг сам выключает thinking:
+                # у TranslateGemma ключа нет, потому что она не рассуждает по природе,
+                # и утверждать про неё «рассуждает» было бы враньём в интерфейсе.
+                "think_off": profile.get("think") is False,
+                "loaded": loaded,
+                "quantization": (str(props.get("model_ftype") or "") or None) if loaded else None,
             }
         )
-    models.sort(key=lambda item: str(item["name"]))
-    return True, models, ""
+    return entries
+
+
+def _llama_state(cfg: Config) -> dict[str, Any]:
+    """Живой llama-server и реестр профилей. Ничего не запускает.
+
+    «Сервер не запущен» — обычный успешный ответ: Студия поднимает процесс сама
+    в момент задачи, поэтому между прогонами пустой порт — норма, а не авария.
+    """
+    binary = str(resolve_path(cfg.llama_bin))
+    binary_found = os.path.isfile(binary)
+    manager_state = jobs.server_status()
+    owned = bool(manager_state.get("running"))
+    client = LlamaClient(base_url=cfg.llama_url)
+    health = client.health()
+    props: dict[str, Any] = {}
+    if health != "down":
+        try:
+            props = client.props() or {}
+        except Exception:  # noqa: BLE001 — сервер жив, но /props отдал чушь
+            props = {}
+
+    running = owned or health != "down"
+    ready = health == "ok"
+    loading = running and not ready
+    loaded_alias = str(
+        manager_state.get("alias")
+        or props.get("model_alias")
+        or props.get("model_path_alias")
+        or props.get("model_type")
+        or ""
+    )
+    errors: list[str] = []
+    if not binary_found:
+        errors.append(f"Не найден llama-server: {binary}. Укажите llama_bin в configs/default.yaml.")
+    if not cfg.models:
+        errors.append("В configs/default.yaml нет ни одного профиля models — переводить нечем.")
+
+    return {
+        "llama_url": cfg.llama_url,
+        "llama_port": cfg.llama_port,
+        "running": running,
+        "owned": owned,
+        "ready": ready,
+        "loading": loading,
+        "alias": loaded_alias or None,
+        "quantization": (str(props.get("model_ftype") or "") or None) if running else None,
+        "slots": _as_int(props.get("total_slots"), manager_state.get("parallel") if owned else 0) or None,
+        "uptime": manager_state.get("uptime") if owned else None,
+        "binary": binary,
+        "binary_found": binary_found,
+        "models": _model_profiles(cfg, loaded_alias, props),
+        "error": " ".join(errors),
+    }
 
 
 def _tm_count() -> int:
@@ -102,14 +205,14 @@ def health():
 @app.get("/api/bootstrap")
 def bootstrap():
     cfg = load_config()
-    online, models, error = _model_entries()
+    llama = _llama_state(cfg)
     books = library.list_books()
     return {
         "config": {
             "model": cfg.model,
             "glossary_model": cfg.glossary_model,
-            "ollama_url": cfg.ollama_url,
             "num_ctx": cfg.num_ctx,
+            "parallel": cfg.parallel,
             "temperature": cfg.temperature,
             "max_chars": cfg.max_chars,
             "max_blocks": cfg.max_blocks,
@@ -119,7 +222,7 @@ def bootstrap():
                 {"code": code, "name": name} for code, name in LANG_NAMES.items()
             ],
         },
-        "ollama": {"online": online, "models": models, "error": error},
+        "llama": llama,
         "paths": {
             "project": str(PROJECT_ROOT),
             "input": str(PROJECT_ROOT / "data" / "input"),
@@ -559,7 +662,10 @@ def settings():
         "config": {
             "model": cfg.model,
             "glossary_model": cfg.glossary_model,
-            "ollama_url": cfg.ollama_url,
+            "llama_url": cfg.llama_url,
+            "llama_port": cfg.llama_port,
+            "llama_bin": str(resolve_path(cfg.llama_bin)),
+            "models": sorted(cfg.models),
             "num_ctx": cfg.num_ctx,
             "temperature": cfg.temperature,
             "max_chars": cfg.max_chars,

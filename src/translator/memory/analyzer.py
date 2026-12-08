@@ -9,7 +9,7 @@ from pathlib import Path
 from ..config import PROJECT_ROOT
 from ..documents.epub import Chapter
 from ..documents.inline import strip_tokens
-from ..llm.client import OllamaClient
+from ..llm.client import LlamaClient
 from ..llm.prompts import lang_name
 from .book import BookMemory, memory_from_dict
 
@@ -104,7 +104,7 @@ def analyze_book(
     chapters: list[Chapter],
     title: str,
     author: str,
-    client: OllamaClient,
+    client: LlamaClient,
     target_lang: str = "ru",
     source_lang: str = "en",
     source: str = "",

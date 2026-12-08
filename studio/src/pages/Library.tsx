@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, Book, Bootstrap, errText, Job } from '../api'
+import { api, Book, Bootstrap, errText, Job, llamaUsable } from '../api'
 import { Cover } from '../Cover'
 import QueuePanel from '../components/QueuePanel'
 import {
@@ -229,8 +229,12 @@ export default function Library({
           size="sm"
           variant="primary"
           onClick={enqueue}
-          disabled={!chosen.length || queueing || !bootstrap.ollama.online}
-          title={t('enqueueTooltip')}
+          disabled={!chosen.length || queueing || !llamaUsable(bootstrap.llama)}
+          title={
+            llamaUsable(bootstrap.llama)
+              ? t('enqueueTooltip')
+              : t('enqueueBlocked')
+          }
         >
           {queueing ? <Spinner className="h-3.5 w-3.5" /> : <IconList className="h-3.5 w-3.5" />}
           {t('enqueueButton', { n: chosen.length })}

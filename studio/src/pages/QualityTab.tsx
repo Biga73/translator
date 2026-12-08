@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, AuditReport, BookDetail, errText, Finding, Job, ModelInfo } from '../api'
+import { api, AuditReport, BookDetail, Bootstrap, errText, Finding, Job, LlamaState, ModelInfo, modelRunnable } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconAlertCircle, IconCheck, IconCheckCircle, IconRefresh, IconSearch, IconShield, IconWand } from '../icons'
 import { IconFilter, IconStopCircle } from '../components/icons-extra'
 import {
   Bar,
+  Banner,
   Btn,
   Card,
   EmptyState,
@@ -66,7 +67,8 @@ export default function QualityTab({
   detail,
   job,
   models,
-  online,
+  llama,
+  config,
   busy,
   onAudit,
   onFix,
@@ -76,7 +78,8 @@ export default function QualityTab({
   detail: BookDetail
   job: Job | null
   models: ModelInfo[]
-  online: boolean
+  llama: LlamaState
+  config: Bootstrap['config']
   busy: boolean
   onAudit: () => void
   onFix: (body: FixBody) => void
@@ -92,6 +95,9 @@ export default function QualityTab({
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [fixModel, setFixModel] = useState('')
+  // правка идёт моделью: пустой выбор = модель из конфига
+  const chosenModel = fixModel || config.model
+  const canFix = modelRunnable(llama, chosenModel)
   const [think, setThink] = useState<'auto' | 'on' | 'off'>('auto')
   const [dryRun, setDryRun] = useState(false)
   const [issueBusy, setIssueBusy] = useState(false)
@@ -414,6 +420,7 @@ export default function QualityTab({
                 {models.map((model) => (
                   <option key={model.name} value={model.name}>
                     {model.name}
+                    {model.present ? '' : ` — ${t('noGguf')}`}
                   </option>
                 ))}
               </select>
@@ -438,6 +445,14 @@ export default function QualityTab({
               hint={t('dryRunHint')}
             />
 
+            {!canFix && (
+              <Banner kind="err">
+                {llama.binary_found
+                  ? t('modelUnavailable', { name: chosenModel })
+                  : t('binMissing')}
+              </Banner>
+            )}
+
             {fixRunning ? (
               <Btn variant="danger" className="h-10 w-full" onClick={onStop} disabled={job?.status === 'stopping'}>
                 {job?.status === 'stopping' ? <Spinner /> : <IconStopCircle className="h-4 w-4" />}
@@ -448,7 +463,7 @@ export default function QualityTab({
                 variant="primary"
                 className="h-10 w-full"
                 onClick={startFix}
-                disabled={!selected.size || running || busy || !online}
+                disabled={!selected.size || running || busy || !canFix}
               >
                 <IconWand className="h-4 w-4" />
                 {dryRun ? t('dryRunAction') : t('fixSelected', { n: selected.size || '' }).trim()}

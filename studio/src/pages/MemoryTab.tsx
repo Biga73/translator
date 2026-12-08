@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { api, BookDetail, Bootstrap, CharacterRow, errText, Job, ModelInfo, TermRow } from '../api'
+import { api, BookDetail, Bootstrap, CharacterRow, errText, Job, LlamaState, ModelInfo, TermRow } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconStopCircle, IconQuote, IconUser } from '../components/icons-extra'
 import { IconBrain, IconFile, IconSearch, IconSparkles, IconType } from '../icons'
@@ -27,7 +27,7 @@ export default function MemoryTab({
   detail,
   job,
   models,
-  online,
+  llama,
   config,
   busy,
   onBuild,
@@ -37,7 +37,7 @@ export default function MemoryTab({
   detail: BookDetail
   job: Job | null
   models: ModelInfo[]
-  online: boolean
+  llama: LlamaState
   config: Bootstrap['config']
   busy: boolean
   onBuild: (body: Parameters<typeof api.buildMemory>[1]) => void
@@ -55,6 +55,8 @@ export default function MemoryTab({
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const buildRunning = running && job?.kind === 'memory'
+  const analyst = models.find((item) => item.name === model)
+  const canBuild = llama.binary_found && !!analyst?.present
   const sourceChanged = !!memory?.source_changed
   const edited = !!memory?.edited && !sourceChanged
 
@@ -97,6 +99,7 @@ export default function MemoryTab({
             {models.map((item) => (
               <option key={item.name} value={item.name}>
                 {item.name}
+                {item.present ? '' : ` — ${t('noGguf')}`}
               </option>
             ))}
           </select>
@@ -117,8 +120,9 @@ export default function MemoryTab({
           disabled={running}
         />
 
-        {!online && (
-          <Banner kind="err">{t('ollamaOffline')}</Banner>
+        {!llama.binary_found && <Banner kind="err">{t('binMissing', { bin: llama.binary })}</Banner>}
+        {llama.binary_found && !canBuild && (
+          <Banner kind="err">{t('analystMissing', { name: model })}</Banner>
         )}
 
         {sourceChanged && (
@@ -142,7 +146,7 @@ export default function MemoryTab({
             variant={!memory || sourceChanged ? 'primary' : 'ghost'}
             className="h-10 w-full"
             onClick={start}
-            disabled={running || busy || !online}
+            disabled={running || busy || !canBuild}
           >
             <IconBrain className="h-4 w-4" />
             {memory ? t('refreshMemory') : t('buildMemory')}

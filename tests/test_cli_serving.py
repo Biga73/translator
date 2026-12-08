@@ -1,0 +1,333 @@
+"""ctx и слоты сервера берутся из профиля выбранной модели (инварианты 9 и 16).
+
+Раньше `_llm_client` всегда получал явные глобальные дефолты конфига, поэтому
+`--model gemma4-31b` поднимал три слота по 4096 вместо задокументированных одного
+слота по 8192. Раннер же берёт число чанков в полёте из `cfg.parallel`, так что
+оба значения обязаны приходить из профиля — если человек не передал флаг явно.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+import translator.cli as cli
+from translator.cli import main
+from translator.config import Config, load_config, server_spec
+
+from test_repair import FakeClient, prepare_book, write_book
+
+BIG = "one-slot"     # профиль с жёстким потолком: один слот по 8192
+FAST = "many-slots"  # профиль просит больше слотов, чем стоит в глобальном конфиге
+BARE = "no-keys"     # профиль без ctx/parallel — наследует глобальные значения
+
+
+def make_config(tmp_path, **overrides) -> str:
+    """Конфиг с существующими «GGUF» и профилями, заведомо отличающимися от глобалей."""
+    models = {}
+    for name, ctx, parallel in ((BIG, 8192, 1), (FAST, 2048, 4), (BARE, None, None)):
+        gguf = tmp_path / "models" / f"{name}.gguf"
+        gguf.parent.mkdir(parents=True, exist_ok=True)
+        gguf.write_bytes(b"gguf")
+        profile = {"file": str(gguf)}
+        if ctx:
+            profile["ctx"] = ctx
+        if parallel:
+            profile["parallel"] = parallel
+        models[name] = profile
+    data = {
+        "llama_bin": str(__file__),
+        "llama_port": 9099,
+        "model": BIG,
+        "glossary_model": BIG,
+        "num_ctx": 1024,
+        "parallel": 2,
+        "models": models,
+        "tm_path": str(tmp_path / "tm.sqlite3"),
+    }
+    data.update(overrides)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture
+def serving(monkeypatch):
+    """Заглушка HTTP-слоя: собирает ServerSpec, которые CLI попросила поднять."""
+    specs: list = []
+
+    def fake_connect(spec, manager=None, **kwargs):
+        specs.append(spec)
+        return FakeClient()
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    return specs
+
+
+@pytest.fixture
+def runner_parallel(monkeypatch):
+    """Подсматривает cfg.parallel, с которым раннер реально собирает чанки."""
+    seen: list = []
+    original = cli.translate_chapters
+
+    def spy(selected, cfg, *args, **kwargs):
+        seen.append(cfg.parallel)
+        return original(selected, cfg, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "translate_chapters", spy)
+    return seen
+
+
+@pytest.fixture
+def logs(tmp_path, monkeypatch):
+    """Журналы прогона — в тестовый каталог, а не в data/reports репозитория."""
+    monkeypatch.setattr(cli, "run_log_path", lambda path: tmp_path / "book.run.json")
+    monkeypatch.setattr(cli, "issues_log_path", lambda path: tmp_path / "book.issues.jsonl")
+    monkeypatch.setattr(cli, "fixes_log_path", lambda path: tmp_path / "book.fixes.jsonl")
+    monkeypatch.setattr(cli, "fix_issues_log_path", lambda path: tmp_path / "book.fix.issues.jsonl")
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+    return tmp_path
+
+
+def test_translate_takes_ctx_and_slots_from_the_model_profile(tmp_path, logs, serving, runner_parallel):
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path),
+            "translate",
+            str(book),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--model",
+            FAST,
+            "--no-tm",
+        ]
+    )
+
+    assert code == 0
+    assert len(serving) == 1, "перевод обязан попросить ровно один сервер"
+    spec = serving[0]
+    assert spec.alias == FAST
+    assert spec.parallel == 4, "слоты задаёт профиль, а не глобальный cfg.parallel"
+    assert spec.ctx == 2048, "ctx задаёт профиль, а не глобальный cfg.num_ctx"
+    # Инвариант 16: чанков в полёте ровно столько, сколько слотов у сервера.
+    assert runner_parallel == [spec.parallel]
+
+
+def test_explicit_cli_flags_beat_the_profile(tmp_path, logs, serving, runner_parallel):
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path),
+            "translate",
+            str(book),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--model",
+            BIG,
+            "--parallel",
+            "2",
+            "--ctx",
+            "6000",
+            "--no-tm",
+        ]
+    )
+
+    assert code == 0
+    assert serving[0].parallel == 2
+    assert serving[0].ctx == 6000
+    assert runner_parallel == [2], "флаг обязан дойти и до раннера"
+
+
+def test_profile_without_keys_inherits_the_global_values(tmp_path, logs, serving, runner_parallel):
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+    config = make_config(tmp_path)
+
+    code = main(
+        [
+            "--config",
+            config,
+            "translate",
+            str(book),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--model",
+            BARE,
+            "--no-tm",
+        ]
+    )
+
+    assert code == 0
+    cfg = load_config(Path(config))
+    assert serving[0].ctx == cfg.num_ctx == 1024
+    assert serving[0].parallel == cfg.parallel == 2
+    assert runner_parallel == [2]
+
+
+def test_llm_client_writes_the_resolved_slots_back_into_the_config(tmp_path, serving):
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    cfg = Config(
+        models={BIG: {"file": str(gguf), "ctx": 8192, "parallel": 1}},
+        num_ctx=4096,
+        parallel=3,
+        llama_port=9099,
+    )
+
+    cli._llm_client(cfg, BIG)
+
+    assert serving[0].parallel == 1
+    assert serving[0].ctx == 8192
+    assert cfg.parallel == 1, "нитей у раннера должно быть столько же, сколько слотов"
+
+
+def test_memory_and_glossary_keep_their_single_slot(tmp_path, serving):
+    """Инвариант 12: материал идёт целиком, поэтому один слот и запас по ctx."""
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    cfg = Config(
+        models={BIG: {"file": str(gguf), "ctx": 8192, "parallel": 1}},
+        num_ctx=4096,
+        parallel=3,
+        llama_port=9099,
+    )
+
+    cli._llm_client(cfg, BIG, num_ctx=max(cfg.num_ctx, 16384), parallel=1)
+
+    assert serving[0].parallel == 1
+    assert serving[0].ctx == 16384
+
+
+def test_eval_stays_serial_even_when_the_profile_asks_for_slots(tmp_path, serving):
+    seen: list = []
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(cli, "load_testbooks", lambda directory, only=None: [])
+    monkey.setattr(cli, "run_eval", lambda cases, cfg, client: seen.append(cfg.parallel))
+    monkey.setattr(cli, "format_report", lambda report: "отчёт")
+    monkey.setattr(cli, "markdown_report", lambda report: "# отчёт")
+    monkey.setattr(cli, "report_dict", lambda report: {})
+    monkey.setattr(cli, "connect", lambda spec, manager=None, **kwargs: serving.append(spec) or FakeClient())
+    monkey.setattr(cli, "get_manager", lambda **kwargs: object())
+    try:
+        code = main(
+            [
+                "--config",
+                make_config(tmp_path),
+                "eval",
+                "--model",
+                FAST,
+                "--out",
+                str(tmp_path / "eval"),
+            ]
+        )
+    finally:
+        monkey.undo()
+
+    assert code == 0
+    assert serving[0].parallel == 1, "замеры обязаны оставаться сопоставимыми с прежними"
+    assert seen == [1]
+
+
+def test_fix_adopts_the_profile_of_the_model_from_the_run_log(tmp_path, logs, serving, runner_parallel):
+    source, output, database, _blocks, _second, _report, report_json = prepare_book(tmp_path)
+    (logs / "book.run.json").write_text(
+        json.dumps(
+            {
+                "model": BIG,
+                "think": None,
+                "tm": str(database),
+                "source_lang": "en",
+                "target_lang": "ru",
+                "glossary": None,
+                "memory": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path, model=BARE),
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+            "--kinds",
+            "не переведено",
+        ]
+    )
+
+    assert code == 0
+    assert serving[0].alias == BIG, "правка чинит той же моделью, что переводила"
+    assert serving[0].parallel == 1
+    assert serving[0].ctx == 8192
+    assert runner_parallel == [1]
+
+
+def test_models_and_check_print_the_profile_values(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_live_server", lambda cfg: {"state": "down", "alias": "", "file": ""})
+    config = make_config(tmp_path)
+
+    assert main(["--config", config, "models"]) == 0
+    printed = capsys.readouterr().out
+    assert re.search(rf"{BIG} — \S+ \(.*\), шаблон: нет, draft: нет, ctx 8192×1", printed), printed
+    assert re.search(rf"{FAST} — .*ctx 2048×4", printed), printed
+    assert re.search(rf"{BARE} — .*ctx 1024×2", printed), "профиль без ключей наследует глобали"
+
+    assert main(["--config", config, "check"]) == 0
+    checked = capsys.readouterr().out
+    assert f"Перевод: '{BIG}' — 1 × ctx 8192 (всего 8192), источник: профиль" in checked
+    assert "Проблемы:" not in checked
+
+
+def test_check_names_the_source_when_the_profile_is_silent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_live_server", lambda cfg: {"state": "down", "alias": "", "file": ""})
+    # 4096 × 5 слотов = 20480 токенов контекста — на 24 ГБ KV-память вытеснит слои.
+    config = make_config(tmp_path, model=BARE, num_ctx=4096, parallel=5)
+
+    assert main(["--config", config, "check"]) == 0
+    printed = capsys.readouterr().out
+    assert "Перевод: 'no-keys' — 5 × ctx 4096 (всего 20480)" in printed, printed
+    assert "глобальные num_ctx/parallel — профиль их не задаёт" in printed, printed
+    assert "Внимание:" in printed and "20480" in printed, printed
+
+
+def test_dry_run_never_touches_the_llm_layer(tmp_path, logs, monkeypatch):
+    def no_client(*args, **kwargs):  # pragma: no cover - вызов означает провал теста
+        pytest.fail("dry-run обязан вернуться до поднятия llama-server")
+
+    monkeypatch.setattr(cli, "_llm_client", no_client)
+    monkeypatch.setattr(cli, "load_testbooks", lambda directory, only=None: [])
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+    common = ["--config", make_config(tmp_path)]
+
+    assert main([*common, "translate", str(book), "--dry-run", "--no-tm"]) == 0
+    assert main([*common, "memory", str(book), "--dry-run"]) == 0
+    assert main([*common, "glossary", str(book), "--dry-run"]) == 0
+    assert main([*common, "index", str(book), "--dry-run"]) == 0
+    assert main([*common, "eval", "--dry-run"]) == 0
+
+
+def test_server_spec_remains_the_single_resolver(tmp_path):
+    cfg = load_config(Path(make_config(tmp_path)))
+    assert server_spec(cfg, BIG).parallel == 1
+    assert server_spec(cfg, BIG, parallel=3).parallel == 3
+    assert server_spec(cfg, BARE).parallel == cfg.parallel == 2

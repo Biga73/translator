@@ -1,4 +1,4 @@
-import { makePack } from './pack'
+import { makePack, Params } from './pack'
 
 // Экран памяти книги: сборка, состояние файла, персонажи, термины, стиль.
 // Значения из YAML (имена, термины, заметки о стиле) и название модели — данные
@@ -15,7 +15,11 @@ export const memory = makePack(
     freshHint: 'Удалит текущую память и пройдёт книгу с нуля; без этого новые имена добавятся к старым',
     thinkLabel: 'Размышления модели',
     thinkHint: 'Медленнее, иногда аккуратнее на спорных именах',
-    ollamaOffline: 'Ollama недоступна — построение памяти требует локальную модель.',
+    noGguf: 'нет GGUF',
+    binMissing: (p: Params) =>
+      `Не найден llama-server: ${p.bin}. Укажите llama_bin в configs/default.yaml.`,
+    analystMissing: (p: Params) =>
+      `Модель-аналитик «${p.name}» недоступна: нет профиля или файла GGUF — память не построить.`,
     sourceChangedNote: 'Файл книги изменился после сборки памяти — обновите её, чтобы имена и термины соответствовали новому тексту.',
     editedNote: 'YAML памяти правили после сборки — правки уже применяются при переводе. «Обновить память» добавит к ним новые находки.',
     stopping: 'Останавливаю…',
@@ -67,7 +71,10 @@ export const memory = makePack(
     freshHint: 'Deletes the current memory and rereads the book; otherwise new names are added to the old ones',
     thinkLabel: 'Model reasoning',
     thinkHint: 'Slower, sometimes tidier on ambiguous names',
-    ollamaOffline: 'Ollama is unavailable — building memory needs a local model.',
+    noGguf: 'no GGUF',
+    binMissing: (p: Params) => `llama-server is not found: ${p.bin}. Set llama_bin in configs/default.yaml.`,
+    analystMissing: (p: Params) =>
+      `The analyst model "${p.name}" is unavailable: no profile or no GGUF file, so memory cannot be built.`,
     sourceChangedNote: 'The book file changed after the memory was built — refresh it so names and terms match the new text.',
     editedNote: 'The memory YAML was edited after the build — those edits already apply when translating. "Refresh memory" only adds new findings.',
     stopping: 'Stopping…',

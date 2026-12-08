@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, BookDetail, Bootstrap, errText, Job, ModelInfo } from '../api'
+import { api, BookDetail, Bootstrap, errText, Job, llamaUsable, ModelInfo } from '../api'
 import { Cover } from '../Cover'
 import { useInterval, useJob } from '../hooks'
 import { IconAlertCircle, IconArrowLeft, IconBrain, IconFolder, IconList, IconShield, IconSparkles } from '../icons'
@@ -164,8 +164,8 @@ export default function BookPage({
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const othersBusy = !!active && active.book_id !== id
-  const online = bootstrap.ollama.online
-  const models: ModelInfo[] = bootstrap.ollama.models
+  const llama = bootstrap.llama
+  const models: ModelInfo[] = llama.models
 
   useInterval(() => load(true), 15000, running)
 
@@ -362,7 +362,7 @@ export default function BookPage({
                     size="sm"
                     variant="primary"
                     onClick={() => startTranslate()}
-                    disabled={running || !online}
+                    disabled={running || !llamaUsable(llama)}
                     title={othersBusy ? t('hintQueueTranslate') : t('hintFullRun')}
                   >
                     {running && job?.kind === 'translate' ? (
@@ -446,7 +446,7 @@ export default function BookPage({
           job={job}
           models={models}
           languages={bootstrap.config.languages}
-          online={online}
+          llama={llama}
           options={options}
           onOptions={setOptions}
           onStart={startTranslate}
@@ -461,7 +461,8 @@ export default function BookPage({
           detail={detail}
           job={job}
           models={models}
-          online={online}
+          llama={llama}
+          config={bootstrap.config}
           busy={othersBusy}
           onAudit={startAudit}
           onFix={startFix}
@@ -475,7 +476,7 @@ export default function BookPage({
           detail={detail}
           job={job}
           models={models}
-          online={online}
+          llama={llama}
           config={bootstrap.config}
           busy={othersBusy}
           onBuild={startMemory}

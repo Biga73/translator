@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, Bootstrap, errText, Job } from './api'
+import { api, Bootstrap, errText, Job, serverState } from './api'
 import { useInterval } from './hooks'
 import { IconBook, IconRefresh, IconServer, IconSettings, IconSparkles } from './icons'
 import { Bar, Btn, Pill, Spinner, cx, formatDuration, jobStage, pct } from './ui'
@@ -211,6 +211,8 @@ function Sidebar({
   const t = useT('shell')
   const tc = useT('common')
   const formatNumber = useNumberFormatter()
+  const llama = bootstrap.llama
+  const server = serverState(llama)
   return (
     <aside className="fixed inset-y-0 left-0 z-20 hidden w-[248px] flex-col border-r border-white/[0.05] bg-ink-900/80 backdrop-blur-xl lg:flex">
       <div className="flex items-center gap-3 px-5 pb-5 pt-6">
@@ -314,16 +316,23 @@ function Sidebar({
 
       <div className="border-t border-white/[0.05] p-3">
         <div className="flex items-center gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
-          <IconServer className={cx('h-4 w-4', bootstrap.ollama.online ? 'text-emerald-300' : 'text-rose-300')} />
+          <IconServer
+            className={cx(
+              'h-4 w-4',
+              server === 'ready' ? 'text-emerald-300' : server === 'loading' ? 'text-amber-300' : 'text-slate-500',
+            )}
+          />
           <div className="min-w-0 flex-1">
-            <div className="text-[10.5px] font-medium text-slate-300">Ollama</div>
+            <div className="text-[10.5px] font-medium text-slate-300">llama-server</div>
             <div className="truncate text-[9.5px] text-slate-600">
-              {bootstrap.ollama.online
-                ? t('modelsCount', {
-                    url: bootstrap.config.ollama_url.replace('http://', ''),
-                    n: bootstrap.ollama.models.length,
+              {server === 'ready'
+                ? t('serverLoaded', {
+                    url: llama.llama_url.replace('http://', ''),
+                    alias: llama.alias || tc('unknown'),
                   })
-                : tc('offline')}
+                : server === 'loading'
+                  ? t('serverLoading', { url: llama.llama_url.replace('http://', '') })
+                  : t('serverIdle')}
             </div>
           </div>
           <button

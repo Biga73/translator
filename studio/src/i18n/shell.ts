@@ -1,4 +1,4 @@
-import { enPlural, makePack, Params, ruPlural } from './pack'
+import { makePack, Params } from './pack'
 
 export const shell = makePack(
   {
@@ -16,7 +16,9 @@ export const shell = makePack(
     countTranslated: 'Переведено',
     countMemory: 'Память книг',
     countTm: 'Записей в TM',
-    modelsCount: (p: Params) => `${p.url} · ${ruPlural(p.n, 'модель', 'модели', 'моделей')}`,
+    serverLoaded: (p: Params) => `${p.url} · ${p.alias}`,
+    serverLoading: (p: Params) => `${p.url} · грузит модель`,
+    serverIdle: 'Сервер не запущен — поднимется сам под задачу',
     refreshState: 'Обновить состояние',
     fullyOffline: 'полностью офлайн',
     connecting: 'Подключаюсь к локальному серверу…',
@@ -41,7 +43,9 @@ export const shell = makePack(
     countTranslated: 'Translated',
     countMemory: 'Book memories',
     countTm: 'TM records',
-    modelsCount: (p: Params) => `${p.url} · ${enPlural(p.n, 'model', 'models')}`,
+    serverLoaded: (p: Params) => `${p.url} · ${p.alias}`,
+    serverLoading: (p: Params) => `${p.url} · loading model`,
+    serverIdle: 'Server is not running — it starts on its own for a job',
     refreshState: 'Refresh status',
     fullyOffline: 'fully offline',
     connecting: 'Connecting to the local server…',

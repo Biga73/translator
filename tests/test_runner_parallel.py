@@ -8,7 +8,7 @@ import pytest
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
-from translator.llm.client import ChatResult, OllamaError
+from translator.llm.client import ChatResult, LlamaError
 from translator.pipeline.runner import translate_chapters
 from translator.tm.store import TranslationMemory
 
@@ -48,7 +48,7 @@ class ThreadSafeFake:
             # Хук срабатывает до задержки: сигнал остановки рождается, пока чанки ещё в полёте.
             self.on_call(number)
         if self.fail_on and self.fail_on in user and "[[" in user:
-            raise OllamaError("нет ответа по чанку")
+            raise LlamaError("нет ответа по чанку")
         markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
         if markers and not self.garbage:
             text = "\n".join(f"[[{number}]] RU:{content}" for number, content in markers)

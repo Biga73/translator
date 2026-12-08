@@ -1,0 +1,9 @@
+{#- system и user идут отдельными ходами user: перенос шаблона Ollama (Modelfile TEMPLATE) в jinja. Родной шаблон
+    TranslateGemma требует source_lang_code/target_lang_code и не оставляет места для наших правил
+    про маркеры [[n]] и ⟦n⟧. -#}
+{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' or message['role'] == 'system' %}<start_of_turn>user
+{{ message['content'] }}<end_of_turn>
+{% if loop.last %}<start_of_turn>model
+{% endif %}{% elif message['role'] == 'assistant' %}<start_of_turn>model
+{{ message['content'] }}{% if not loop.last %}<end_of_turn>
+{% endif %}{% endif %}{% endfor %}
