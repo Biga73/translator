@@ -15,6 +15,8 @@ data/reports/*
 data/audit/*
 data/studio/*
 data/models/*
+# Резервные копии готовых EPUB перед точечной правкой: внутри тексты книг.
+data/backup/*
 data/*.sqlite3
 data/*.sqlite3-wal
 data/*.sqlite3-shm
