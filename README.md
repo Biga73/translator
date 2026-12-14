@@ -50,8 +50,11 @@ git clone https://github.com/Biga73/translator.git
 cd translator
 uv venv
 .venv\Scripts\activate
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev,studio]"
 ```
+
+`dev` — pytest для тестов, `studio` — fastapi, uvicorn и pywebview для GUI (`studio.cmd`).
+Без `studio` перевод работает, а студия падает на `No module named 'fastapi'`.
 
 Дальше программа сама добирает то, на что ссылается конфиг, — только недостающее:
 
@@ -207,11 +210,13 @@ translator translate data\input\my-book.epub --to ru
 
 ```bat
 studio.cmd
-rem или
+rem или то же самое без батника:
 .venv\Scripts\activate
-uv pip install -e ".[studio]"
 translator-studio
 ```
+
+Extra `studio` уже вошёл в команду установки. Если ставили только `.[dev]`, добавьте его:
+`uv pip install -e ".[studio]"` — иначе студия не найдёт fastapi.
 
 - Открывается нативное окно pywebview; если pywebview не установлен, студия
   поднимает сервер и открывает браузер. API слушает `127.0.0.1:8765`, наружу

@@ -4,6 +4,27 @@
 «Изменено» — поведение существующих, «Исправлено» — ошибки. С 07.12.2026
 репозиторий публичный и версии ведутся тегами (`v0.1.0` и далее).
 
+## 2026-12-14
+
+### Изменено
+
+- **Установка одной командой сразу включает студию.** В README и AGENTS.md команда
+  установки — `uv pip install -e ".[dev,studio]"`. Extra `studio` (fastapi, uvicorn,
+  pywebview) раньше значился только отдельным шагом в разделе «Студия», поэтому кто
+  следовал блоку установки до буквы, получал при запуске `studio.cmd` мёртвую студию:
+  сервер не отвечал на `/api/health` 30 с и процесс выходил с `ImportError: No module
+  named 'fastapi'`. В разделе «Студия» переустановка extra убрана — остались `studio.cmd`
+  и `translator-studio`, а добор `.[studio]` упомянут на случай установки только `.[dev]`.
+
+### Проверено
+
+- На чистом клоне `F:\translator`, где `.venv` был пуст (только pip и setuptools — отсюда
+  и `ModuleNotFoundError: No module named 'translator'` при `studio.cmd`):
+  `uv pip install -e ".[dev,studio]"` ставит пакет и все extra-зависимости, появляется
+  `translator.exe` и `translator-studio.exe`, `translator doctor` и `check` зелёные,
+  временный `uvicorn translator.studio.server:app` на `127.0.0.1:8765` отвечает 200 на
+  `/api/health` и отдаёт собранный `studio/dist`. Процесс снят, порт свободен.
+
 ## 2026-12-08
 
 ### Добавлено

@@ -50,7 +50,7 @@ Windows, Python 3.11 в venv, который создаёт uv. **Без Docker,
 ```bat
 uv venv                             :: Python 3.11 ставит сам uv, отдельно его не нужно
 .venv\Scripts\activate
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev,studio]"   :: dev — pytest, studio — fastapi/uvicorn/pywebview
 translator doctor                   :: разбор машины и какая ступень ей подходит
 translator weights --list           :: весь каталог: что и откуда качается, файлы не трогает
 translator weights                  :: недостающее для model/glossary_model и llama-server
