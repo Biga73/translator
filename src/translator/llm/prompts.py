@@ -43,6 +43,8 @@ def system_prompt(source_lang: str, target_lang: str) -> str:
         f"into {lang_name(target_lang)}.\n"
         "Translate faithfully and naturally, preserving the author's tone.\n"
         "Rules:\n"
+        "- Translate, do not reply: a block answering a question in the previous block\n"
+        "  is still text to render, not a question to answer.\n"
         "- Never add, omit, merge, split, explain or summarize content.\n"
         "- Preserve names, numbers, dates, units and punctuation.\n"
         "- Keep the block structure: one translated block per source block.\n"
