@@ -43,6 +43,7 @@ from .memory.glossary import BATCH_SIZE, GLOSSARY_NUM_CTX, build_glossary
 from .memory.index import book_stats, index_book, load_candidates, save_candidates
 from .pipeline.runner import Stats, translate_chapters
 from .quality.audit import audit_books, format_report as format_audit_report
+from .quality.semantic import scan_semantic
 from .quality.repair import collect_sources, load_findings, select_findings
 from .quality.runlog import (
     IssueLog,
@@ -200,6 +201,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strict", action="store_true", help="предупреждения тоже считать ошибкой"
     )
     audit.add_argument("--no-glossary", action="store_true", help="не проверять глоссарий")
+    audit.add_argument(
+        "--semantic",
+        action="store_true",
+        help=(
+            "судьёй сравнить каждый блок с исходником: медленно, требует сервера модели, "
+            "замечания идут предупреждениями"
+        ),
+    )
+    audit.add_argument("--semantic-model", help="профиль судьи (по умолчанию рабочая модель)")
+    audit.add_argument(
+        "--semantic-workers", type=int, help="запросов судьи в полёте (по умолчанию — слоты профиля)"
+    )
 
     fix = sub.add_parser(
         "fix", help="перевести заново только проблемные блоки (по отчёту audit)"
@@ -305,6 +318,7 @@ def _llm_client(
     num_ctx: int | None = None,
     parallel: int | None = None,
     think: bool | None = None,
+    temperature: float | None = None,
 ) -> LlamaClient:
     """Поднять llama-server под профиль модели и вернуть клиента.
 
@@ -327,7 +341,7 @@ def _llm_client(
     return connect(
         spec,
         manager,
-        temperature=cfg.temperature,
+        temperature=cfg.temperature if temperature is None else temperature,
         timeout=cfg.timeout,
         think=think,
     )
@@ -926,6 +940,30 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         memory=memory,
         chapter_limit=args.chapters,
     )
+    if args.semantic:
+        cfg = load_config(Path(args.config) if args.config else None)
+        client = _llm_client(
+            cfg,
+            args.semantic_model,
+            parallel=args.semantic_workers,
+            think=False,
+            temperature=0.0,
+        )
+        result = scan_semantic(
+            args.source,
+            args.output,
+            client,
+            chapter_limit=args.chapters,
+            workers=max(1, cfg.parallel),
+            progress=lambda done, total: print(f"\r  судья: {done}/{total}", end="", flush=True),
+        )
+        report.findings.extend(result.findings)
+        print()
+        print(
+            f"Смысл: проверено {result.checked}, подозрительных {len(result.findings)}, "
+            f"без ответа {result.unknown}, ошибок запросов {result.errors} "
+            f"({result.seconds / 60:.1f} мин)"
+        )
     print(format_audit_report(report, args.max_examples))
     if args.json:
         path = Path(args.json)

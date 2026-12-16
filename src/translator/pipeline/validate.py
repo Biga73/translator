@@ -30,6 +30,21 @@ AI_IDENTITY_RE = re.compile(
     r"as an ai|i(?:'m| am) an? ai|language model|языковая модель|искусственный интеллект",
     re.IGNORECASE,
 )
+# Подсказка вместо перевода. Блок памяти и глоссарий подаются моделью строками
+# «- Оригинал → Перевод» под заголовком, и иногда ответ состоял из самой этой
+# подсказки: 33 таких блока в одиннадцати готовых книгах, и каждый ушёл в память
+# переводов, откуда расходился по остальным. Стрелки в прозе не бывает, но
+# требование заголовка сужает ложные срабатывания; русские заголовки модель
+# переворачивает по-своему («ПАМЯТЬ КНИГ», «ВОСПОМИНАНИЯ О КНИГЕ»), поэтому
+# ловятся только «Термины:»/«Персонажи:» — они встречались во всех 33 блоках.
+SCAFFOLD_ARROW = "→"
+SCAFFOLD_HEADER_RE = re.compile(
+    r"BOOK MEMORY|must be followed exactly"
+    r"|fixed translations|do not translate these names"
+    r"|Термины\s*:|Персонажи\s*:|Стиль\s*:|Диалог\s*:"
+    r"|Terms\s*:|Characters\s*:|Style\s*:|Dialogue\s*:",
+    re.IGNORECASE,
+)
 # Целевые языки пайплайна кириллические (ru, uk): ответ без единой кирилличной
 # буквы — не перевод, а фраза самой модели («I cannot do that»).
 CYRILLIC_RE = re.compile(r"[а-яёіїєґ]", re.IGNORECASE)
@@ -54,6 +69,8 @@ def translation_problem(
         return "в переводе остались служебные маркеры [[n]]"
     if MALFORMED_CLOSING.search(text):
         return "в переводе остались служебные маркеры"
+    if SCAFFOLD_ARROW in text and SCAFFOLD_HEADER_RE.search(text):
+        return "в переводе подсказка вместо перевода"
     if same_translation(source, translation):
         if is_verbatim(source, keep):
             return None

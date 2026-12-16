@@ -68,6 +68,7 @@ translator glossary data\input\book.epub
 translator glossary data\input\book.epub --limit 40 --fresh
 translator audit data\input\book.epub data\output\book.ru.epub
 translator audit data\input\book.epub data\output\book.ru.epub --chapters 3
+translator audit data\input\book.epub data\output\book.ru.epub --semantic
 translator fix data\input\book.epub
 translator fix data\input\book.epub --dry-run
 translator fix data\input\book.epub --severity all --kinds числа,длина
@@ -124,6 +125,7 @@ src/translator/
   memory/glossary.py — батч-классификация кандидатов LLM → YAML, checkpoint/resume
   quality/qa.py     — проверки пустых/непереведённых/аномальных сегментов
   quality/audit.py  — пост-аудит EPUB: блоки, числа, латиница, inline, глоссарий
+  quality/semantic.py — смысловая проверка судьёй: пары «исходник / перевод», счётчик предложений
   quality/repair.py — выбор замечаний аудита и привязка к исходным блокам
   quality/runlog.py — журналы прогона, замечаний и правок в data/reports
   evaluation/corpus.py — эталоны из testbooks/manifest.json, группы выравнивания
@@ -168,6 +170,8 @@ studio/              — React 18 + Vite + TypeScript + Tailwind (сборка �
    и не подаются модели вместе с исходником. Единица сравнения — не абзац, а
    `alignment_groups` из `manifest.json`: индексы там абсолютные, смещение —
    `en_start_index` / `ru_start_index`. Оценка идёт без TM и без глоссария.
+   Строки исходников в тестах и в отчётах — выдуманные, с той же структурой, но
+   не дословные цитаты переведённых книг: репозиторий публичный.
 8. **chrF — основная метрика, BLEU справочная.** Опубликованные переводы
    перефразируют исходник, поэтому словесные совпадения занижены. Высокий
    `заимств.` (доля 8-словных n-грамм, совпавших с эталоном) означает

@@ -178,6 +178,46 @@ class AuditReport:
         return data
 
 
+def block_pairs(
+    source_path: str | Path,
+    output_path: str | Path,
+    chapter_limit: int | None = None,
+) -> list[tuple[int, int, str, str]]:
+    """Пары «исходник / перевод» по блочным элементам: глава, блок, тексты.
+
+    Глава с расхождением структуры пропускается целиком — в ней блоки не
+    гарантированно соответствуют друг другу. Формальный аудит сообщает о таком
+    расхождении замечанием «структура», поэтому здесь оно только молча
+    отбрасывается.
+    """
+    source = load_document(source_path)
+    output = load_document(output_path)
+    chapters = list(zip(source.chapters, output.chapters))
+    if chapter_limit:
+        chapters = chapters[:chapter_limit]
+
+    pairs: list[tuple[int, int, str, str]] = []
+    for chapter_index, (source_chapter, output_chapter) in enumerate(chapters):
+        if len(source_chapter.elements) != len(output_chapter.elements):
+            continue
+        if [element_name(element) for element in source_chapter.elements] != [
+            element_name(element) for element in output_chapter.elements
+        ]:
+            continue
+        for block_index, (source_element, output_element) in enumerate(
+            zip(source_chapter.elements, output_chapter.elements)
+        ):
+            pairs.append(
+                (
+                    chapter_index,
+                    block_index,
+                    _normalized(element_text(source_element)),
+                    _normalized(element_text(output_element)),
+                )
+            )
+    return pairs
+
+
 def audit_books(
     source_path: str | Path,
     output_path: str | Path,
