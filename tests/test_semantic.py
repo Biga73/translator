@@ -80,6 +80,12 @@ def run(monkeypatch, pairs, responder, **kwargs):
     return scan_semantic("source.epub", "target.epub", FakeClient(responder), **kwargs)
 
 
+def test_judge_prompt_treats_a_merged_pair_as_complete():
+    # Без этой оговорки судья помечал склейку двух коротких фраз как пропуск: 13 пометок
+    # из 34 на живой книге. Правка формулировки — это замер на GPU, а не косметика.
+    assert "joins two English sentences" in semantic.JUDGE_SYSTEM
+
+
 def test_verdict_reads_the_first_word():
     assert verdict("yes") == "yes"
     assert verdict("Yes.") == "yes"

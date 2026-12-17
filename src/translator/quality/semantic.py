@@ -63,13 +63,23 @@ def count_sentences(text: str) -> int:
 # примеров девять оказались годным переводом. Оговорку про добавленный смысл убрали
 # после живого прогона: она помечала верный перевод, где русский лишь дописал
 # уточняющее слово, которое английский оставляет неявным.
+#
+# Оговорка про слияние предложений добавлена 2026-12-18 по живому прогону (50 глав,
+# 2715 пар, 34 пометки). Тринадцать пометок приходились на блоки, где русский склеивает
+# два английских предложения в одно: счётчик видит в этом потерю, перевод — нет.
+# С оговоркой шесть из тринадцати стали «yes», семь остались — в трёх судья цепляется за
+# реальные смысловые сдвиги рядом со склейкой, в остальных просто строга. Контроль на
+# двенадцати блоках этой же книги с вырезанным предложением ловит 12 из 12 и с новой
+# формулировкой, годные пары тоже остаются «yes»; одну верную пометку оговорка сняла —
+# переспрос одним словом, переведённый не тем словом.
 JUDGE_SYSTEM = (
     "You compare an English sentence with its Russian translation. "
     "Answer with exactly one word: yes or no.\n"
     "\n"
     "Count the sentences in the English and look for each of them in the Russian. A "
     "sentence or a clause of the English that has no counterpart in the Russian makes "
-    "the translation incomplete.\n"
+    "the translation incomplete. Two short English sentences answered by one Russian "
+    "sentence is not a loss: judge the statements, not the numbering.\n"
     "\n"
     "Answer no when:\n"
     "- at least one sentence or clause of the English is missing in the Russian;\n"
@@ -79,8 +89,9 @@ JUDGE_SYSTEM = (
     "\n"
     "Answer yes when the Russian carries the meaning of the English, even if it is "
     "shorter (Russian is more compact), uses different punctuation, is a short correct "
-    "reply, keeps a name or a number in English, or adds a clarifying word — a pronoun "
-    "or a preposition — that the English leaves implicit."
+    "reply, keeps a name or a number in English, adds a clarifying word — a pronoun "
+    "or a preposition — that the English leaves implicit, or joins two English "
+    "sentences into one while keeping both statements."
 )
 
 JUDGE_USER = (
