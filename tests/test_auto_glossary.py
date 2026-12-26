@@ -258,3 +258,28 @@ def test_lowercase_candidates_skip_common_speech():
     found = {candidate.text for candidate in lowercase_candidates(text)}
     assert "don't know" not in found
     assert "know what" not in found
+
+
+def test_ngram_requires_adjacent_words():
+    """Заглавный токен между словами разрывает n-грамму: «heavy John water»
+    не даёт «heavy water» — слова не соседи исходника."""
+    text = "It was heavy John water after the rain. " * 8
+    found = {candidate.text for candidate in lowercase_candidates(text)}
+    assert "heavy water" not in found
+
+
+def test_ngram_does_not_cross_punctuation():
+    """Знак между словами — тоже разрыв: «heavy, cold water» не собирает
+    «heavy cold» и «heavy water» из несмежных слов."""
+    text = "The heavy, cold water rose. " * 8
+    found = {candidate.text for candidate in lowercase_candidates(text)}
+    assert "heavy water" not in found
+    assert "heavy cold" not in found
+
+
+def test_ngram_does_not_cross_block_boundary():
+    """Блоки склеиваются переносом строки: слова по разные стороны границы
+    не соседи, и термин через неё не собирается."""
+    text = "The mine was heavy\nwater flooded the shaft. " * 8
+    found = {candidate.text for candidate in lowercase_candidates(text)}
+    assert "heavy water" not in found

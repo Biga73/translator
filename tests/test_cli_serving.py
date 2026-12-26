@@ -494,3 +494,91 @@ def test_check_fails_loudly_on_an_unsupported_profile_key(tmp_path, monkeypatch,
     err = capsys.readouterr().err
     assert "models.m" in err and "top_k" in err, err
     assert "Traceback" not in err, "неверный конфиг — сообщение, а не падение"
+
+
+class _MemoryReplyClient:
+    """Клиент, отвечающий готовой Book Memory: анализатору хватает одной реплики."""
+
+    model = BIG
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def chat(self, system, user, json_format=False, max_tokens=None):
+        self.calls.append(
+            {"json_format": json_format, "max_tokens": max_tokens}
+        )
+        from translator.llm.client import ChatResult
+
+        return ChatResult(
+            text=json.dumps(
+                {
+                    "characters": [{"name": "Ann", "translation": "Энн"}],
+                    "terms": [{"original": "Bomb Light", "translation": "Свет бомбы"}],
+                    "style": ["Dry."],
+                    "dialogue": ["Dashes."],
+                    "chapter_summaries": ["Start."],
+                }
+            ),
+            seconds=0.1,
+        )
+
+
+def _memory_stub(monkeypatch, specs):
+    client = _MemoryReplyClient()
+
+    def fake_connect(spec, manager=None, **kwargs):
+        specs.append(spec)
+        return client
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    return client
+
+
+def test_memory_sizes_window_from_material_not_a_ceiling(tmp_path, monkeypatch, capsys):
+    """Окно слота для анализатора считается из фактической выжимки: профиль с
+    окном 8192 остаётся при 8192, а не раздувается до константы 16384."""
+    specs: list = []
+    client = _memory_stub(monkeypatch, specs)
+    book = tmp_path / "book.epub"
+    write_book(book, ["Hello world.", "Second block."])
+    out = tmp_path / "memory.yaml"
+
+    assert main(["--config", make_config(tmp_path), "memory", str(book), "--out", str(out)]) == 0
+    assert specs[0].ctx == 8192, "профильное окно не расширяется без нужды"
+    assert specs[0].parallel == 1, "выжимка — один запрос, слоты не плодятся"
+    assert "Внимание: окно сервера" not in capsys.readouterr().out
+    # Предел генерации — от числа глав, не от размера промпта: пара «выжимка +
+    # ответ» обязана влезть в окно (иначе JSON резался по краю контекста).
+    from translator.memory.analyzer import analyzer_output_budget
+
+    assert client.calls[0]["max_tokens"] == analyzer_output_budget(1)
+
+
+def test_memory_warns_when_window_exceeds_profile(tmp_path, monkeypatch, capsys):
+    """Профиль без ctx наследует глобальные 1024: выжимке этого мало, окно
+    поднимается — и подъем обязан быть видимым, потому что профиль мерил пик
+    VRAM при своём окне."""
+    specs: list = []
+    _memory_stub(monkeypatch, specs)
+    book = tmp_path / "book.epub"
+    write_book(book, ["Hello world.", "Second block."])
+    out = tmp_path / "memory.yaml"
+
+    config = make_config(tmp_path, model=BARE, glossary_model=BARE)
+    assert main(["--config", config, "memory", str(book), "--out", str(out)]) == 0
+
+    from translator.documents.epub import EpubDocument
+    from translator.memory.analyzer import (
+        MATERIAL_BUDGET,
+        analyzer_num_ctx,
+        build_material,
+    )
+
+    material = build_material(EpubDocument(book).chapters, MATERIAL_BUDGET)
+    expected = max(1024, analyzer_num_ctx(material, 1))
+    assert specs[0].ctx == expected, "окно считается из выжимки, а не с потолка"
+    printed = capsys.readouterr().out
+    assert f"окно сервера {expected} токенов" in printed
+    assert "2048" in printed, "в предупреждении видно профильное окно"

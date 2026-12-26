@@ -231,6 +231,27 @@ def index_text(text: str, min_count: int = 2, max_contexts: int = 2) -> list[Can
     return result
 
 
+def adjacent_runs(sentence: str) -> list[list[re.Match[str]]]:
+    """Максимальные серии соседних строчных слов: между соседями — только
+    пробелы и табы.
+
+    N-грамма обязана быть соседствами исходника. Пропущенный между словами
+    токен («heavy John water» без John), знак («heavy, cold water») или
+    перенос строки (слова из разных блоков) разрывают серию — иначе ложная
+    «heavy water» собиралась бы из несмежных слов.
+    """
+    runs: list[list[re.Match[str]]] = []
+    run: list[re.Match[str]] = []
+    for match in LOWER_WORD_RE.finditer(sentence):
+        if run and re.search(r"[^ \t]", sentence[run[-1].end() : match.start()]):
+            runs.append(run)
+            run = []
+        run.append(match)
+    if run:
+        runs.append(run)
+    return runs
+
+
 def lowercase_candidates(
     text: str,
     min_count: int = 8,
@@ -243,23 +264,24 @@ def lowercase_candidates(
     contexts: dict[str, list[str]] = {}
 
     for sentence in split_sentences(text):
-        words = [match.group(0) for match in LOWER_WORD_RE.finditer(sentence)]
-        for size in range(2, max_n + 1):
-            for start in range(len(words) - size + 1):
-                gram = words[start : start + size]
-                folded = [word.casefold().replace("’", "'") for word in gram]
-                if any(len(word) < 3 for word in folded):
-                    continue
-                if any("'" in word for word in folded):
-                    continue
-                if any(word in STOPWORDS or word in COMMON_WORDS for word in folded):
-                    continue
-                phrase = " ".join(gram)
-                key = phrase.casefold()
-                counter[key] += 1
-                surfaces.setdefault(key, Counter())[phrase] += 1
-                if key not in contexts:
-                    contexts[key] = [_sentence_for(sentence)]
+        for run in adjacent_runs(sentence):
+            words = [match.group(0) for match in run]
+            for size in range(2, max_n + 1):
+                for start in range(len(words) - size + 1):
+                    gram = words[start : start + size]
+                    folded = [word.casefold().replace("’", "'") for word in gram]
+                    if any(len(word) < 3 for word in folded):
+                        continue
+                    if any("'" in word for word in folded):
+                        continue
+                    if any(word in STOPWORDS or word in COMMON_WORDS for word in folded):
+                        continue
+                    phrase = " ".join(gram)
+                    key = phrase.casefold()
+                    counter[key] += 1
+                    surfaces.setdefault(key, Counter())[phrase] += 1
+                    if key not in contexts:
+                        contexts[key] = [_sentence_for(sentence)]
 
     result = [
         Candidate(
@@ -276,13 +298,28 @@ def lowercase_candidates(
     return result[:limit]
 
 
+def _book_text(chapters: list[Chapter]) -> str:
+    """Текст книги для индексатора: блоки через перенос строки.
+
+    Пробелы внутри блока схлопываются — как это делает читалка, поэтому
+    «heavy\nwater» внутри абзаца остаётся соседями. Перенос между блоками
+    сохраняется: он граница абзаца, и n-грамма через него не собирается
+    (adjacent_runs разрывает серию на не-пробельном знаке).
+    """
+    return "\n".join(
+        " ".join(strip_tokens(block).split())
+        for chapter in chapters
+        for block in chapter.texts()
+    )
+
+
 def index_book(
     chapters: list[Chapter],
     min_count: int = 2,
     lowercase_min_count: int = 8,
     max_lowercase: int = 200,
 ) -> list[Candidate]:
-    text = "\n".join(strip_tokens(block) for chapter in chapters for block in chapter.texts())
+    text = _book_text(chapters)
     candidates = index_text(text, min_count=min_count)
     if lowercase_min_count > 0:
         known = {candidate.text.casefold() for candidate in candidates}
@@ -296,7 +333,7 @@ def index_book(
 
 
 def book_stats(chapters: list[Chapter]) -> tuple[int, int]:
-    text = "\n".join(strip_tokens(block) for chapter in chapters for block in chapter.texts())
+    text = _book_text(chapters)
     return len(text), len(text.split())
 
 

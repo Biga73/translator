@@ -35,7 +35,7 @@ from .llm.server import get_manager
 from .llm.prompts import ensure_lang
 from .memory.analyzer import (
     MATERIAL_BUDGET,
-    MEMORY_NUM_CTX,
+    analyzer_num_ctx,
     analyze_book,
     build_material,
     default_memory_path,
@@ -739,20 +739,42 @@ def _cmd_memory(args: argparse.Namespace) -> int:
     author = document.metadata("creator")
     print(f"Книга: {document.path.name}, глав: {len(chapters)}, бюджет выжимки: {budget} символов")
 
+    # Выжимка строится до клиента: по её фактической длине считается окно слота,
+    # поэтому dry-run и настоящий прогон видят один и тот же материал.
+    material = build_material(chapters, budget)
     if args.dry_run:
-        material = build_material(chapters, budget)
         print(f"Выжимка: {len(material)} символов\n")
         print(material[:3000])
         if len(material) > 3000:
             print(f"… ещё {len(material) - 3000} символов")
         return 0
 
-    # Выжимка книги — один запрос на весь материал: ctx берём с запасом, а слоты
-    # не плодим, иначе KV-память на 16k×3 вытеснит слои на CPU.
+    # Выжимка книги — один запрос на весь материал: слоты не плодим, иначе
+    # KV-память на широкий ctx в трёх слотах вытеснит слои на CPU. Окно берётся
+    # из фактической выжимки: константа с потолка резала ответ по краю контекста
+    # и занимала VRAM вдвое больше нужного на коротких книгах.
+    profile = model_profile(cfg, cfg.model)
+    profile_ctx = int(profile.get("ctx") or cfg.num_ctx)
+    profile_slots = int(profile.get("parallel") or cfg.parallel or 1)
+    num_ctx = max(profile_ctx, analyzer_num_ctx(material, len(chapters)))
+    # Сравниваются окна целиком, а не на слот: профиль мерил VRAM при
+    # ctx × parallel, и три слота по 4096 дают больше KV-памяти, чем один
+    # широкий слот запроса.
+    profile_window = profile_ctx * max(profile_slots, 1)
+    if num_ctx > profile_window:
+        vram = profile.get("vram")
+        measured = (
+            f"профиль мерил пик {vram} ГиБ" if vram else "пик VRAM для профиля не записан"
+        )
+        print(
+            f"Внимание: окно сервера {num_ctx} токенов больше профильного "
+            f"{profile_window} (ctx {profile_ctx} × слотов {profile_slots}) — "
+            f"{measured}, карта может не вытянуть поднятый контекст"
+        )
     client = _llm_client(
         cfg,
         cfg.model,
-        num_ctx=max(cfg.num_ctx, MEMORY_NUM_CTX),
+        num_ctx=num_ctx,
         parallel=1,
         think=False if args.no_think else None,
     )

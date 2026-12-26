@@ -111,7 +111,13 @@ class LlamaClient:
         loaded = str(props.get("model_alias") or props.get("model_path") or "")
         return name == loaded or name in self.models()
 
-    def chat(self, system: str, user: str, json_format: bool = False) -> ChatResult:
+    def chat(
+        self,
+        system: str,
+        user: str,
+        json_format: bool = False,
+        max_tokens: int | None = None,
+    ) -> ChatResult:
         payload = {
             "model": self.model,
             "stream": False,
@@ -130,8 +136,10 @@ class LlamaClient:
             payload["response_format"] = {"type": "json_object"}
         # Предел генерации от размера запроса: без него зациклившаяся модель
         # жгла бы минуты до конца контекста, а лимит виден в finish_reason.
+        # Явный предел задают вызовы, чей ответ не пропорционален промпту
+        # (анализатор книги): их план генерации считает вызывающий.
         prompt_tokens = estimate_tokens(system) + estimate_tokens(user)
-        payload["max_tokens"] = completion_budget(prompt_tokens)
+        payload["max_tokens"] = max_tokens if max_tokens else completion_budget(prompt_tokens)
         started = time.perf_counter()
         data = self._request("/v1/chat/completions", payload)
         elapsed = time.perf_counter() - started

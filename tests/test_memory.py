@@ -6,8 +6,16 @@ import pytest
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
-from translator.llm.client import ChatResult
-from translator.memory.analyzer import analyze_book, build_material, parse_json
+from translator.llm.client import ChatResult, estimate_tokens
+from translator.memory.analyzer import (
+    ANALYZER_SYSTEM,
+    MATERIAL_BUDGET,
+    analyzer_num_ctx,
+    analyzer_output_budget,
+    analyze_book,
+    build_material,
+    parse_json,
+)
 from translator.memory.book import (
     Character,
     BookMemory,
@@ -247,13 +255,68 @@ def test_build_material_marks_chapters_and_caps(sample_epub):
     assert len(material) < 2000
 
 
+class _TextChapter:
+    def __init__(self, title: str, texts: list[str]) -> None:
+        self.title = title
+        self._texts = texts
+
+    def texts(self) -> list[str]:
+        return list(self._texts)
+
+
+def test_build_material_keeps_global_budget():
+    """200 глав при «минимуме 300 на главу» давали 60k символов вместо бюджета
+    48k: пол выжимал бюджет вверх. Теперь глава берёт долю остатка, и вся
+    выжимка — заголовки и стыковочные переносы включительно — укладывается
+    в бюджет."""
+    chapters = [_TextChapter(f"Ch {number}", ["word " * 200]) for number in range(200)]
+    material = build_material(chapters, budget=MATERIAL_BUDGET)
+    assert len(material) <= MATERIAL_BUDGET
+    assert material.count("## Chapter") == 200, "список глав не режется"
+    assert "## Chapter 200" in material
+
+
+def test_build_material_reads_long_block_partially():
+    """Первый абзац длиннее лимита главы раньше выбрасывался целиком: глава
+    состояла из одного «[truncated]» без единого знака содержания. Теперь
+    читается начало блока до лимита."""
+    long_text = "It began in the mine shaft. " * 100
+    chapters = [
+        _TextChapter("Long", [long_text]),
+        _TextChapter("Short", ["A short line."]),
+    ]
+    material = build_material(chapters, budget=1200, per_chapter_cap=300)
+    first = material.split("## Chapter 2")[0]
+    assert "It began in the mine shaft." in first, "начало блока читается"
+    assert "…[truncated]" in first, "пометка об обрезке остаётся"
+    assert "A short line." in material
+
+
+def test_analyzer_num_ctx_covers_prompt_and_answer():
+    """Окно слота считается из фактической выжимки и плана ответа: прежняя
+    константа 16384 полной выжимке на 48k символов вместе с ответом не
+    влезала, а короткой книге брала вдвое больше окна, чем нужно."""
+    full = "word " * 9_600  # 48k символов — полный бюджет
+    need_full = analyzer_num_ctx(full, chapters=200)
+    assert need_full >= estimate_tokens(full) + analyzer_output_budget(200)
+    short = analyzer_num_ctx("word " * 1_000, chapters=5)
+    assert short < 16_384
+    assert estimate_tokens(ANALYZER_SYSTEM) > 0
+
+
 class AnalyzerClient:
     def __init__(self) -> None:
         self.model = "fake-model"
         self.payloads = []
 
-    def chat(self, system: str, user: str, json_format: bool = False) -> ChatResult:
-        self.payloads.append((system, user, json_format))
+    def chat(
+        self,
+        system: str,
+        user: str,
+        json_format: bool = False,
+        max_tokens: int | None = None,
+    ) -> ChatResult:
+        self.payloads.append((system, user, json_format, max_tokens))
         text = json.dumps(
             {
                 "characters": [{"name": "Ann", "translation": "Энн"}],
@@ -272,11 +335,14 @@ def test_analyze_book_formats_target_language(sample_epub):
     memory = analyze_book(
         document.chapters, "Sample Book", "A. Writer", client, target_lang="ru"
     )
-    system, user, json_format = client.payloads[0]
+    system, user, json_format, max_tokens = client.payloads[0]
     assert json_format is True
     assert "Russian" in system
     assert "Russian" in user
     assert "Sample Book" in user
+    # Предел генерации от числа глав, а не от размера промпта: паре «выжимка +
+    # ответ» нужно влезть в окно слота (см. analyzer_num_ctx).
+    assert max_tokens == analyzer_output_budget(len(document.chapters))
     assert "Chapter 1: Chapter One" in user
     assert memory.characters[0].translation == "Энн"
     assert memory.model == "fake-model"

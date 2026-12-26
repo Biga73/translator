@@ -8,14 +8,15 @@ from pathlib import Path
 from ..config import PROJECT_ROOT
 from ..documents.epub import Chapter
 from ..documents.inline import strip_tokens
-from ..llm.client import LlamaClient
+from ..llm.client import LlamaClient, estimate_tokens
 from ..llm.prompts import lang_name
 from ..quality.runlog import artifact_key, same_file
 from .book import BookMemory, load_memory, memory_from_dict
 
 MATERIAL_BUDGET = 48_000
 PER_CHAPTER_CAP = 1_600
-MEMORY_NUM_CTX = 16_384
+# Каркас промпта вокруг выжимки: правила, форма ответа, заголовок и автор.
+PROMPT_SLACK_TOKENS = 1_024
 
 ANALYZER_SYSTEM = (
     "You are a literary editor building a translation bible for one book. "
@@ -146,24 +147,77 @@ def load_book_memory(
     return memory
 
 
+TRUNCATED_MARK = " …[truncated]"
+SEPARATOR = "\n\n"
+
+
 def build_material(
     chapters: list[Chapter],
     budget: int = MATERIAL_BUDGET,
     per_chapter_cap: int = PER_CHAPTER_CAP,
 ) -> str:
-    count = max(len(chapters), 1)
-    cap = min(per_chapter_cap, max(300, budget // count))
+    """Выжимка книги для анализатора в пределах общего бюджета.
+
+    Бюджет общий на книгу: глава берёт долю **остатка** на оставшиеся главы, а
+    не «минимум 300» — при 200 главах минимум давал 60k символов вместо 48k.
+    Длинный блок читается частично (начало + пометка), а не выбрасывается
+    целиком: иначе глава, чей первый абзац длиннее лимита, состояла из одного
+    маркера «[truncated]» и анализатор не видел в ней ничего.
+    """
+    remaining = budget
     blocks: list[str] = []
     for number, chapter in enumerate(chapters, 1):
+        left = len(chapters) - number + 1
+        header = f"## Chapter {number}: {chapter.title}\n"
+        # Заголовок и стыковочный перенос тоже расходуют бюджет: без них общая
+        # выжимка превышала бы договоренность с окном слота.
+        overhead = len(header) + (len(SEPARATOR) if blocks else 0)
+        cap = min(per_chapter_cap, max(1, (remaining - overhead) // left))
         excerpt = ""
         for text in chapter.texts():
             text = strip_tokens(text)
-            if len(excerpt) + len(text) + 2 > cap:
-                excerpt += " …[truncated]"
+            if not text:
+                continue
+            separator = SEPARATOR if excerpt else ""
+            room = cap - len(excerpt) - len(separator) - len(TRUNCATED_MARK)
+            if room <= 0:
                 break
-            excerpt += ("\n\n" if excerpt else "") + text
-        blocks.append(f"## Chapter {number}: {chapter.title}\n{excerpt}")
-    return "\n\n".join(blocks)
+            if len(text) <= room:
+                excerpt += separator + text
+                continue
+            excerpt += separator + text[:room] + TRUNCATED_MARK
+            break
+        blocks.append(header + excerpt)
+        remaining -= overhead + len(excerpt)
+    return SEPARATOR.join(blocks)
+
+
+def analyzer_output_budget(chapters: int) -> int:
+    """Предел генерации ответа анализатора в токенах.
+
+    Summary по главе — короткая фраза, поэтому ответ растёт с числом глав, а
+    не с размером выжимки. Плоский резерв больше плана вызова не учитывает:
+    `completion_budget` просил бы у 48k-выжимки 32k токенов ответа, и пара
+    «промпт + ответ» гарантированно не влезала в окно слота — JSON резался
+    по краю контекста.
+    """
+    return min(12_288, max(4_096, 64 * max(chapters, 1)))
+
+
+def analyzer_num_ctx(material: str, chapters: int) -> int:
+    """Окно слота для запроса анализатора: промпт + запас на ответ.
+
+    Прежняя константа 16384 бралась с потолка: полной выжимке на 48k символов
+    вместе с ответом она не влезала, а книге с `--budget 20000` доставалось
+    вдвое больше окна, чем нужно. Оценка токенов занижена намеренно
+    (`estimate_tokens`) — для предела это безопасная сторона.
+    """
+    return (
+        estimate_tokens(ANALYZER_SYSTEM)
+        + estimate_tokens(material)
+        + PROMPT_SLACK_TOKENS
+        + analyzer_output_budget(chapters)
+    )
 
 
 def analyze_book(
@@ -186,7 +240,12 @@ def analyze_book(
         author=author or "unknown",
         material=material,
     )
-    result = client.chat(system, user, json_format=True)
+    result = client.chat(
+        system,
+        user,
+        json_format=True,
+        max_tokens=analyzer_output_budget(len(chapters)),
+    )
     data = parse_json(result.text)
     memory = memory_from_dict(data)
     if memory.is_empty():
