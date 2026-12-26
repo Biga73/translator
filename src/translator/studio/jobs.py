@@ -816,8 +816,13 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         "cancelled": stats.cancelled,
     }
 
-    if stats.cancelled:
-        write_json(run_log_path(entry.path, cfg.target_lang), {**run_record, "finished": now_iso()})
+    # Стоп мог прийти после выхода пайплайна, но до публикации: пайплайн видит
+    # флаг только на своих границах, публикация проверяет его сама.
+    if stats.cancelled or job.cancel.is_set():
+        write_json(
+            run_log_path(entry.path, cfg.target_lang),
+            {**run_record, "cancelled": True, "finished": now_iso()},
+        )
         job.result = {
             "cancelled": True,
             "stats": stats.as_dict(),

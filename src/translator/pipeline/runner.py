@@ -277,6 +277,13 @@ def translate_chapters(
             parsed = []
             for index in indices:
                 segment = segments[index]
+                if should_stop is not None and should_stop():
+                    # Стоп: добивку по одному сегменту не начинаем — блок идёт
+                    # по пути «ответа нет» (прежний текст, TM не пишется),
+                    # а прогон помечается отменой проверками цикла ниже.
+                    parsed.append(stale_text(index))
+                    fallback_failed.add(index)
+                    continue
                 try:
                     single = client.chat(
                         system,
@@ -365,22 +372,27 @@ def translate_chapters(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         cursor = 0
         while cursor < len(chunks) or inflight:
+            # Остановка мягкая: новые чанки не начинаем, уже в полёте дописываются,
+            # переведённое остаётся в TM. Проверка стоит и здесь, и перед каждой
+            # подачей: последняя пачка уходит целиком, и Стоп во время её ожидания
+            # иначе не замечает никто — подавать уже нечего, ждать цикл не умеет.
+            if not stopping and should_stop is not None and should_stop():
+                stopping = True
+                stats.cancelled = True
+                if progress:
+                    progress(
+                        f"  остановлено: дописываю {len(inflight)} чанков в полёте"
+                        if inflight
+                        else "  остановлено: новые чанки не начинались"
+                    )
             while not stopping and len(inflight) < workers and cursor < len(chunks):
-                # Остановка мягкая: новые чанки не начинаем, уже в полёте
-                # дописываются, переведённое остаётся в TM.
-                if should_stop and should_stop():
-                    stopping = True
-                    stats.cancelled = True
-                    if progress:
-                        progress(
-                            f"  остановлено: дописываю {len(inflight)} чанков в полёте"
-                        )
-                    break
                 indices = chunks[cursor]
                 cursor += 1
                 future = pool.submit(ask_chunk, indices)
                 origins[future] = (indices, time.perf_counter())
                 inflight.append(future)
+                if should_stop and should_stop():
+                    break
             if not inflight:
                 break
             done, _ = wait(inflight, return_when=FIRST_COMPLETED)
@@ -399,6 +411,11 @@ def translate_chapters(
                 on_progress(stats.cached + stats.translated, stats.segments, completed, len(chunks))
 
     stats.seconds = time.perf_counter() - run_started
+    # Стоп, пришедший во время последней пачки, цикл уже не проверит: подавать
+    # нечего и ждать не кого. Прогон обязан остаться «остановленным», иначе
+    # студия опубликует книгу поверх нажатого Стопа.
+    if not stats.cancelled and should_stop is not None and should_stop():
+        stats.cancelled = True
     if tm:
         tm.commit()
     final_targets = [target if target is not None else "" for target in targets]

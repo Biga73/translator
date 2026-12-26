@@ -165,6 +165,49 @@ def test_soft_stop_drains_inflight_chunks(tmp_path):
     assert stats.issues == []
 
 
+def test_stop_during_last_batch_is_not_missed(tmp_path):
+    """Стоп во время ожидания последней пачки: подавать нечего, но прогон
+    обязан остаться отменённым — иначе студия публикует книгу поверх Стопа."""
+    stop = threading.Event()
+    fake = ThreadSafeFake(delay=0.2, on_call=lambda n: stop.set() if n >= 6 else None)
+    stats, targets, _ = translate(
+        tmp_path, fake, make_config(tmp_path, parallel=3), should_stop=stop.is_set
+    )
+    assert stats.cancelled is True
+    assert fake.calls == 6, "последняя пачка не рождает новых запросов"
+    assert stats.translated == 60, "уже отправленные чанки дописываются"
+    assert stats.issues == []
+
+
+def test_stop_on_sole_chunk_marks_cancelled(tmp_path):
+    """Один чанк и Стоп во время его запроса: цикл между подачами не ходит,
+    но отмену видит проверка после цикла."""
+    cfg = Config(
+        max_chars=10000, max_blocks=60, parallel=1, tm_path=str(tmp_path / "tm.sqlite3")
+    )
+    stop = threading.Event()
+    fake = ThreadSafeFake(delay=0.2, on_call=lambda n: stop.set() if n >= 1 else None)
+    stats, targets, _ = translate(tmp_path, fake, cfg, should_stop=stop.is_set)
+    assert stats.cancelled is True
+    assert fake.calls == 1
+    assert stats.translated == 60
+
+
+def test_stop_before_fallback_does_not_ask_model(tmp_path):
+    """Чанк распарсить не удалось, Стоп уже нажат: добивка по одному блоку
+    не задаёт ни одного нового запроса вместо десяти."""
+    stop = threading.Event()
+    fake = ThreadSafeFake(garbage=True, delay=0.2, on_call=lambda n: stop.set() if n >= 1 else None)
+    stats, targets, _ = translate(
+        tmp_path, fake, make_config(tmp_path, parallel=1), should_stop=stop.is_set
+    )
+    assert stats.cancelled is True
+    assert fake.calls == 1
+    assert stats.translated == 0
+    assert stats.fallbacks == 10
+    assert stats.issues == []
+
+
 def test_seconds_is_wall_time_llm_seconds_is_sum(tmp_path):
     # ChatResult.seconds у фейка фиксированный (0.1 c × 6 чанков = 0.6), задержка — своя.
     serial_stats = translate(tmp_path, ThreadSafeFake(delay=0.15), make_config(tmp_path, 1))[0]
