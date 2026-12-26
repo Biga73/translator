@@ -109,6 +109,62 @@ def test_load_testbooks_rejects_incomplete_groups(testbooks):
         load_testbooks(testbooks)
 
 
+def test_load_testbooks_defaults_to_en_ru_pair(testbooks):
+    (case,) = load_testbooks(testbooks)
+    assert case.source_lang == "en" and case.target_lang == "ru"
+
+
+def test_load_testbooks_reads_the_pair_from_the_manifest(testbooks):
+    manifest = json.loads((testbooks / "manifest.json").read_text(encoding="utf-8"))
+    manifest["source_lang"] = "en"
+    manifest["tests"][0]["target_lang"] = "UK"
+    (testbooks / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    (case,) = load_testbooks(testbooks)
+    assert case.source_lang == "en" and case.target_lang == "uk"
+
+
+def make_book(directory, path, blocks) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("eval-book")
+    book.set_title("Sample Work")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Scene", file_name="ch1.xhtml", lang="en")
+    chapter.content = "".join(f"<p>{text}</p>" for text in blocks)
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
+
+
+def test_evaluate_case_rejects_a_permuted_epub_before_any_call(testbooks, tmp_path):
+    """Тот же набор блоков в другом порядке не должен сравниваться с прежними TXT."""
+    make_book(
+        testbooks,
+        testbooks / "T01_EN.epub",
+        [EN_BLOCKS[2], EN_BLOCKS[0], EN_BLOCKS[3], EN_BLOCKS[1]],
+    )
+    client = MappingClient()
+    (case,) = load_testbooks(testbooks)
+    with pytest.raises(ValueError, match="блок 0 EPUB не совпадает"):
+        evaluate_case(case, make_config(tmp_path), client)
+    assert client.calls == 0, "сверка эталона обязана случиться до первого запроса"
+
+
+def test_evaluate_case_rejects_a_replaced_block(testbooks, tmp_path):
+    make_book(
+        testbooks,
+        testbooks / "T01_EN.epub",
+        [EN_BLOCKS[0], "Замена из другого места.", *EN_BLOCKS[2:]],
+    )
+    (case,) = load_testbooks(testbooks)
+    with pytest.raises(ValueError, match="блок 1 EPUB не совпадает"):
+        evaluate_case(case, make_config(tmp_path), MappingClient())
+
+
 def test_evaluate_case_joins_groups_and_scores(testbooks, tmp_path):
     (case,) = load_testbooks(testbooks)
     client = MappingClient()
@@ -133,8 +189,20 @@ def test_run_eval_builds_report(testbooks, tmp_path):
     assert report.model == "translategemma-27b"
     assert len(report.tests) == 1
     assert 0 < report.chrf < 100
+    assert report.source_lang == "en" and report.target_lang == "ru"
+    assert "Эталон: en→ru" in format_report(report)
+    assert "эталон: en→ru" in markdown_report(report)
+    assert report_dict(report)["source_lang"] == "en"
     assert "chrF" in format_report(report)
     assert "| T01 |" in markdown_report(report)
+
+
+def test_run_eval_refuses_a_foreign_pair(testbooks, tmp_path):
+    """Конфиг, ведущий перевод в uk, не выдаёт «сопоставимый» eval по EN/RU-эталону."""
+    cfg = make_config(tmp_path)
+    cfg.target_lang = "uk"
+    with pytest.raises(ValueError, match="несопоставимым"):
+        run_eval(load_testbooks(testbooks), cfg, MappingClient())
 
 
 def test_eval_report_records_the_serving_mode(testbooks, tmp_path):

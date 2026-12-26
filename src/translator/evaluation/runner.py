@@ -53,6 +53,10 @@ class TestResult:
 class EvalReport:
     model: str
     created_at: str
+    # Пара корпуса рядом с метрикой: chrF en→ru несопоставим с en→uk, а конфиг
+    # переводит по своей паре из конфига.
+    source_lang: str
+    target_lang: str
     tests: list[TestResult]
     chrf: float
     bleu: float
@@ -70,8 +74,36 @@ class EvalReport:
     serving: dict = field(default_factory=dict)
 
 
+def _fingerprint(text: str) -> str:
+    """Ключ сверки эталона с EPUB: маркеры inline сняты, пробелы схлопнуты."""
+    return " ".join(strip_tokens(text).split())
+
+
+def _require_same_blocks(case_id: str, epub_blocks: list[str], reference: list[str]) -> None:
+    """Эталон сверяется с содержимым EPUB, а не только с числом блоков.
+
+    Пачка того же размера в другом порядке или с заменённым абзацем прошла бы
+    прежнюю проверку и сравнилась с прежними TXT: chrF стал бы числом, но
+    бессмысленным. Отказ — до первого запроса к модели.
+    """
+    if epub_blocks == reference:
+        return
+    if len(epub_blocks) != len(reference):
+        raise ValueError(f"{case_id}: EPUB дал {len(epub_blocks)} блоков, эталон {len(reference)}")
+    index = next(i for i, (epub, txt) in enumerate(zip(epub_blocks, reference)) if epub != txt)
+    raise ValueError(
+        f"{case_id}: блок {index} EPUB не совпадает с эталоном EN.txt — "
+        f"в EPUB «{epub_blocks[index][:80]}», в эталоне «{reference[index][:80]}»"
+    )
+
+
 def evaluate_case(case: TestCase, cfg: Config, client: LlamaClient, progress=print) -> TestResult:
     document = EpubDocument(case.en_epub)
+    _require_same_blocks(
+        case.id,
+        [_fingerprint(text) for chapter in document.chapters for text in chapter.texts()],
+        [_fingerprint(text) for text in case.en_blocks],
+    )
     stats, chapter_targets = translate_chapters(
         document.chapters, cfg, client=client, tm=None, glossary=None, progress=progress
     )
@@ -149,6 +181,17 @@ def _pair_chrf(hypothesis: str, reference: str) -> float:
 
 
 def run_eval(cases: list[TestCase], cfg: Config, client: LlamaClient, progress=print) -> EvalReport:
+    pairs = list(dict.fromkeys((case.source_lang, case.target_lang) for case in cases))
+    if len(pairs) > 1:
+        listed = ", ".join(f"{source}→{target}" for source, target in pairs)
+        raise ValueError(f"В корпусе разные языковые пары ({listed}) — одной метрикой их не сравнить")
+    source_lang, target_lang = pairs[0]
+    if (cfg.source_lang, cfg.target_lang) != (source_lang, target_lang):
+        raise ValueError(
+            f"Эталон {source_lang}→{target_lang}, а конфиг переводит {cfg.source_lang}→{cfg.target_lang}: "
+            f"chrF был бы числом, но несопоставимым с прежними отчётами — "
+            f"поменяйте пару в конфиге или в манифесте"
+        )
     tests: list[TestResult] = []
     for case in cases:
         progress(f"{case.id} {case.work}: {len(case.en_blocks)} блоков, {len(case.groups)} групп")
@@ -169,6 +212,8 @@ def run_eval(cases: list[TestCase], cfg: Config, client: LlamaClient, progress=p
     return EvalReport(
         model=cfg.model,
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        source_lang=source_lang,
+        target_lang=target_lang,
         tests=tests,
         chrf=chrf.score(),
         bleu=bleu.score(),
@@ -213,7 +258,7 @@ def _dialogue(ok: int, total: int) -> str:
 
 
 def format_report(report: EvalReport) -> str:
-    lines = [f"Модель: {report.model}"]
+    lines = [f"Модель: {report.model}", f"Эталон: {report.source_lang}→{report.target_lang}"]
     serving = _serving_line(report.serving)
     if serving:
         lines.append(serving)
@@ -247,7 +292,7 @@ def markdown_report(report: EvalReport) -> str:
     lines = [
         f"# Оценка перевода: {report.model}",
         "",
-        f"Дата: {report.created_at}",
+        f"Дата: {report.created_at}, эталон: {report.source_lang}→{report.target_lang}",
     ]
     if serving:
         lines += ["", serving]

@@ -694,7 +694,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     directory = Path(args.testbooks) if args.testbooks else PROJECT_ROOT / "testbooks"
     only = [item.strip().upper() for item in args.tests.split(",")] if args.tests else None
     cases = load_testbooks(directory, only)
-    print(f"Эталоны: {directory}, тестов: {len(cases)}")
+    pairs = sorted({f"{case.source_lang}→{case.target_lang}" for case in cases})
+    print(f"Эталоны: {directory}, тестов: {len(cases)}, пара {'/'.join(pairs)}")
 
     if args.dry_run:
         for case in cases:

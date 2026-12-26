@@ -14,6 +14,10 @@ class TestCase:
     en_blocks: list[str]
     ru_blocks: list[str]
     groups: list[tuple[list[int], list[int]]]
+    # Пара корпуса объявлена манифестом (по умолчанию en→ru): сравнивать chrF
+    # эталона одной пары с прогоном, который конфиг ведёт по другой, нельзя.
+    source_lang: str = "en"
+    target_lang: str = "ru"
 
     @property
     def label(self) -> str:
@@ -79,6 +83,8 @@ def load_testbooks(directory: str | Path, only: list[str] | None = None) -> list
                 en_blocks=en_blocks,
                 ru_blocks=ru_blocks,
                 groups=groups,
+                source_lang=str(item.get("source_lang") or manifest.get("source_lang") or "en").lower(),
+                target_lang=str(item.get("target_lang") or manifest.get("target_lang") or "ru").lower(),
             )
         )
 
