@@ -39,9 +39,14 @@ const LangContext = createContext<LangContextValue>({ lang: 'ru', setLang: () =>
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLang] = useState<Lang>(startLang)
+  // Синхронно во время рендера, а не в эффекте: pick-хелперы (formatDuration,
+  // statusMeta, genderLabel) читают модульную переменную в этом же рендере.
+  // Эффект выполняется после коммита и сам не вызывает перерисовку — после
+  // переключения языка такие подписи оставались на прежнем языке до ближайшего
+  // стороннего обновления, а на тихой странице без опроса застревали надолго.
+  setActiveLang(lang)
 
   useEffect(() => {
-    setActiveLang(lang)
     try {
       window.localStorage.setItem(STORAGE_KEY, lang)
     } catch {
