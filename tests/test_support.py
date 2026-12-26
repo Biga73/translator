@@ -110,6 +110,25 @@ def test_empty_title_falls_back_to_a_placeholder():
     assert query["title"] == ["Ошибка в translator"]
 
 
+def test_issue_url_shrinks_long_cyrillic_error_and_keeps_environment():
+    """Урезание меряется закодированным URL, а не символами текста.
+
+    2000 кириллических букв в query — это около 12 тысяч знаков: прежний
+    финальный fallback оставлял ссылку длиннее лимита браузера.
+    """
+    error = "Ошибка " + "ё" * 4000
+    body = support.issue_body(
+        command="translator translate Book.epub --to ru",
+        error=error,
+        env={"ОС": "Windows 11", "Видеокарта": "RTX 3090"},
+    )
+    url = support.issue_url(title="Ошибка " + "ё" * 200, body=body)
+    assert len(url) <= support.URL_LIMIT
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "| Видеокарта | RTX 3090 |" in query["body"][0], "окружение выживает любое урезание"
+    assert len(query["title"][0]) <= 100
+
+
 def test_issue_url_scrubs_the_title():
     """Заголовок собирается из текста ошибки, где бывают машинные пути."""
     url = support.issue_url(title="Ошибка: F:\\llama\\models\\My Model.gguf не найден", body="body")
@@ -311,6 +330,20 @@ def test_quality_url_trims_the_findings_when_too_long():
     assert len(url) <= support.URL_LIMIT
     query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     assert query["model"] == ["m"] and query["stage"] == ["этап"]
+
+
+def test_quality_url_survives_long_stage_and_findings():
+    """Сводка этапа урезается следом за списком, и по закодированной длине."""
+    stage = "Студия, `translator audit`: " + "ж" * 3000
+    findings = "\n".join(f"гл. {i}, абзац {i} · числа" for i in range(500))
+    url = support.quality_url(
+        book="Book.epub", model="translategemma-27b", stage=stage, findings=findings
+    )
+    assert len(url) <= support.URL_LIMIT
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["model"] == ["translategemma-27b"]
+    assert query["template"] == ["translation-quality.yml"]
+    assert query["labels"] == ["translation-quality"]
 
 
 # --- CLI -----------------------------------------------------------------

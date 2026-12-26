@@ -261,7 +261,14 @@ def issue_url(*, title: str, body: str, labels: str = "bug") -> str:
         url = build(shrunk)
         if len(url) <= URL_LIMIT:
             return url
-    return build((head + marker)[:2000])
+    # «Что произошло» тоже бывает длинным: кириллица в query дорожает втрое,
+    # поэтому меряем не символами текста, а длиной уже закодированного URL.
+    for size in (1000, 300, 100, 0):
+        shrunk = head[:size] + "\n\n" + env_block
+        url = build(shrunk)
+        if len(url) <= URL_LIMIT:
+            return url
+    return build("")  # заголовок и метка всегда влезают: ссылка не обязана ломаться
 
 
 def open_in_browser(url: str) -> bool:
@@ -317,21 +324,32 @@ def quality_url(*, book: str, model: str, stage: str, findings: str, title: str 
         "template": QUALITY_TEMPLATE,
         "labels": QUALITY_LABELS,
         "title": scrub_paths(title or f"Качество перевода: {Path(book).name}")[:100],
-        "model": model,
+        "model": model[:100],
         "stage": stage,
         "audit": findings,
     }
 
-    def build(size: int) -> str:
+    def build(audit_size: int, stage_size: int | None = None) -> str:
         trimmed = {key: str(value) for key, value in params.items()}
-        trimmed["audit"] = findings[:size]
+        trimmed["audit"] = findings[:audit_size]
+        if stage_size is not None:
+            # Сводка этапа тоже бывает длинной: урезаем её следом за списком,
+            # меряя по закодированной длине URL, а не по символам текста.
+            trimmed["stage"] = stage[:stage_size]
         return f"{ISSUE_URL}?{urllib.parse.urlencode({k: scrub_paths(v) for k, v in trimmed.items()})}"
 
-    for size in (len(findings), 2000, 800, 0):
-        url = build(size)
+    for audit_size, stage_size in (
+        (len(findings), None),
+        (2000, None),
+        (800, None),
+        (0, None),
+        (0, 400),
+        (0, 100),
+    ):
+        url = build(audit_size, stage_size)
         if len(url) <= URL_LIMIT:
             return url
-    return build(0)
+    return build(0, 0)  # заголовок, метка и имя модели всегда влезают
 
 
 def report_command(text: str) -> str:
