@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -407,3 +410,86 @@ def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
     assert selected["source_sha256"] == "a" * 64
     assert selected["output_sha256"] == "b" * 64
     assert "--trust-addressing" not in calls[0]
+
+
+class _FakeStdout:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _stub_cli(monkeypatch, lines, poll_value=None, wait_code=0):
+    """Подменяет Popen и тяжёлые зависимости _run_cli: реальный процесс не нужен."""
+    monkeypatch.setattr(jobs, "load_config", lambda: None)
+    monkeypatch.setattr(jobs, "release_server", lambda job, cfg: None)
+
+    class FakeProcess:
+        pid = 4242
+        stdout = _FakeStdout(lines)
+
+        def poll(self):
+            return poll_value
+
+        def wait(self, timeout=None):
+            return wait_code
+
+    monkeypatch.setattr(jobs.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    return FakeProcess
+
+
+def test_run_cli_stops_silent_child_and_kills_its_tree(monkeypatch):
+    """Стоп замечается без единой строки вывода: ребёнок может молчать минутами,
+    а у него самого — свой llama-server, которого TerminateProcess не берёт."""
+    _stub_cli(monkeypatch, lines=[], wait_code=1)
+    killed: list[int] = []
+    monkeypatch.setattr(jobs, "_kill_tree", lambda process: killed.append(process.pid))
+    job = jobs.Job(id="cli1", kind="fix", book_id="book", book_title="Book")
+    job.cancel.set()
+
+    code = jobs._run_cli(job, ["fix", "book.epub"])
+
+    assert code == 1
+    assert killed == [4242], "дерево процессов должно уйти под taskkill, а не terminate"
+    assert "Процесс остановлен" in _log(job)
+
+
+def test_run_cli_streams_output_without_stop(monkeypatch):
+    _stub_cli(monkeypatch, lines=["line one\n", "line two\n"], poll_value=0, wait_code=0)
+    job = jobs.Job(id="cli2", kind="fix", book_id="book", book_title="Book")
+
+    code = jobs._run_cli(job, ["fix", "book.epub"])
+
+    assert code == 0
+    text = _log(job)
+    assert "line one" in text and "line two" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="дерево процессов проверяется на Windows")
+def test_kill_tree_ends_a_real_child():
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "time.sleep(60)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(1.0)
+        assert process.poll() is None
+        jobs._kill_tree(process)
+        assert process.wait(timeout=10) != 0
+    finally:
+        if process.poll() is None:
+            process.kill()

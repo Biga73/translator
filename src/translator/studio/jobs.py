@@ -625,6 +625,28 @@ def _save_atomic(document, output: Path) -> None:
         raise
 
 
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Убить процесс вместе с потомками.
+
+    У дочернего `translator` свой llama-server: TerminateProcess берёт только
+    самого ребёнка, его atexit не выполняется, и сервер остался бы держать
+    VRAM и порт — следующая книга не поднялась бы. taskkill идёт по дереву
+    процессов от PID, поэтому чужой llama-server с тем же именем не трогает.
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            check=False,
+        )
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
 def _run_cli(job: Job, args: list[str]) -> int:
     command = [sys.executable, "-m", "translator", *args]
     env = os.environ.copy()
@@ -648,16 +670,28 @@ def _run_cli(job: Job, args: list[str]) -> int:
         creationflags=flags,
     )
     assert process.stdout is not None
-    for line in process.stdout:
-        job.emit(line.rstrip())
+
+    def pump() -> None:
+        # Вывод в журнале — отдельно от отмены: ребёнок может молчать минутами
+        # (прогрев модели, долгий запрос), и Стоп не обязан ждать его строку.
+        with process.stdout:
+            for line in process.stdout:
+                job.emit(line.rstrip())
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    while process.poll() is None:
         if job.cancel.is_set():
-            process.terminate()
+            _kill_tree(process)
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait(timeout=5)
             job.emit("Процесс остановлен, контрольная точка сохранена")
             break
+        time.sleep(0.3)
+    reader.join(timeout=2)
     code = process.wait()
     if code != 0 and not job.cancel.is_set():
         raise RuntimeError(f"Команда translator завершилась с кодом {code}")
