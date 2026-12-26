@@ -169,6 +169,9 @@ class AuditReport:
     checked_blocks: int = 0
     findings: list[Finding] = field(default_factory=list)
     glossary: list[GlossaryStat] = field(default_factory=list)
+    # Итог смысловой проверки (`SemanticResult.as_dict()`): None — судья не запускался.
+    # Без него отчёт, где судья упал на каждой паре, неотличим от чисто проверенного.
+    semantic: dict | None = None
 
     @property
     def errors(self) -> list[Finding]:
@@ -783,13 +786,22 @@ def format_report(report: AuditReport, max_examples: int = 15) -> str:
             f"Глоссарий: упоминаний {report.glossary_mentioned}, "
             f"покрытие {report.glossary_coverage:.1%}"
         )
+    if report.semantic:
+        semantic = report.semantic
+        lines.append(
+            f"Смысл: пар {semantic['pairs']}, без ответа {semantic['unknown']}, "
+            f"ошибок запроса {semantic['errors']}, покрытие {semantic['coverage']:.1%}"
+            + ("" if semantic["complete"] else " — проверка неполная")
+        )
     for finding in report.findings[:max_examples]:
         marker = "!" if finding.severity == "error" else "~"
         lines.append(f"  {marker} {finding.format()}")
+        # Метки языков не пишутся: аудит судит любую пару, а «EN»/«RU» на
+        # украинском переводе называют строки не тем, чем они являются.
         if finding.source:
-            lines.append(f"      EN: {finding.source}")
+            lines.append(f"      исходник: {finding.source}")
         if finding.target:
-            lines.append(f"      RU: {finding.target}")
+            lines.append(f"      перевод: {finding.target}")
     if len(report.findings) > max_examples:
         lines.append(f"  … ещё {len(report.findings) - max_examples}")
     if report.glossary:

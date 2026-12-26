@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+
 from ebooklib import epub
 
 from translator.memory.book import BookMemory, Character, Term
-from translator.quality.audit import audit_books
+from translator.quality.audit import audit_books, format_report
 
 
 def write_book(path, blocks: list[str]) -> None:
@@ -525,3 +527,36 @@ def test_empty_block_on_both_sides_is_not_reported(tmp_path):
     report = audit(tmp_path, ["", "Hello world."], ["", "Привет, мир."])
     assert report.errors == []
     assert [f.kind for f in report.findings if f.kind != "структура"] == []
+
+
+def test_report_shows_the_judge_coverage(tmp_path):
+    # Судья, который не ответил ни на одной паре, раньше печатался как чистая
+    # проверка; строка «Смысл» обязана показывать покрытие и неполноту.
+    report = audit(tmp_path, ["Hello world."], ["Привет, мир."])
+    assert "Смысл:" not in format_report(report)
+    report.semantic = {
+        "pairs": 10,
+        "skipped": 2,
+        "checked": 8,
+        "answered": 6,
+        "errors": 1,
+        "unknown": 1,
+        "coverage": 0.75,
+        "complete": False,
+        "suspects": 0,
+        "seconds": 3.5,
+        "pair": "en-ru",
+    }
+    text = format_report(report)
+    assert "Смысл: пар 10, без ответа 1, ошибок запроса 1, покрытие 75.0% — проверка неполная" in text
+    assert "complete" in json.dumps(report.to_dict()["semantic"], ensure_ascii=False)
+
+
+def test_report_examples_label_the_texts_without_a_language_code(tmp_path):
+    # «EN»/«RU» на украинском переводе называют строки не тем, чем они являются.
+    report = audit(
+        tmp_path, ["The engine was left running."], ["The engine was left running."]
+    )
+    text = format_report(report, max_examples=5)
+    assert "исходник:" in text and "перевод:" in text
+    assert "EN:" not in text and "RU:" not in text

@@ -968,9 +968,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     # Журнал прогона даёт и язык цели, и глоссарий: аудит сверяет дословные блоки
     # с теми же именами, по которым перевод их принял.
     run = read_run_log(args.source, cfg.target_lang)
+    target_lang = run.get("target_lang") or cfg.target_lang
     keep = ()
     if not args.no_glossary:
-        target_lang = run.get("target_lang") or cfg.target_lang
         keep = keep_names(cfg.source_lang, target_lang, args.glossary or run.get("glossary"))
         memory_path = (
             Path(args.memory)
@@ -1009,15 +1009,25 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             client,
             chapter_limit=args.chapters,
             workers=max(1, cfg.parallel),
+            source_lang=cfg.source_lang,
+            target_lang=target_lang,
             progress=lambda done, total: print(f"\r  судья: {done}/{total}", end="", flush=True),
         )
         report.findings.extend(result.findings)
+        report.semantic = result.as_dict()
         print()
         print(
-            f"Смысл: проверено {result.checked}, подозрительных {len(result.findings)}, "
+            f"Смысл: {cfg.source_lang}→{target_lang}, ответов {result.answered}/"
+            f"{result.checked}, подозрительных {len(result.findings)}, "
             f"без ответа {result.unknown}, ошибок запросов {result.errors} "
             f"({result.seconds / 60:.1f} мин)"
         )
+        if not result.complete:
+            print(
+                f"Внимание: судья не ответил на {result.checked - result.answered} пар — "
+                "смысловая проверка неполная и пропущенный брак не показан.",
+                file=sys.stderr,
+            )
     print(format_audit_report(report, args.max_examples))
     if args.json:
         path = Path(args.json)
@@ -1027,6 +1037,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         )
         print(f"Отчёт: {path}")
     if report.errors:
+        return 1
+    # Неполный прогон судьи — отказ проверки, а не чистая книга: без этого кода
+    # аудит, где каждая пара упала по таймауту, возвращает успех и ноль замечаний.
+    if report.semantic and not report.semantic["complete"]:
         return 1
     if args.strict and report.warnings:
         return 1

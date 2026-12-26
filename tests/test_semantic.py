@@ -26,6 +26,11 @@ from translator.quality.semantic import count_sentences, scan_semantic, verdict
         ("Version v3.1 cost 12.5 dollars. Done.", 2),
         ("Wait… go on. J. R. R. Tolkien wrote it.", 2),
         ("One. Two. Three!", 3),
+        # «?!» и «…» — один конец фразы: на репликах завышенный счёт читался пропуском
+        ("What?! Now what?", 2),
+        ("Wait… there is more.", 1),
+        # строчные украинские буквы вне `а-яё` тоже начинают фразу, а не продолжают её
+        ("Він закінчив. і вийшов.", 1),
         ("No. I agree with her.", 2),
         (
             "«Честно, дорогая», — сказала Марта. «То, как ты расставила полки… "
@@ -83,16 +88,60 @@ def run(monkeypatch, pairs, responder, **kwargs):
 def test_judge_prompt_treats_a_merged_pair_as_complete():
     # Без этой оговорки судья помечал склейку двух коротких фраз как пропуск: 13 пометок
     # из 34 на живой книге. Правка формулировки — это замер на GPU, а не косметика.
-    assert "joins two English sentences" in semantic.JUDGE_SYSTEM
+    assert "joins two English sentences" in semantic.judge_system("en", "ru")
+
+
+def test_judge_prompt_names_the_language_of_the_pair():
+    # Прежний текст жёстко говорил «Russian»: на украинском переводе годная пара
+    # попадала под правило «перевод не на том языке» и ловила отказ на каждом блоке.
+    english = semantic.judge_system("en", "ru")
+    assert "You compare English text with its Russian translation." in english
+    assert "Ukrainian" not in english
+    ukrainian = semantic.judge_system("en", "uk")
+    assert "You compare English text with its Ukrainian translation." in ukrainian
+    assert "its Russian translation" not in ukrainian
 
 
 def test_verdict_reads_the_first_word():
     assert verdict("yes") == "yes"
     assert verdict("Yes.") == "yes"
     assert verdict("no") == "no"
-    assert verdict("No, because the Russian answers the question.") == "no"
+    assert verdict("No, because the translation answers the question.") == "no"
     assert verdict("") == "unknown"
     assert verdict("I think it is fine") == "unknown"
+    # Первое слово целиком, а не первая буква: «yesterday» и «not sure» — не вердикты.
+    assert verdict("Yesterday was fine.") == "unknown"
+    assert verdict("Not sure, but probably.") == "unknown"
+    assert verdict("**Yes**") == "yes"
+    assert verdict("да") == "yes"
+    assert verdict("ні") == "no"
+
+
+def test_user_label_is_the_pair_code(monkeypatch):
+    monkeypatch.setattr(
+        semantic,
+        "block_pairs",
+        lambda *args, **kwargs: [(0, 0, "One. Two.", "Один. Два.")],
+    )
+    client = FakeClient(lambda user: "yes")
+    scan_semantic("source.epub", "target.epub", client)
+    assert "EN (2 sentences): One. Two." in client.calls[0]
+    assert "RU (2 sentences): Один. Два." in client.calls[0]
+
+    monkeypatch.setattr(
+        semantic,
+        "block_pairs",
+        lambda *args, **kwargs: [(0, 0, "One. Two.", "Один. Два.")],
+    )
+    ukrainian = FakeClient(lambda user: "yes")
+    scan_semantic("source.epub", "target.epub", ukrainian, target_lang="uk")
+    assert "UK (2 sentences): Один. Два." in ukrainian.calls[0]
+    assert "RU (" not in ukrainian.calls[0]
+
+
+def test_finding_detail_names_the_pair(monkeypatch):
+    result = run(monkeypatch, [(0, 0, "Hello.", "Привіт.")], lambda user: "no", target_lang="uk")
+    assert result.findings[0].detail.endswith("(en→uk)")
 
 
 def test_block_pairs_pairs_blocks_in_order(tmp_path):
@@ -161,23 +210,16 @@ def test_empty_and_identical_blocks_never_reach_the_judge(monkeypatch):
     assert "Вдох." in client.calls[0]
 
 
-def test_request_carries_sentence_counts(monkeypatch):
-    monkeypatch.setattr(
-        semantic,
-        "block_pairs",
-        lambda *args, **kwargs: [(0, 0, "One. Two.", "Один. Два.")],
-    )
-    client = FakeClient(lambda user: "yes")
-    scan_semantic("source.epub", "target.epub", client)
-    assert "EN (2 sentences): One. Two." in client.calls[0]
-    assert "RU (2 sentences): Один. Два." in client.calls[0]
-
-
 def test_request_error_is_counted_but_not_reported(monkeypatch):
     result = run(monkeypatch, [(0, 0, "Hello.", "Привет.")], lambda user: LlamaError("boom"))
     assert result.findings == []
     assert result.errors == 1
     assert result.checked == 1
+    # Ошибка запроса — это непроверенная пара, а не чистая: иначе прогон, где судья
+    # упал на всём, отдаёт пустой список замечаний и успех.
+    assert result.answered == 0
+    assert result.coverage == 0.0
+    assert result.complete is False
 
 
 def test_answer_without_yes_or_no_is_counted_as_unknown(monkeypatch):
@@ -187,6 +229,35 @@ def test_answer_without_yes_or_no_is_counted_as_unknown(monkeypatch):
     assert result.findings == []
     assert result.unknown == 1
     assert result.checked == 1
+    assert result.answered == 0
+    assert result.complete is False
+
+
+def test_partial_coverage_is_visible_in_the_report(monkeypatch):
+    pairs = [(0, index, f"Sentence {index}.", f"Предложение {index}.") for index in range(4)]
+    result = run(
+        monkeypatch, pairs, lambda user: LlamaError("boom") if "Sentence 2." in user else "yes"
+    )
+    assert (result.checked, result.answered, result.errors) == (4, 3, 1)
+    assert result.coverage == 0.75
+    assert result.complete is False
+    data = result.as_dict()
+    assert data["coverage"] == 0.75
+    assert data["complete"] is False
+    assert data["pair"] == "en-ru"
+    assert data["suspects"] == 0
+
+
+def test_clean_pass_is_complete_and_empty_book_counts_as_covered(monkeypatch):
+    result = run(
+        monkeypatch, [(0, 0, "Hello.", "Привет."), (0, 1, "Bye.", "")], lambda user: "yes"
+    )
+    assert (result.pairs, result.skipped, result.checked) == (2, 1, 1)
+    assert result.complete is True
+    assert result.coverage == 1.0
+    empty = run(monkeypatch, [(0, 0, "Hello.", "")], lambda user: "yes")
+    assert empty.checked == 0
+    assert empty.complete is True
 
 
 def test_semantic_warning_is_not_auto_fixed_but_can_be_selected():
@@ -195,7 +266,7 @@ def test_semantic_warning_is_not_auto_fixed_but_can_be_selected():
             chapter=0,
             block=4,
             kind=semantic.KIND,
-            detail="судья: русский не передаёт смысл английского",
+            detail="судья: перевод не передаёт смысл исходника (en→ru)",
             severity="warning",
             source="You left it running?",
             target="И это все?",

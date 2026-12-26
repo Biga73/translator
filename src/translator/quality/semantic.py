@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..llm.client import LlamaClient, LlamaError
+from ..llm.prompts import lang_name, normalize_lang
 
 from .audit import Finding, block_pairs
 
@@ -24,7 +25,9 @@ _ABBREVIATION = re.compile(
 _TERMINATORS = ".!?…"
 # Точка после строчной буквы — пауза внутри фразы («the blending … it all»), а не конец
 # предложения. Так многоточие не рвёт фразу, а конец реплики перед кавычкой остаётся виден.
-_LOWERCASE_START = re.compile(r"^\s*[a-zа-яё]")
+# `ієїґ` — строчные буквы вне `а-я`: без них украинское «…закончив. і вийшов.» считалось
+# двумя предложениями, и судья видел пропуск там, где его нет.
+_LOWERCASE_START = re.compile(r"^\s*[a-zа-яёіїєґ]")
 
 
 def count_sentences(text: str) -> int:
@@ -34,6 +37,9 @@ def count_sentences(text: str) -> int:
     со счётчиком — 2. Точки, которые не конец предложения, гасятся до подсчёта:
     многоточие с пробелами, «a.m.», инициалы, дроби и сокращения. Без этого счётчик
     завышал английский, и верный перевод получал замечание.
+
+    Знак в конце считается один раз на группу: «What?!» — это вопрос, а не два,
+    и завышение на репликах с «?!» судья читал как пропущенное предложение.
     """
     flat = " ".join(text.split())
     flat = _ELLIPSIS_SPACED.sub("…", flat)
@@ -46,6 +52,8 @@ def count_sentences(text: str) -> int:
     for index, char in enumerate(flat):
         if char not in _TERMINATORS:
             continue
+        if index and flat[index - 1] in _TERMINATORS:
+            continue  # «?!» и «…» — один конец, а не несколько
         rest = flat[index + 1 :]
         if not rest.strip() or not _LOWERCASE_START.match(rest):
             count += 1
@@ -72,43 +80,84 @@ def count_sentences(text: str) -> int:
 # двенадцати блоках этой же книги с вырезанным предложением ловит 12 из 12 и с новой
 # формулировкой, годные пары тоже остаются «yes»; одну верную пометку оговорка сняла —
 # переспрос одним словом, переведённый не тем словом.
+#
+# Названия языков подставляются из пары. Прежний текст жёстко говорил «Russian», поэтому
+# на украинском переводе судья получал неверную задачу: правильный uk-текст для него был
+# «языком другим, чем русский» (правило «answer no when … is in another language»).
+# Пара en→ru остаётся тем же самым промптом, что и мерился контроль.
 JUDGE_SYSTEM = (
-    "You compare an English sentence with its Russian translation. "
+    "You compare {source_name} text with its {target_name} translation. "
     "Answer with exactly one word: yes or no.\n"
     "\n"
-    "Count the sentences in the English and look for each of them in the Russian. A "
-    "sentence or a clause of the English that has no counterpart in the Russian makes "
-    "the translation incomplete. Two short English sentences answered by one Russian "
-    "sentence is not a loss: judge the statements, not the numbering.\n"
+    "Count the sentences in the {source_name} and look for each of them in the "
+    "{target_name}. A sentence or a clause of the {source_name} that has no counterpart "
+    "in the {target_name} makes the translation incomplete. Two short {source_name} "
+    "sentences answered by one {target_name} sentence is not a loss: judge the "
+    "statements, not the numbering.\n"
     "\n"
     "Answer no when:\n"
-    "- at least one sentence or clause of the English is missing in the Russian;\n"
-    "- the Russian is not a translation: it answers the text, comments on it, greets or explains;\n"
-    "- the Russian is a fragment or a stub: a leftover word, a truncated phrase;\n"
-    "- the Russian is in English or in another language.\n"
+    "- at least one sentence or clause of the {source_name} is missing in the "
+    "{target_name};\n"
+    "- the {target_name} is not a translation: it answers the text, comments on it, "
+    "greets or explains;\n"
+    "- the {target_name} is a fragment or a stub: a leftover word, a truncated phrase;\n"
+    "- the {target_name} is in the {source_name} or in another language.\n"
     "\n"
-    "Answer yes when the Russian carries the meaning of the English, even if it is "
-    "shorter (Russian is more compact), uses different punctuation, is a short correct "
-    "reply, keeps a name or a number in English, adds a clarifying word — a pronoun "
-    "or a preposition — that the English leaves implicit, or joins two English "
-    "sentences into one while keeping both statements."
+    "Answer yes when the {target_name} carries the meaning of the {source_name}, even if "
+    "it is shorter (some languages are more compact), uses different punctuation, is a "
+    "short correct reply, keeps a name or a number in the original language, adds a "
+    "clarifying word — a pronoun or a preposition — that the {source_name} leaves "
+    "implicit, or joins two {source_name} sentences into one while keeping both "
+    "statements."
 )
 
+# Метка пары — код языка: судья видит «UK», а не выдуманное «RU» там, где перевод
+# украинский. Формат совпадает с прежним для en→ru, чтобы замер остался сопоставим.
 JUDGE_USER = (
-    "EN ({en_count} sentences): {source}\n"
-    "RU ({ru_count} sentences): {target}\n"
-    "Does the RU carry the meaning of the EN?"
+    "{source_label} ({source_count} sentences): {source}\n"
+    "{target_label} ({target_count} sentences): {target}\n"
+    "Does the {target_label} carry the meaning of the {source_label}?"
 )
+
+
+def judge_system(source_lang: str, target_lang: str) -> str:
+    """Инструкция судьи для конкретной языковой пары."""
+    return JUDGE_SYSTEM.format(
+        source_name=lang_name(source_lang), target_name=lang_name(target_lang)
+    )
+
+
+def judge_user(
+    source: str, target: str, source_lang: str = "en", target_lang: str = "ru"
+) -> str:
+    """Пара текстов с числом предложений в каждом — счётчик судья даёт свой."""
+    return JUDGE_USER.format(
+        source_label=normalize_lang(source_lang).upper(),
+        target_label=normalize_lang(target_lang).upper(),
+        source=source,
+        target=target,
+        source_count=count_sentences(source),
+        target_count=count_sentences(target),
+    )
 
 PROGRESS_EVERY = 50
 
 
+# Вердикт читается из первого слова, а не из первой буквы: `startswith("y")` делал
+# «yesterday was fine» согласием, а «not sure» — отказом. Список закрытый и покрывает
+# языки пайплайна; всё прочее — unknown, то есть «ответа нет», а не «ответ не тот».
+_VERDICT_WORD = re.compile(r"^[^\w]*(\w+)", re.UNICODE)
+YES_WORDS = {"yes", "y", "yeah", "yep", "да", "так"}
+NO_WORDS = {"no", "n", "nope", "нет", "ні", "ни"}
+
+
 def verdict(text: str) -> str:
-    """Первое слово ответа судьи: yes, no или unknown, если ответа нет."""
-    answer = (text or "").strip().lower()
-    if answer.startswith("y"):
+    """Первое слово ответа судьи: yes, no или unknown, если вердикта нет."""
+    match = _VERDICT_WORD.match((text or "").strip().lower())
+    word = match.group(1) if match else ""
+    if word in YES_WORDS:
         return "yes"
-    if answer.startswith("n"):
+    if word in NO_WORDS:
         return "no"
     return "unknown"
 
@@ -120,11 +169,48 @@ def _snippet(text: str, limit: int = 160) -> str:
 
 @dataclass
 class SemanticResult:
+    """Что судья реально увидел. Покрытие — часть результата, а не деталь вывода.
+
+    Прогон, где модель молчала на каждой паре, раньше выглядел как чистый: ноль
+    замечаний и успешный код возврата. `answered`/`coverage`/`complete` делают
+    непроверенную часть видимой в отчёте и в коде возврата.
+    """
+
     findings: list[Finding] = field(default_factory=list)
+    pairs: int = 0
+    skipped: int = 0
     checked: int = 0
+    answered: int = 0
     errors: int = 0
     unknown: int = 0
     seconds: float = 0.0
+    source_lang: str = "en"
+    target_lang: str = "ru"
+
+    @property
+    def coverage(self) -> float:
+        """Доля пар, по которым вердикт прочитан."""
+        return self.answered / self.checked if self.checked else 1.0
+
+    @property
+    def complete(self) -> bool:
+        """Ни одной пары не осталось без ответа (ошибка запроса или нечитанный вердикт)."""
+        return self.answered == self.checked
+
+    def as_dict(self) -> dict:
+        return {
+            "pairs": self.pairs,
+            "skipped": self.skipped,
+            "checked": self.checked,
+            "answered": self.answered,
+            "errors": self.errors,
+            "unknown": self.unknown,
+            "coverage": round(self.coverage, 4),
+            "complete": self.complete,
+            "suspects": len(self.findings),
+            "seconds": round(self.seconds, 2),
+            "pair": f"{self.source_lang}-{self.target_lang}",
+        }
 
 
 def scan_semantic(
@@ -134,38 +220,45 @@ def scan_semantic(
     *,
     chapter_limit: int | None = None,
     workers: int = 3,
+    source_lang: str = "en",
+    target_lang: str = "ru",
     progress: Callable[[int, int], None] | None = None,
 ) -> SemanticResult:
-    """Найти блоки, где русский не передаёт смысл английского.
+    """Найти блоки, где перевод не передаёт смысл исходника.
 
     Пустые блоки и блоки, совпадающие с исходником, судье не отправляются: их
     уже ловит формальный аудит («пустой перевод», «не переведено»), а повторный
-    вопрос только потратил бы запрос.
+    вопрос только потратил бы запрос. Они считаются в `skipped`, чтобы покрытие
+    не выглядело выше, чем было вопросов.
 
     Замечания идут с severity «warning»: судья ошибается, а автоправка в
     пайплайне берёт только ошибки, поэтому спорный блок не должен переписываться
     сам. Чинить их можно явно — `fix --severity all --kinds смысл`.
+
+    Языки пары идут в промпт: судить украинский перевод как «не русский» — значит
+    ловить отказ на каждом годном блоке.
     """
+    all_pairs = list(block_pairs(source_path, output_path, chapter_limit))
     pairs = [
         pair
-        for pair in block_pairs(source_path, output_path, chapter_limit)
+        for pair in all_pairs
         if pair[3] and pair[2].casefold() != pair[3].casefold()
     ]
-    result = SemanticResult()
+    result = SemanticResult(
+        pairs=len(all_pairs),
+        skipped=len(all_pairs) - len(pairs),
+        source_lang=normalize_lang(source_lang),
+        target_lang=normalize_lang(target_lang),
+    )
     if not pairs:
         return result
+    system = judge_system(result.source_lang, result.target_lang)
 
     def ask(pair: tuple[int, int, str, str]) -> str | None:
         _, _, source, target = pair
         try:
             answer = client.chat(
-                JUDGE_SYSTEM,
-                JUDGE_USER.format(
-                    source=source,
-                    target=target,
-                    en_count=count_sentences(source),
-                    ru_count=count_sentences(target),
-                ),
+                system, judge_user(source, target, result.source_lang, result.target_lang)
             )
         except LlamaError:
             return None
@@ -179,20 +272,27 @@ def scan_semantic(
             chapter, block, source, target = pair
             if answer is None:
                 result.errors += 1
-            elif answer == "no":
+            elif answer == "unknown":
+                # Нечитанный вердикт — это «ответа нет», а не «ответ не тот»: вердикта
+                # не получил никто, и покрытие обязано показать эту пару непроверенной.
+                result.unknown += 1
+            else:
+                result.answered += 1
+            if answer == "no":
                 result.findings.append(
                     Finding(
                         chapter=chapter,
                         block=block,
                         kind=KIND,
-                        detail="судья: русский не передаёт смысл английского",
+                        detail=(
+                            "судья: перевод не передаёт смысл исходника "
+                            f"({result.source_lang}→{result.target_lang})"
+                        ),
                         severity="warning",
                         source=_snippet(source),
                         target=_snippet(target),
                     )
                 )
-            elif answer == "unknown":
-                result.unknown += 1
             if progress and (index % PROGRESS_EVERY == 0 or index == total):
                 progress(index, total)
     result.seconds = time.perf_counter() - started
