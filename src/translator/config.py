@@ -213,8 +213,15 @@ def server_spec(cfg: Config, name: str | None = None, *, num_ctx: int | None = N
     """
     name = name or cfg.model
     profile = model_profile(cfg, name)
-    ctx = int(num_ctx or profile.get("ctx") or cfg.num_ctx)
-    slots = int(parallel or profile.get("parallel") or cfg.parallel or 1)
+    # Явный ноль не должен проваливаться в fallback через `or`: «--ctx 0» — это
+    # опечатка, а не «возьми из профиля». Домен тот же, что у ключей профиля:
+    # целое ≥ 1, что бы ни было источником — флаг CLI, поле конфига или YAML.
+    ctx = int(num_ctx) if num_ctx is not None else int(profile.get("ctx") or cfg.num_ctx)
+    slots = int(parallel) if parallel is not None else int(profile.get("parallel") or cfg.parallel)
+    if ctx < 1:
+        raise ValueError(f"ctx должен быть целым числом ≥ 1, а не {ctx}")
+    if slots < 1:
+        raise ValueError(f"parallel должен быть целым числом ≥ 1, а не {slots}")
     return ServerSpec(
         binary=str(resolve_path(cfg.llama_bin)),
         file=str(resolve_path(profile["file"])) if profile.get("file") else "",

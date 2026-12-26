@@ -560,6 +560,28 @@ def test_server_spec_prefers_explicit_arguments():
     assert spec.parallel == 5
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"num_ctx": 0}, {"num_ctx": -8192}, {"parallel": 0}, {"parallel": -3}],
+)
+def test_server_spec_rejects_a_non_positive_override(kwargs):
+    """Явный ноль не проваливается в fallback через `or`: «--ctx 0» — опечатка,
+    а не «возьми из профиля». Домен тот же, что у ключей профиля."""
+    with pytest.raises(ValueError) as excinfo:
+        server_spec(registry_config(), "small", **kwargs)
+    assert "≥ 1" in str(excinfo.value)
+
+
+def test_server_spec_rejects_a_broken_config_value():
+    # Поля конфига resolve_profile не проверяет: единственная точка, где
+    # значение доезжает до команды запуска — здесь. Профиль с собственным
+    # ключом честно затеняет битый глобальный, поэтому проверка — на «bare».
+    with pytest.raises(ValueError):
+        server_spec(registry_config(num_ctx=-5), "bare")
+    with pytest.raises(ValueError):
+        server_spec(registry_config(parallel=0), "bare")
+
+
 def test_server_spec_profile_beats_global_defaults():
     spec = server_spec(registry_config(), "small")
     as_posix = lambda path: (path or "").replace("\\", "/")  # noqa: E731
