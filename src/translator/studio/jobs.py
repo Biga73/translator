@@ -203,7 +203,12 @@ class JobManager:
         задача; `enqueue` говорит, что ждать незачем — книга постоит в очереди.
         """
         with self._lock:
-            busy = bool(self._active and self._active.status in ("queued", "running", "stopping"))
+            # Занят не только тот, кто уже в _active: заявка, которую worker
+            # ещё не забрал, живёт в _waiting — без неё два мгновенных start
+            # подряд проходили бы оба, и второй вставал в очередь молча.
+            busy = bool(self._waiting) or bool(
+                self._active and self._active.status in ("queued", "running", "stopping")
+            )
             if busy and not enqueue:
                 raise Busy(
                     "Модель уже занята другой книгой — поставьте эту в очередь."
@@ -220,28 +225,38 @@ class JobManager:
         while True:
             with self._lock:
                 if not self._waiting:
+                    self._active = None
                     self._worker = None
                     return
                 item = self._waiting.pop(0)
                 item.job.status = "running"
                 self._active = item.job
             self._execute(item)
-            with self._lock:
-                self._active = None
+
+    def _finish(self, job: Job, status: str) -> None:
+        """Терминальный статус: пишется под замком и поверх terminal не пишется.
+
+        Стоп мог прочитать «running» и в этот момент задача успела завершиться —
+        запись «stopping» поверх «done» оставляла задачу навсегда останавливающейся.
+        """
+        with self._lock:
+            if job.status in ("done", "error", "cancelled"):
+                return
+            job.status = status
 
     def _execute(self, item: _Pending) -> None:
         job = item.job
         if job.cancel.is_set():
-            job.status = "cancelled"
+            self._finish(job, "cancelled")
             job.finished = time.time()
             job.emit("Задача снята из очереди до запуска")
             return
         job.started = time.time()
         try:
             item.runner(job, item.entry, item.options)
-            job.status = "cancelled" if job.cancel.is_set() else "done"
+            self._finish(job, "cancelled" if job.cancel.is_set() else "done")
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI log
-            job.status = "error"
+            self._finish(job, "error")
             job.error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
             job.emit(f"Ошибка: {exc}")
             if not isinstance(exc, (RuntimeError, ValueError, FileNotFoundError, LlamaError)):
@@ -257,40 +272,49 @@ class JobManager:
         with self._lock:
             victims = [item for item in self._waiting if item.job.book_id == book_id]
             self._waiting = [item for item in self._waiting if item.job.book_id != book_id]
+            for item in victims:
+                item.job.cancel.set()
+                item.job.status = "cancelled"
+                item.job.finished = time.time()
         for item in victims:
-            item.job.cancel.set()
-            item.job.status = "cancelled"
-            item.job.finished = time.time()
             item.job.emit(f"Снята из очереди: {reason}")
+
+    def _remove_locked(self, job: Job) -> bool:
+        # Caller holds self._lock.
+        for index, item in enumerate(self._waiting):
+            if item.job is job:
+                del self._waiting[index]
+                job.cancel.set()
+                job.status = "cancelled"
+                job.finished = time.time()
+                job.emit("Снята из очереди")
+                return True
+        return False
 
     def stop(self, job_id: str) -> bool:
         """Активную задачу останавливает мягко, ждущую — снимает из очереди."""
-        job = self.get(job_id)
-        if job is None:
-            return False
-        if job.status == "queued":
-            return self.remove(job_id)
-        if job.status != "running":
-            return False
-        job.cancel.set()
-        job.status = "stopping"
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False
+            if job.status == "queued":
+                # Чтение статуса и снятие — под одним замком: между ними worker
+                # успевал забрать задачу из очереди, и Стоп возвращал «нет»,
+                # не поставив флаг отмены работающей задаче.
+                return self._remove_locked(job)
+            if job.status != "running":
+                return False
+            job.cancel.set()
+            job.status = "stopping"
         job.emit("Останавливаю: текущий чанк будет дописан, прогресс сохранится в TM")
         return True
 
     def remove(self, job_id: str) -> bool:
         with self._lock:
-            for index, item in enumerate(self._waiting):
-                if item.job.id == job_id:
-                    del self._waiting[index]
-                    break
-            else:
+            job = self._jobs.get(job_id)
+            if job is None or job.status != "queued":
                 return False
-        job = item.job
-        job.cancel.set()
-        job.status = "cancelled"
-        job.finished = time.time()
-        job.emit("Снята из очереди")
-        return True
+            return self._remove_locked(job)
 
     def move(self, job_id: str, delta: int) -> bool:
         with self._lock:
@@ -307,10 +331,11 @@ class JobManager:
         """Снимает всё, что ещё не началось. Текущий перевод не трогает."""
         with self._lock:
             items, self._waiting = self._waiting, []
+            for item in items:
+                item.job.cancel.set()
+                item.job.status = "cancelled"
+                item.job.finished = time.time()
         for item in items:
-            item.job.cancel.set()
-            item.job.status = "cancelled"
-            item.job.finished = time.time()
             item.job.emit("Снята из очереди")
         return len(items)
 

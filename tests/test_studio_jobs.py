@@ -74,6 +74,55 @@ def test_queue_runs_books_one_by_one_in_order():
     assert [manager.get(job.id).status for job in (first, second, third)] == ["done"] * 3
 
 
+def test_second_immediate_start_is_busy_before_the_worker_pops():
+    """Две мгновенные заявки не проходят обе: busy видит очередь, а не только _active.
+
+    Между start и первым pop worker'а есть окно, когда _active ещё пуст —
+    раньше второй start проходил проверку и вставал в очередь молча.
+    """
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        gate.wait(5.0)
+
+    manager.start("translate", _entry("first"), {}, runner)
+    with pytest.raises(Busy):
+        manager.start("translate", _entry("second"), {}, runner)
+
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None and manager.queue() == [])
+
+
+def test_stop_of_finished_job_returns_false_and_keeps_status():
+    """Стоп поверх terminal запрещён: завершившаяся задача не становится stopping."""
+    manager = JobManager()
+    job = manager.start("translate", _entry("book"), {}, lambda j, e, o: None)
+    assert _wait_until(lambda: job.status == "done")
+
+    assert manager.stop(job.id) is False
+    assert manager.get(job.id).status == "done"
+    assert manager.remove(job.id) is False
+    assert manager.clear() == 0
+
+
+def test_stop_racing_completion_never_leaves_a_non_terminal_status():
+    """Стоп, пришедший одновременно с завершением, не перезаписывает terminal.
+
+    Раньше стоп читал «running», worker успевал поставить «done», и запись
+    «stopping» оставалась навсегда. После опустения менеджера у задач не
+    бывает ничего, кроме terminal-статусов.
+    """
+    for _ in range(40):
+        manager = JobManager()
+        job = manager.start("translate", _entry("book"), {}, lambda j, e, o: None)
+        manager.stop(job.id)
+        assert _wait_until(
+            lambda: manager._worker is None or not manager._worker.is_alive()
+        )
+        assert job.status in ("done", "cancelled"), f"незавершённый статус: {job.status}"
+
+
 def test_busy_model_rejects_immediate_start_but_accepts_queue():
     manager = JobManager()
     gate = threading.Event()
