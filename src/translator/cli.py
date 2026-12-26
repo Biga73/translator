@@ -28,7 +28,7 @@ from .config import (
 from .documents.loader import element_text, load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
-from .glossary.loader import default_glossary_path, keep_names, load_glossary
+from .glossary.loader import default_glossary_path, load_glossary, load_pair_glossary
 from .llm.client import LlamaClient, LlamaError, connect
 from .llm.server import get_manager
 from .llm.prompts import ensure_lang
@@ -450,13 +450,15 @@ def _auto_fix_after_translate(
     cfg: Config,
     args: argparse.Namespace,
     keep: tuple[str, ...] = (),
+    terms: dict[str, str] | None = None,
 ) -> None:
     """Аудит свежего перевода и одна точечная правка ошибок.
 
     Предупреждения остаются на ручной разбор: половина из них — легитимный
     текст (имена, URL), и автоматический проход только тратил бы модель.
-    `keep` — имена глоссария, по которым перевод принял блок дословно; аудит
-    судит той же мерой, иначе имя всплывает замечанием и правка просит модель.
+    `keep` и `terms` — имена и термины глоссария, по которым шёл перевод;
+    аудит судит той же мерой, иначе законное имя всплывает «не переведено»,
+    а термин без перевода остаётся незамеченным.
     """
     report = audit_books(
         document.path,
@@ -464,6 +466,7 @@ def _auto_fix_after_translate(
         memory=memory,
         chapter_limit=args.limit_chapters,
         keep=keep,
+        terms=terms,
     )
     report_path = audit_report_path(document.path, cfg.target_lang)
     write_json(report_path, report.to_dict())
@@ -519,6 +522,7 @@ def _auto_fix_after_translate(
         memory=memory,
         chapter_limit=args.limit_chapters,
         keep=keep,
+        terms=terms,
     )
     write_json(report_path, after.to_dict())
     print(
@@ -666,6 +670,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         cfg,
         args,
         keep=tuple(glossary.keep) if glossary else (),
+        terms=glossary.terms if glossary else None,
     )
     return 0
 
@@ -970,8 +975,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     run = read_run_log(args.source, cfg.target_lang)
     target_lang = run.get("target_lang") or cfg.target_lang
     keep = ()
+    terms = None
     if not args.no_glossary:
-        keep = keep_names(cfg.source_lang, target_lang, args.glossary or run.get("glossary"))
+        glossary = load_pair_glossary(
+            cfg.source_lang, target_lang, args.glossary or run.get("glossary")
+        )
+        keep = tuple(glossary.keep) if glossary else ()
+        terms = glossary.terms if glossary else None
         memory_path = (
             Path(args.memory)
             if args.memory
@@ -994,6 +1004,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         memory=memory,
         chapter_limit=args.chapters,
         keep=keep,
+        terms=terms,
     )
     if args.semantic:
         client = _llm_client(
@@ -1159,6 +1170,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             memory=memory,
             chapter_limit=args.chapters,
             keep=tuple(glossary.keep) if glossary else (),
+            terms=glossary.terms if glossary else None,
         )
         findings = [asdict(finding) for finding in audit.findings]
         report_path = (

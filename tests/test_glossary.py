@@ -22,3 +22,14 @@ def test_empty_glossary_returns_none(tmp_path):
     path.write_text("terms: {}\nkeep: []\n", encoding="utf-8")
     assert load_glossary(path) is None
     assert load_glossary(None) is None
+
+
+def test_load_pair_glossary_explicit_missing_path_is_an_error(tmp_path):
+    import pytest
+
+    from translator.glossary.loader import load_pair_glossary
+
+    with pytest.raises(ValueError):
+        load_pair_glossary("en", "ru", tmp_path / "missing.yaml")
+    # Общего файла на паре может не быть — это не ошибка, глоссария просто нет.
+    assert load_pair_glossary("en", "zz", None) is None

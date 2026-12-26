@@ -50,6 +50,22 @@ def load_glossary(path: str | Path | None) -> Glossary | None:
     return Glossary(terms=terms, keep=keep)
 
 
+def load_pair_glossary(
+    source_lang: str, target_lang: str, path: str | Path | None = None
+) -> Glossary | None:
+    """Глоссарий пары языков: явный флаг, журнал прогона или общий файл.
+
+    Аудиту нужны и имена (`keep`), и термины: перевод принял те и другие,
+    и мерить его надо всем глоссарием. Явный путь обязан существовать —
+    молча проверить книгу без глоссария значило бы вернуть замечания,
+    которых в прогоне не было.
+    """
+    if path and not Path(path).exists():
+        raise ValueError(f"Глоссарий не найден: {path}")
+    resolved = Path(path) if path else default_glossary_path(source_lang, target_lang)
+    return load_glossary(resolved)
+
+
 def keep_names(
     source_lang: str, target_lang: str, path: str | Path | None = None
 ) -> tuple[str, ...]:
@@ -57,13 +73,7 @@ def keep_names(
 
     Нужен и аудиту, и правке: перевод блок принял по глоссарию, а проверка без
     того же списка помечает имя «не переведено», и `fix` отправляет его модели
-    снова. Путь — явный флаг или журнал прогона; своего файла у книги нет, если
-    на паре языков глоссария не заведено.
+    снова.
     """
-    if path and not Path(path).exists():
-        # Явный флаг командной строки: молча проверить книгу без имён значило бы
-        # вернуть замечания, которых в прогоне не было.
-        raise ValueError(f"Глоссарий не найден: {path}")
-    resolved = Path(path) if path else default_glossary_path(source_lang, target_lang)
-    glossary = load_glossary(resolved)
+    glossary = load_pair_glossary(source_lang, target_lang, path)
     return tuple(glossary.keep) if glossary else ()

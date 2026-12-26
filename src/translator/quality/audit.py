@@ -248,11 +248,14 @@ def audit_books(
     memory: BookMemory | None = None,
     chapter_limit: int | None = None,
     keep: Iterable[str] = (),
+    terms: dict[str, str] | None = None,
 ) -> AuditReport:
     """Замечания к готовой книге.
 
     `keep` — имена из глоссария того же прогона: дословный класс блока решается
     по нему, и без него аудит расходится с переводом (см. `keep_names`).
+    `terms` — термины того же глоссария: перевод принял и их тоже, и проверять
+    его надо той же мерой, что и именами памяти.
     """
     source = load_document(source_path)
     output = load_document(output_path)
@@ -286,7 +289,16 @@ def audit_books(
     if chapter_limit:
         pairs = pairs[:chapter_limit]
 
-    glossary = _GlossaryIndex(memory) if memory else None
+    # Имена из `keep` глоссария перевод вправе оставить дословно — по ним
+    # блоки не обвиняются. Термины же проверяются, но по своим переводам,
+    # поэтому пересекающиеся с keep исходники исключены заранее.
+    keep_keys = {name.casefold() for name in keep}
+    glossary_terms = {
+        original: translation
+        for original, translation in (terms or {}).items()
+        if original.casefold() not in keep_keys
+    }
+    glossary = _GlossaryIndex(memory, glossary_terms) if (memory or glossary_terms) else None
     duplicates: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
 
     for chapter_index, (source_chapter, output_chapter) in enumerate(pairs):
@@ -449,7 +461,8 @@ def _check_block(
         else:
             add("не переведено", "совпадает с исходником")
         return
-    if leftover_markers(source, target):
+    markers_leaked = leftover_markers(source, target)
+    if markers_leaked:
         add("маркеры", "в тексте остались служебные маркеры ⟦…⟧ / [[n]]")
     if (
         len(target) < SHORT_BLOCK_CHARS
@@ -474,6 +487,10 @@ def _check_block(
     missing = _missing_numbers(source, target)
     if missing:
         add("числа", f"пропали числа: {', '.join(sorted(missing))}")
+    if not markers_leaked:
+        extra = _extra_numbers(source, target)
+        if extra:
+            add("числа", f"лишние числа: {', '.join(sorted(extra))}", "warning")
 
     if len(source) >= MIN_LENGTH_FOR_RATIO:
         ratio = len(target) / max(1, len(source))
@@ -509,18 +526,20 @@ def _check_duplicates(
         source_texts = {source for _, _, source in entries}
         if len(source_texts) < 2:
             continue
-        chapter, block, _ = entries[1]
-        report.findings.append(
-            Finding(
-                chapter=chapter,
-                block=block,
-                kind="повтор",
-                detail=f"одинаковый перевод у {len(entries)} разных абзацев",
-                severity="warning",
-                source=_snippet(entries[1][2]),
-                target=_snippet(target),
+        # Все повторные места, кроме первого: правка чинит адрес по исходнику,
+        # и один указатель на группу оставил бы остальные повторы в книге.
+        for chapter, block, source in entries[1:]:
+            report.findings.append(
+                Finding(
+                    chapter=chapter,
+                    block=block,
+                    kind="повтор",
+                    detail=f"одинаковый перевод у {len(entries)} разных абзацев",
+                    severity="warning",
+                    source=_snippet(source),
+                    target=_snippet(target),
+                )
             )
-        )
 
 
 def normalized_text(text: str) -> str:
@@ -533,24 +552,36 @@ def _snippet(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _number_tokens(text: str) -> list[str]:
+def _number_entries(text: str) -> list[tuple[str, int]]:
+    """Числовые токены с концом вхождения: `(token, смещение после)`.
+
+    Смещение нужно проверкам, которые отличают «5» в «7-й» от той же цифры в
+    «5 декабря»: сама форма приписана токену, а не числу.
+    """
+    entries: list[tuple[str, int]] = []
     times = list(TIME_RE.finditer(text))
     spans = [match.span() for match in times]
-    tokens = [_time_token(match) for match in times]
+    for match in times:
+        entries.append((_time_token(match), match.end()))
     for match in NUMBER_RE.finditer(text):
         # «carbon-14 датирование» → «радиоуглеродное датирование»: в составных
         # терминах цифра не обязательна, смысл передаётся словом.
         start, end = match.span()
+        raw = match.group("number")
+        # Разрядная группа («39,853/1347HRS») — не половина даты через дробь:
+        # соседний слеш режет военное время, а не число.
+        grouped = "," in raw or " " in raw
         if any(start >= span_start and end <= span_end for span_start, span_end in spans):
             continue
-        if start >= 2 and text[start - 1] == "-" and text[start - 2].isascii():
-            if text[start - 2].isalpha():
-                continue
+        # Кириллица здесь наравне с латиницей: «Стегано-1» и «Steganos-1» —
+        # одна и та же примета составного термина.
+        if start >= 2 and text[start - 1] == "-" and text[start - 2].isalpha():
+            continue
         # «9/11» → «11 сентября»: пары через дробь записывают даты и дроби,
         # и порядок частей при переводе меняется.
-        if start >= 2 and text[start - 1] == "/" and text[start - 2].isdigit():
+        if not grouped and start >= 2 and text[start - 1] == "/" and text[start - 2].isdigit():
             continue
-        if end + 1 < len(text) and text[end] == "/" and text[end + 1].isdigit():
+        if not grouped and end + 1 < len(text) and text[end] == "/" and text[end + 1].isdigit():
             continue
         # «.50-cal» → «крупнокалиберный пулемёт», «7.62-mm» → «семимиллиметровка»:
         # цифра внутри составного термина переходит в слово.
@@ -561,8 +592,12 @@ def _number_tokens(text: str) -> list[str]:
             and text[end + 1].isalpha()
         ):
             continue
-        tokens.append(_canonical_number(match.group("number")))
-    return tokens
+        entries.append((_canonical_number(raw), match.end()))
+    return entries
+
+
+def _number_tokens(text: str) -> list[str]:
+    return [token for token, _ in _number_entries(text)]
 
 
 def _canonical_number(raw: str) -> str:
@@ -652,22 +687,352 @@ def _elided_century_year(number: str, source: str, target_numbers: Counter) -> b
     )
 
 
+# Число из слов: «thirty-four» → 34, «two hundred» → 200, «ноль запятая девять»
+# → 0.9. Только точные именительные формы — словоизменение («пяти», «сорока»)
+# сюда не входит, его держат NUMBER_WORDS.
+_WORD_UNITS = {
+    "zero": 0, "ноль": 0, "нуль": 0,
+    "one": 1, "один": 1, "одна": 1, "одно": 1,
+    "two": 2, "два": 2, "две": 2,
+    "three": 3, "три": 3,
+    "four": 4, "четыре": 4, "чотири": 4,
+    "five": 5, "пять": 5,
+    "six": 6, "шесть": 6,
+    "seven": 7, "семь": 7,
+    "eight": 8, "восемь": 8,
+    "nine": 9, "девять": 9,
+}
+_WORD_TEENS = {
+    "ten": 10, "десять": 10,
+    "eleven": 11, "одиннадцать": 11, "одинадцять": 11,
+    "twelve": 12, "двенадцать": 12, "дванадцять": 12,
+    "thirteen": 13, "тринадцать": 13, "тринадцять": 13,
+    "fourteen": 14, "четырнадцать": 14, "чотирнадцять": 14,
+    "fifteen": 15, "пятнадцать": 15,
+    "sixteen": 16, "шестнадцать": 16,
+    "seventeen": 17, "семнадцать": 17,
+    "eighteen": 18, "восемнадцать": 18,
+    "nineteen": 19, "девятнадцать": 19,
+}
+_WORD_TENS = {
+    "twenty": 20, "двадцать": 20, "двадцять": 20,
+    "thirty": 30, "тридцать": 30, "тридцять": 30,
+    "forty": 40, "сорок": 40,
+    "fifty": 50, "пятьдесят": 50, "п'ятдесят": 50,
+    "sixty": 60, "шестьдесят": 60, "шістдесят": 60,
+    "seventy": 70, "семьдесят": 70, "сімдесят": 70,
+    "eighty": 80, "восемьдесят": 80, "вісімдесят": 80,
+    "ninety": 90, "девяносто": 90,
+}
+_WORD_HUNDREDS = {
+    "сто": 100, "двести": 200, "двісті": 200, "триста": 300,
+    "четыреста": 400, "чотириста": 400, "пятьсот": 500, "п'ятсот": 500,
+    "шестьсот": 600, "шістсот": 600, "семьсот": 700, "сімсот": 700,
+    "восемьсот": 800, "вісімсот": 800, "девятьсот": 900, "дев'ятсот": 900,
+}
+_WORD_THOUSANDS = {"thousand": 1000, "тысяч": 1000, "тисяч": 1000}
+_WORD_POINT = {"point", "comma", "запятая", "целых", "целая", "цілих"}
+# «oh» — произнесённый ноль: «oh-three-twenty-nine» = 3:29.
+_WORD_CONNECTORS = {"and", "oh", "и", "і", "та"}
+_WORD_NUMBER_INDEX: dict[str, int] = {}
+for _mapping in (_WORD_UNITS, _WORD_TEENS, _WORD_TENS, _WORD_HUNDREDS, _WORD_THOUSANDS):
+    for _word, _value in _mapping.items():
+        _WORD_NUMBER_INDEX.setdefault(_word, _value)
+_WORD_NUMBER_INDEX["hundred"] = 100
+
+
+def _compose_number_run(run: list[int | None]) -> set[str]:
+    strings: set[str] = set()
+    if any(value is None for value in run):
+        index = run.index(None)
+        head = [value for value in run[:index] if value is not None]
+        tail = [value for value in run[index + 1 :] if value is not None]
+        if head and tail:
+            strings.add("".join(str(value) for value in head) + "." + "".join(str(value) for value in tail))
+        return strings
+    for value in run:
+        strings.add(str(value))
+    pairs: list[str] = []
+    index = 0
+    while index < len(run):
+        value = run[index]
+        if 10 <= value < 100 and index + 1 < len(run) and run[index + 1] < 10:
+            pairs.append(str(value + run[index + 1]))
+            index += 2
+        else:
+            index += 1
+    for pair in pairs:
+        strings.add(pair)
+    if pairs:
+        strings.add("".join(pairs))
+    if run and all(value < 10 for value in run):
+        # «three-eight-six» → 386, «Nine-one-one» → 911
+        strings.add("".join(str(value) for value in run))
+    else:
+        total = 0
+        for value in run:
+            if value in (100, 1000):
+                total = (total or 1) * value
+            else:
+                total += value
+        if total:
+            strings.add(str(total))
+    return strings
+
+
+def _word_number_strings(text: str) -> set[str]:
+    """Числа, которые текст уже выражает словами: «тридцать пять» — это 35.
+
+    Составные слова («thirty-four») и цепочки («two hundred and eighty»,
+    «ноль запятая девять») разбираются по частям; из цепочки берутся и части
+    («двадцать» в «двадцать два» — 20), и целое.
+    """
+    run: list[int | None] = []
+    covered: set[str] = set()
+
+    def flush() -> None:
+        nonlocal run
+        if run:
+            covered.update(_compose_number_run(run))
+            run = []
+
+    for raw in WORD_RE.findall(text):
+        word = _fold_word(raw)
+        for part in word.split("-"):
+            if part in _WORD_CONNECTORS:
+                continue
+            if part in _WORD_NUMBER_INDEX:
+                run.append(_WORD_NUMBER_INDEX[part])
+            elif part in _WORD_POINT:
+                run.append(None)
+            else:
+                flush()
+                break
+        else:
+            continue
+        # Слово целиком не числовое — цепочка до него кончилась.
+    flush()
+    return covered
+
+
+def _count_number_words(number: str, text: str) -> int:
+    """Сколько раз число уже записано словами (по формам NUMBER_WORDS)."""
+    forms = NUMBER_WORDS.get(number)
+    if not forms:
+        return 0
+    words = [_fold_word(word) for word in WORD_RE.findall(text)]
+    folded_text = " ".join(_fold_word(text).split())
+    count = 0
+    for form in forms:
+        form = _fold_word(form)
+        if " " in form:
+            count += len(re.findall(rf"(?<!\w){re.escape(form)}(?!\w)", folded_text))
+            continue
+        for word in words:
+            if word == form or (len(form) >= 4 and word.startswith(form)):
+                count += 1
+    return count
+
+
+def _time_matches_minutes(token: str, numbers: Counter) -> bool:
+    """То же мгновение при смене формата: «Around 5:40» → «около 17:40»."""
+    minute = token[4:6]
+    hour = int(token[1:3])
+    candidates = {hour}
+    if hour >= 13:
+        candidates.add(hour - 12)
+    elif hour >= 1:
+        candidates.add(hour + 12)
+    return any(
+        number.startswith("@")
+        and number[4:6] == minute
+        and int(number[1:3]) in candidates
+        for number in numbers
+        if number.startswith("@")
+    )
+
+
+def _time_in_source(token: str, source: str, source_numbers: Counter) -> bool:
+    """Время из перевода восстановимо из исходника.
+
+    Час берётся цифрой, словом, «5pm» или «0817hrs»; минуты — словами или
+    полным временем в исходнике. «5:00» покрывается одним часом: минуты
+    круглые, менять нечего.
+    """
+    if _time_matches_minutes(token, source_numbers):
+        return True
+    hour_text, minute = token[1:].split(":")
+    hour = int(hour_text)
+    # Военное время одним куском: «0817hrs» → «08:17» — и час, и минуты уже там.
+    if re.search(rf"(?<![0-9]){hour_text}{minute}(?=[A-Za-z])", source):
+        return True
+    # Час и минуты, произнесённые словами: «oh-three-twenty-nine» → 03:29,
+    # «twenty-two hundred hours» → 22:00.
+    cover = _word_number_strings(source)
+    candidates = {hour}
+    if hour >= 13:
+        candidates.add(hour - 12)
+    elif hour >= 1:
+        candidates.add(hour + 12)
+    hour_ok = any(
+        source_numbers.get(str(candidate))
+        or _number_in_words(str(candidate), source)
+        or str(candidate) in cover
+        for candidate in candidates
+    ) or any(
+        re.search(rf"(?<![0-9]){candidate:02d}(?=[ap])", source, re.IGNORECASE)
+        for candidate in candidates
+    )
+    if not hour_ok:
+        return False
+    if minute == "00":
+        return True
+    # Минуты словами или составом: «oh-one fifty-five» → «01:55».
+    return _count_number_words(str(int(minute)), source) > 0 or str(int(minute)) in cover
+
+
+ORDINAL_SUFFIX_RE = re.compile(
+    r"-(?:й|я|е|ю|го|му|м|х|ми|ой|ей|ым|им|ых|ом|ем|ої|ій|их|ого|ому)\b"
+)
+MONTH_SUFFIX_RE = re.compile(
+    r"\s*(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|"
+    r"октября|ноября|декабря|січня|лютого|березня|квітня|травня|червня|"
+    r"липня|серпня|вересня|жовтня|листопада|грудня)\b"
+)
+
+
+def _round_hour_in_source(number: str, source_entries: list[tuple[str, int]]) -> bool:
+    """Час круглого времени: «At 3:00» → «в 3 часа». Цифра — это час из исходника.
+
+    Годится только круглый час: «At 3:07» → «в 3 часа» теряло бы минуты —
+    их ловит `_missing_numbers` как пропавшее время.
+    """
+    if len(number) > 2 or not number.isdigit():
+        return False
+    hour = int(number)
+    candidates = {hour}
+    if hour >= 13:
+        candidates.add(hour - 12)
+    elif hour >= 1:
+        candidates.add(hour + 12)
+    return any(
+        token.startswith("@") and token[4:6] == "00" and int(token[1:3]) in candidates
+        for token, _ in source_entries
+        if token.startswith("@")
+    )
+
+
+def _extra_numbers(source: str, target: str) -> list[str]:
+    """Числа в переводе, которых исходник не объясняет.
+
+    Обратная сторона `_missing_numbers`: там исчезнувшая цифра, здесь
+    появившаяся. Многократные появления считаются поштучно — одно лишнее «2»
+    при двух исходных не должно гаситься тем, что слово «два» уже нашлось.
+    """
+    source_entries = _number_entries(source)
+    source_numbers = Counter(token for token, _ in source_entries)
+    target_entries = _number_entries(target)
+    target_numbers = Counter(token for token, _ in target_entries)
+    source_word_cover = _word_number_strings(source)
+    source_decimal_parts = {
+        piece
+        for token, _ in source_entries
+        if "." in token
+        for piece in token.partition(".")[::2]
+    }
+    extra: list[str] = []
+    for number, count in target_numbers.items():
+        surplus = count - source_numbers.get(number, 0)
+        if surplus <= 0:
+            continue
+        if number.startswith("@"):
+            if _time_in_source(number, source, source_numbers):
+                continue
+            extra.extend([number] * surplus)
+            continue
+        if _round_hour_in_source(number, source_entries):
+            surplus -= 1
+            if surplus <= 0:
+                continue
+        # Порядковая форма («7-й») и дата словами («5 декабря») в переводе:
+        # исходные «7th» и «5 December» токенами не становятся, а цифра в
+        # переводе обязательна.
+        surplus -= sum(
+            1 for token, end in target_entries
+            if token == number and ORDINAL_SUFFIX_RE.match(target, end)
+        )
+        if surplus > 0:
+            surplus -= sum(
+                1 for token, end in target_entries
+                if token == number and MONTH_SUFFIX_RE.match(target, end)
+            )
+        if surplus > 0:
+            # Исходник держал цифру при слове или в составном термине
+            # («9mm», «22-square-meter», «911-occurrence», «48.6M»):
+            # токеном она не стала, а перевод число сохранил.
+            raw = re.escape(number)
+            surplus -= min(
+                surplus,
+                len(
+                    re.findall(
+                        rf"(?<![0-9]){raw}(?=(?:-[A-Za-z])|[A-Za-z])", source
+                    )
+                ),
+            )
+        if surplus > 0 and number in source_decimal_parts:
+            # Дробь разъехалась на целое и остаток: «$34.62» → «34 доллара 62 цента».
+            surplus -= 1
+        if surplus > 0:
+            surplus -= max(
+                _count_number_words(number, source),
+                1 if number in source_word_cover else 0,
+            )
+        if surplus > 0:
+            # «in ’68» → «в 1968 году»: сокращённый апострофом год остаётся
+            # тем же годом, только в полном виде.
+            if len(number) == 4 and number[:2] in {"18", "19", "20"}:
+                if re.search(rf"[’']{number[2:]}(?![0-9])", source):
+                    surplus -= 1
+        if surplus > 0:
+            extra.extend([number] * surplus)
+    return extra
+
+
 def _missing_numbers(source: str, target: str) -> list[str]:
     source_numbers = Counter(_number_tokens(source))
     target_numbers = Counter(_number_tokens(target))
+    target_words = _word_number_strings(target)
     missing: list[str] = []
     for number, count in source_numbers.items():
         deficit = count - target_numbers.get(number, 0)
         if deficit <= 0:
             continue
         if number.startswith("@"):
-            if _time_without_minutes(number, target, target_numbers):
+            # Круглые часы можно назвать словом («at 5:00 p.m.» → «о пятом»),
+            # то же мгновение — сменой формата («5:40» → «17:40»).
+            if _time_without_minutes(number, target, target_numbers) or _time_matches_minutes(
+                number, target_numbers
+            ):
                 continue
-        elif _number_in_words(number, target):
-            continue
-        elif _elided_century_year(number, source, target_numbers):
-            continue
-        missing.extend([number] * deficit)
+        else:
+            # Словесная форма и составные слова покрывают одно и то же вхождение:
+            # «два» — это и форма NUMBER_WORDS, и одиночная единица композита.
+            # Берём максимум, а не сумму — иначе «два» гасило бы лишнюю цифру.
+            covered = max(
+                _count_number_words(number, target),
+                1 if number in target_words else 0,
+            )
+            deficit -= covered
+            if deficit > 0 and "." in number:
+                # Дробь разъехалась на целое и остаток: «$34.62» →
+                # «34 доллара 62 цента» — обе части на месте.
+                integer, _, fraction = number.partition(".")
+                if target_numbers.get(integer) and target_numbers.get(fraction):
+                    deficit -= 1
+            if deficit > 0 and _elided_century_year(number, source, target_numbers):
+                continue
+        if deficit > 0:
+            missing.extend([number] * deficit)
     return missing
 
 
@@ -691,25 +1056,42 @@ def _roots(translation: str) -> list[str]:
 
 
 def _translation_present(translation: str, target: str) -> bool:
+    """Перевод термина стоит в тексте: каждое значимое слово своим началом.
+
+    «дозиметр контроля» засчитывается только когда найдены и «дозиметр», и
+    «контроль» — иначе рядом стоящий «контроль реактора» легализовал бы
+    пропущенное слово. Конец слова не проверяем: «маяк» → «маяка» годно.
+    """
     normalized = target.casefold().replace("ё", "е")
-    return any(root in normalized for root in _roots(translation))
+    return all(
+        re.search(rf"(?<!\w){re.escape(root)}", normalized) for root in _roots(translation)
+    )
 
 
 class _GlossaryIndex:
-    def __init__(self, memory: BookMemory) -> None:
+    def __init__(self, memory: BookMemory | None, terms: dict[str, str] | None = None) -> None:
         self.entries: dict[str, tuple[str, str, str]] = {}
-        for character in memory.characters:
+        for character in memory.characters if memory else []:
             if character.translation:
                 self.entries.setdefault(
                     character.name.casefold(),
                     (character.name, character.translation, "character"),
                 )
-        for term in memory.terms:
+                for alias in character.aliases or ():
+                    self.entries.setdefault(
+                        alias.casefold(),
+                        (alias, character.translation, "character"),
+                    )
+        for term in memory.terms if memory else []:
             if term.translation:
                 self.entries.setdefault(
                     term.original.casefold(),
                     (term.original, term.translation, term.kind or "term"),
                 )
+        for original, translation in (terms or {}).items():
+            self.entries.setdefault(
+                original.casefold(), (original, translation, "term")
+            )
         self.single = {
             key: value for key, value in self.entries.items() if " " not in key
         }
@@ -722,7 +1104,6 @@ class _GlossaryIndex:
             key: GlossaryStat(original=value[0], translation=value[1], kind=value[2])
             for key, value in self.entries.items()
         }
-        self.missed_entities: set[str] = set()
 
     def check(
         self,
@@ -747,13 +1128,11 @@ class _GlossaryIndex:
             value for pattern, value in self.phrases if pattern.search(source)
         )
         for original, translation, _ in mentioned:
-            key = original.casefold()
-            stat = self.stats_by_key[key]
+            stat = self.stats_by_key[original.casefold()]
             stat.mentioned += 1
             if _translation_present(translation, target):
                 stat.matched += 1
-            elif key not in self.missed_entities:
-                self.missed_entities.add(key)
+            else:
                 report.findings.append(
                     Finding(
                         chapter=chapter,
@@ -793,7 +1172,9 @@ def format_report(report: AuditReport, max_examples: int = 15) -> str:
             f"ошибок запроса {semantic['errors']}, покрытие {semantic['coverage']:.1%}"
             + ("" if semantic["complete"] else " — проверка неполная")
         )
-    for finding in report.findings[:max_examples]:
+    # Ошибки показываются раньше предупреждений, порядок внутри групп прежний.
+    examples = sorted(report.findings, key=lambda finding: finding.severity != "error")
+    for finding in examples[:max_examples]:
         marker = "!" if finding.severity == "error" else "~"
         lines.append(f"  {marker} {finding.format()}")
         # Метки языков не пишутся: аудит судит любую пару, а «EN»/«RU» на

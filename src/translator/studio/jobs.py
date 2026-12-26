@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec, serving_record
 from ..documents.loader import load_document, output_suffix
-from ..glossary.loader import default_glossary_path, keep_names, load_glossary
+from ..glossary.loader import default_glossary_path, load_glossary, load_pair_glossary
 from ..llm.client import LlamaClient, connect
 from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
@@ -564,23 +564,32 @@ def _audit(
     entry: BookEntry,
     chapters: int | None = None,
     keep: tuple[str, ...] | None = None,
+    terms: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     output_path = Path(entry.output) if entry.output else _output_path(entry, entry.target_lang)
     if not output_path.exists():
         raise ValueError(f"Нет переведённого файла: {output_path}")
+    terms = None
     if keep is None:
-        # Имена берутся из журнала прогона: без них аудит зовёт непереведённым
-        # то, что перевод оставил дословно по глоссарию, и правка гоняет блок к
-        # модели повторно.
+        # Имена и термины берутся из журнала прогона: без них аудит зовёт
+        # непереведённым то, что перевод оставил дословно по глоссарию, и правка
+        # гоняет блок к модели повторно, а термин без перевода проходит молча.
         journal = load_json(run_log_path(entry.path, entry.target_lang))
-        keep = keep_names(
+        glossary = load_pair_glossary(
             entry.source_lang, entry.target_lang, journal.get("glossary")
         )
+        keep = tuple(glossary.keep) if glossary else ()
+        terms = glossary.terms if glossary else None
     memory_path = memory_file(entry.path, entry.target_lang)
     memory = load_book_memory(memory_path, entry.path, progress=job.emit) if memory_path.exists() else None
     job.emit("Проверяю блоки, числа и inline-разметку…")
     report = audit_books(
-        entry.path, output_path, memory=memory, chapter_limit=chapters, keep=keep
+        entry.path,
+        output_path,
+        memory=memory,
+        chapter_limit=chapters,
+        keep=keep,
+        terms=terms,
     )
     path = _audit_path(entry)
     write_json(path, report.to_dict())
@@ -865,6 +874,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
                 fresh,
                 chapters,
                 keep=tuple(glossary.keep) if glossary else (),
+                terms=glossary.terms if glossary else None,
             )
         except Exception as exc:  # noqa: BLE001 - audit must not fail the translation
             job.emit(f"Внимание: аудит не выполнен: {exc}")

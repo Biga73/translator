@@ -23,12 +23,12 @@ def write_book(path, blocks: list[str]) -> None:
     epub.write_epub(str(path), book)
 
 
-def audit(tmp_path, source_blocks, target_blocks, memory=None, keep=()):
+def audit(tmp_path, source_blocks, target_blocks, memory=None, keep=(), terms=None):
     source = tmp_path / "source.epub"
     target = tmp_path / "target.epub"
     write_book(source, source_blocks)
     write_book(target, target_blocks)
-    return audit_books(source, target, memory=memory, keep=keep)
+    return audit_books(source, target, memory=memory, keep=keep, terms=terms)
 
 
 def kinds(report) -> list[str]:
@@ -560,3 +560,212 @@ def test_report_examples_label_the_texts_without_a_language_code(tmp_path):
     text = format_report(report, max_examples=5)
     assert "исходник:" in text and "перевод:" in text
     assert "EN:" not in text and "RU:" not in text
+
+
+# --- A-15: обратная сторона чисел — цифры, которых исходник не объясняет ---
+
+
+def test_extra_number_is_a_warning(tmp_path):
+    report = audit(tmp_path, ["He left the station."], ["Он уехал со станции в 1939."])
+    numbers = [finding for finding in report.findings if finding.kind == "числа"]
+    assert len(numbers) == 1
+    assert numbers[0].severity == "warning"
+    assert "лишние числа: 1939" in numbers[0].detail
+    assert report.errors == []
+
+
+def test_word_number_in_source_waives_surplus_digit(tmp_path):
+    report = audit(tmp_path, ["Twenty-two crates arrived."], ["22 ящика прибыли."])
+    assert "числа" not in kinds(report)
+
+
+def test_ordinal_target_form_is_not_a_surplus(tmp_path):
+    # «7th» токеном не становится, а «7-й» в переводе цифрой обязан быть.
+    report = audit(tmp_path, ["He counted the 7th wave aloud."], ["Он вслух считал 7-ю волну."])
+    assert "числа" not in kinds(report)
+
+
+def test_month_date_in_target_is_not_a_surplus(tmp_path):
+    report = audit(tmp_path, ["The ninth of September came quietly."], ["Тихо пришло 9 сентября."])
+    assert "числа" not in kinds(report)
+
+
+def test_decimal_split_across_words_is_not_a_loss(tmp_path):
+    # «$34.62» → «34 доллара 62 цента»: дробь разъехалась на целое и остаток.
+    report = audit(tmp_path, ["It cost $34.62 in total."], ["Всего это стоило 34 доллара 62 цента."])
+    assert "числа" not in kinds(report)
+
+
+def test_military_time_in_source_is_not_a_surplus(tmp_path):
+    report = audit(tmp_path, ["The call came at 0817hrs."], ["Звонок пришёл в 08:17."])
+    assert "числа" not in kinds(report)
+
+
+def test_full_time_with_same_minutes_is_not_a_loss(tmp_path):
+    # «Around 5:40» → «около 17:40» — то же мгновение в другом формате.
+    report = audit(tmp_path, ["Around 5:40 in the afternoon he called."], ["Около 17:40 он позвонил."])
+    assert "числа" not in kinds(report)
+
+
+def test_cyrillic_hyphen_term_is_not_a_token(tmp_path):
+    # «Stegano-1» и «Стегано-1» — одна и та же примета составного термина;
+    # кириллица перед дефисом исключает цифру наравне с латиницей.
+    report = audit(tmp_path, ["The Stegano-1 device hummed."], ["Устройство Стегано-1 гудело."])
+    assert "числа" not in kinds(report)
+
+
+def test_marker_leak_mutes_surplus_noise(tmp_path):
+    # Протухший маркер роняет блок в «маркеры» целиком; лишние цифры в нём —
+    # шум той же поломки, не отдельное замечание.
+    report = audit(tmp_path, ["Thank you, ma’am."], ["/1]] Спасибо, мэм."])
+    assert any(finding.kind == "маркеры" for finding in report.findings)
+    assert not any("лишние" in finding.detail for finding in report.findings)
+
+
+def test_one_word_covers_one_occurrence(tmp_path):
+    # Словесная форма гасит одно вхождение: вторая цифра 2 остаётся пропажей.
+    report = audit(tmp_path, ["He had 2 coins and 2 rings."], ["У него было два кольца."])
+    numbers = [finding for finding in report.findings if finding.kind == "числа"]
+    assert len(numbers) == 1
+    assert "пропали" in numbers[0].detail
+
+
+# --- A-16: глоссарий аудита — все пропуски, все координаты, термины и алиасы ---
+
+
+def test_partial_phrase_translation_is_a_miss(tmp_path):
+    # «радиационный контроль» засчитывается только целиком: стоящий рядом
+    # «контроль» не легализует пропущенное слово.
+    memory = BookMemory(
+        terms=[Term(original="radiation control", translation="радиационный контроль")]
+    )
+    whole = audit(
+        tmp_path,
+        ["The radiation control room."],
+        ["Комната радиационного контроля."],
+        memory=memory,
+    )
+    assert "глоссарий" not in kinds(whole)
+    partial = audit(
+        tmp_path,
+        ["The radiation control room."],
+        ["Комната контроля."],
+        memory=memory,
+    )
+    assert "глоссарий" in kinds(partial)
+
+
+def test_every_miss_is_reported(tmp_path):
+    memory = BookMemory(terms=[Term(original="heavy water", translation="тяжёлая вода")])
+    report = audit(
+        tmp_path,
+        ["Heavy water boiled."] * 3,
+        ["Вода кипела."] * 3,
+        memory=memory,
+    )
+    misses = [finding for finding in report.findings if finding.kind == "глоссарий"]
+    assert len(misses) == 3
+    assert {finding.block for finding in misses} == {0, 1, 2}
+
+
+def test_duplicate_copies_all_reported(tmp_path):
+    targets = [
+        "Очень длинный перевод, который почему-то оказался одинаковым для "
+        "совершенно разных абзацев этой книги, и это подозрительно.",
+    ] * 3
+    report = audit(
+        tmp_path,
+        ["The first long paragraph about the harbour.",
+         "A different paragraph about the mountain road.",
+         "Another paragraph about the city streets."],
+        targets,
+    )
+    duplicates = [finding for finding in report.findings if finding.kind == "повтор"]
+    assert len(duplicates) == 2
+    assert {finding.block for finding in duplicates} == {1, 2}
+
+
+def test_glossary_file_terms_are_audited(tmp_path):
+    # Термины глоссария файла проверяются наравне с памятью: перевод принял
+    # и их тоже, и термин без перевода не должен проходить молча.
+    report = audit(
+        tmp_path,
+        ["He held a dosimeter."],
+        ["Он держал измеритель."],
+        terms={"dosimeter": "дозиметр"},
+    )
+    assert "глоссарий" in kinds(report)
+    assert report.glossary[0].original == "dosimeter"
+    assert report.glossary[0].missed == 1
+
+
+def test_keep_name_is_not_audited_as_a_term(tmp_path):
+    # keep сильнее терминов: имя перевод вправе оставить дословно.
+    report = audit(
+        tmp_path,
+        ["Bomb Light"],
+        ["Bomb Light"],
+        keep=["Bomb Light"],
+        terms={"Bomb Light": "Бомбовый свет"},
+    )
+    assert report.findings == []
+
+
+def test_alias_is_audited(tmp_path):
+    memory = BookMemory(
+        characters=[Character(name="Marcus", translation="Марк", aliases=["Mark"])]
+    )
+    found = audit(tmp_path, ["Mark arrived late."], ["Поздно приехал гость."], memory=memory)
+    assert "глоссарий" in kinds(found)
+    matched = audit(tmp_path, ["Mark arrived late."], ["Марк приехал поздно."], memory=memory)
+    assert "глоссарий" not in kinds(matched)
+
+
+def test_report_shows_errors_first(tmp_path):
+    # Примеры в человекочитаемом отчёте: ошибки раньше предупреждений,
+    # порядок внутри групп прежний.
+    report = audit(
+        tmp_path,
+        ["He left the station.", "In 1939 he left."],
+        ["Он уехал со станции в 1939.", "Он уехал."],
+    )
+    lines = format_report(report).splitlines()
+    error_index = next(i for i, line in enumerate(lines) if line.lstrip().startswith("!"))
+    warning_index = next(i for i, line in enumerate(lines) if line.lstrip().startswith("~"))
+    assert error_index < warning_index
+
+
+def test_grouped_number_before_slash_is_not_a_date_pair(tmp_path):
+    # «SOL 39,853/1347HRS» → «СОЛ 39 853 / 13:47»: слеш режет военное время,
+    # а разрядная группа не половина даты.
+    report = audit(tmp_path, ["SOL 39,853/1347HRS"], ["СОЛ 39 853 / 13:47."])
+    assert "числа" not in kinds(report)
+
+
+def test_spoken_time_with_oh_prefix_is_not_a_surplus(tmp_path):
+    # «oh-three-twenty-nine» — произнесённые 03:29; «oh» — ноль, не разрыв цепочки.
+    report = audit(
+        tmp_path,
+        ["She arrived at oh-three-twenty-nine, give or take."],
+        ["Она приехала в 03:29, с небольшим."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_hundred_hours_wording_is_not_a_surplus(tmp_path):
+    # «twenty-two hundred hours» → «22:00» — то же время словами.
+    report = audit(
+        tmp_path,
+        ["Shortly after twenty-two hundred hours, the call came."],
+        ["Вскоре после 22:00 позвонили."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_wrong_minutes_in_time_are_caught(tmp_path):
+    # Обратная сторона: «2003HRS» → «20:00» — перевод перепутал минуты,
+    # и лишнее @20:00 всплывает предупреждением.
+    report = audit(tmp_path, ["SOL 39,858/2003HRS"], ["СОЛ 39 858 / 20:00."])
+    numbers = [finding for finding in report.findings if finding.kind == "числа"]
+    assert len(numbers) == 1
+    assert "@20:00" in numbers[0].detail
