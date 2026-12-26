@@ -6,6 +6,7 @@ from ebooklib import epub
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
+from translator.llm import prompts
 from translator.llm.client import ChatResult, LlamaError
 from translator.pipeline.runner import translate_chapters
 from translator.tm.store import TranslationMemory
@@ -279,3 +280,97 @@ def test_cached_malformed_marker_is_retranslated(tmp_path):
     assert stats.translated == 1
     assert targets[0][0].startswith("RU:")
     tm.close()
+
+
+class MarkerLossClient:
+    """Ответ чанка — без маркеров inline, повтор одного блока — как настроено."""
+
+    def __init__(self, retry_keeps: bool) -> None:
+        self.retry_keeps = retry_keeps
+        self.retry_prompts: list[str] = []
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]", user, re.MULTILINE)
+        if markers:
+            text = "\n".join(f"[[{number}]] Он не мог не пойти." for number in markers)
+        else:
+            self.retry_prompts.append(user)
+            text = (
+                "Он не мог ⟦1⟧не⟦/1⟧ пойти."
+                if self.retry_keeps
+                else "Он не мог вовсе не пойти."
+            )
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def inline_stats(tmp_path, client):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path), client=client, tm=tm
+    )
+    tm.close()
+    return stats, targets
+
+
+def test_lost_inline_markers_are_retried_once(tmp_path):
+    client = MarkerLossClient(retry_keeps=True)
+    stats, targets = inline_stats(tmp_path, client)
+
+    assert stats.inline_retried == 1
+    assert stats.inline_kept == 1
+    assert targets[0][0] == "Он не мог ⟦1⟧не⟦/1⟧ пойти."
+    assert not [issue for issue in stats.issues if "inline" in issue.message]
+    # Напоминание про маркеры должно быть в самом повторном запросе.
+    assert "⟦1⟧" in client.retry_prompts[0]
+
+
+def test_retried_inline_block_is_cached_with_markers(tmp_path):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    translate_chapters(document.chapters, cfg, client=MarkerLossClient(True), tm=tm)
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 1
+    assert targets[0][0] == "Он не мог ⟦1⟧не⟦/1⟧ пойти."
+    tm.close()
+
+
+def test_inline_retry_falls_back_to_stripped_text(tmp_path):
+    client = MarkerLossClient(retry_keeps=False)
+    stats, targets = inline_stats(tmp_path, client)
+
+    assert stats.inline_retried == 1
+    assert stats.inline_kept == 0
+    assert "⟦" not in targets[0][0]
+    assert [issue.message for issue in stats.issues if "inline" in issue.message] == [
+        "inline-разметка не сохранена"
+    ]
+
+
+def test_block_with_markers_kept_is_not_retried(tmp_path):
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    stats, _ = translate_chapters(
+        document.chapters,
+        make_config(tmp_path),
+        client=MalformedMarkerClient("Он не мог ⟦1⟧не⟦/1⟧ пойти."),
+        tm=None,
+    )
+    assert stats.inline_retried == 0
+
+
+def test_single_prompt_reminds_about_markers_only_when_present():
+    with_markers = prompts.single_user_prompt("He could ⟦1⟧not⟦/1⟧ go.", "ru")
+    plain = prompts.single_user_prompt("He could not go.", "ru")
+
+    assert "⟦1⟧" in with_markers.split("He could")[0]
+    assert "⟦1⟧" not in plain

@@ -81,6 +81,8 @@ def _stats_dict(stats: Stats) -> dict[str, Any]:
         "verbatim": stats.verbatim,
         "pending": stats.pending,
         "fallbacks": stats.fallbacks,
+        "inline_retried": stats.inline_retried,
+        "inline_kept": stats.inline_kept,
         "failed": stats.failed,
         "seconds": round(stats.seconds, 1),
         "prompt_tokens": stats.prompt_tokens,
@@ -820,6 +822,11 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     run_record["finished"] = now_iso()
     write_json(run_log_path(entry.path), run_record)
     job.emit(f"Файл: {output}")
+    if stats.inline_retried:
+        job.emit(
+            f"Маркеры inline: модель потеряла их на {stats.inline_retried} блоках, "
+            f"с повтора вернулась на {stats.inline_kept}"
+        )
     job.emit(
         f"Готово: переведено {stats.translated}, из памяти {stats.cached}, "
         f"fallback {stats.fallbacks}, ошибок {stats.failed}, "

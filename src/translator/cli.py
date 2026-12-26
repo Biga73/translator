@@ -374,6 +374,8 @@ def _stats_dict(stats: Stats) -> dict:
         "translated": stats.translated,
         "verbatim": stats.verbatim,
         "fallbacks": stats.fallbacks,
+        "inline_retried": stats.inline_retried,
+        "inline_kept": stats.inline_kept,
         "failed": stats.failed,
         "seconds": round(stats.seconds, 1),
         "prompt_tokens": stats.prompt_tokens,
@@ -394,6 +396,11 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
     )
     if stats.verbatim:
         print(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
+    if stats.inline_retried:
+        print(
+            f"Маркеры inline: повторено {stats.inline_retried}, "
+            f"восстановлено {stats.inline_kept}"
+        )
     if stats.seconds > 0:
         overlap = (
             f", запросы модели {stats.llm_seconds:.1f} c"

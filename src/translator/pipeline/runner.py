@@ -30,6 +30,10 @@ class Stats:
     pending: int = 0
     fallbacks: int = 0
     failed: int = 0
+    # Повтор из-за потерянных маркеров inline-разметки и сколько блоков после
+    # повтора вернулись с маркерами.
+    inline_retried: int = 0
+    inline_kept: int = 0
     # `seconds` — реальные часы этапа чанков: по нему студия планируют ночной прогон.
     # `llm_seconds` — сумма длительностей запросов; при parallel > 1 они перекрываются,
     # поэтому llm_seconds больше, чем seconds, ровно во столько раз, сколько слотов.
@@ -145,6 +149,31 @@ def translate_chapters(
     # Разбор ответа и запись в TM остаются в главной нити: sqlite3-соединение
     # создано без check_same_thread=False, а `targets[index]` позволяет принимать
     # ответы в любом порядке. Fallback по одному сегменту тоже отсюда — он редкий.
+    def retry_inline(segment: Segment, context: str) -> str | None:
+        """Один повтор блока, у которого модель выбросила маркеры ⟦n⟧.
+
+        Просьба в отдельном запросе работает там, где чанк из двадцати блоков —
+        нет: блок маленький, напоминание про маркеры в самом запросе, и шанс
+        получить форматирование обратно выше, чем на правке после аудита.
+        """
+        if should_stop is not None and should_stop():
+            return None
+        try:
+            again = client.chat(
+                system, prompts.single_user_prompt(segment.text, cfg.target_lang, context)
+            )
+        except LlamaError:
+            return None
+        stats.llm_seconds += again.seconds
+        stats.prompt_tokens += again.prompt_tokens
+        stats.eval_tokens += again.eval_tokens
+        stats.inline_retried += 1
+        text = normalize_tokens(again.text.strip())
+        if segment.template is not None and segment.template.is_valid(text):
+            stats.inline_kept += 1
+            return text
+        return None
+
     def apply_chunk(
         indices: list[int], context: str, outcome: ChatResult | LlamaError, started: float
     ) -> None:
@@ -196,12 +225,16 @@ def translate_chapters(
                 targets[index] = segment.text
                 continue
             if segment.template is not None and not segment.template.is_valid(translation):
-                _add_issue(
-                    stats,
-                    on_issue,
-                    Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
-                )
-                translation = strip_tokens(translation)
+                retried = retry_inline(segment, context)
+                if retried is None:
+                    _add_issue(
+                        stats,
+                        on_issue,
+                        Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
+                    )
+                    translation = strip_tokens(translation)
+                else:
+                    translation = retried
             else:
                 translation = normalize_tokens(translation)
             problem = translation_problem(segment.text, translation, keep=keep)

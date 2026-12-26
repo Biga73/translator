@@ -70,6 +70,12 @@ def single_user_prompt(text: str, target_lang: str, context: str = "") -> str:
     parts = [f"Translate the following text into {lang_name(target_lang)}."]
     if context:
         parts.append(context)
+    if "⟦" in text:
+        # Fallback идёт по одному блоку и без этой строки: модель держит маркеры,
+        # только если ей напомнить в самом запросе.
+        parts.append(
+            "Keep every inline marker such as ⟦1⟧ and ⟦/1⟧ exactly as written, in order."
+        )
     parts.append("Output only the translation.")
     parts.append("")
     parts.append(text)
