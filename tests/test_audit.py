@@ -124,6 +124,33 @@ def test_number_in_hyphenated_term_is_not_required(tmp_path):
     assert "числа" not in kinds(report)
 
 
+def test_number_inside_unit_term_is_not_required(tmp_path):
+    # «.50-cal» → «крупнокалиберный», «7.62-mm» → «семимиллиметровый»: цифра
+    # переходит в составное слово.
+    report = audit(
+        tmp_path,
+        [
+            "He raised the .50-cal and fired past the ridge.",
+            "The 7.62-mm round tore through the door.",
+        ],
+        [
+            "Он поднял крупнокалиберный пулемёт и ударил через гребень.",
+            "Патрон разорвал дверь насквозь.",
+        ],
+    )
+    assert "числа" not in kinds(report)
+    assert report.errors == []
+
+
+def test_hyphen_between_digits_is_not_a_term(tmp_path):
+    report = audit(
+        tmp_path,
+        ["The score ended 3-5 in the final round."],
+        ["В финале счёт оказался не в их пользу."],
+    )
+    assert "числа" in kinds(report)
+
+
 def test_slash_date_pair_is_not_a_lost_number(tmp_path):
     report = audit(
         tmp_path,
@@ -140,6 +167,25 @@ def test_number_written_as_word_counts_as_translated(tmp_path):
         ["Полдюжины его книг достигли первой строчки в списке."],
     )
     assert "числа" not in kinds(report)
+
+
+def test_apostrophe_year_expanded_to_full_year_is_not_a_loss(tmp_path):
+    report = audit(
+        tmp_path,
+        ["His old man had a scar from a raid near Da Nang in ’68."],
+        ["У его отца был шрам от рейда под Данангом в 1968 году."],
+    )
+    assert "числа" not in kinds(report)
+    assert report.errors == []
+
+
+def test_apostrophe_year_only_expands_a_year_written_in_full(tmp_path):
+    # Год пропал совсем — остаётся ошибкой.
+    lost = audit(tmp_path, ["He came back in ’68, that winter."], ["Он вернулся той зимой."])
+    assert "числа" in kinds(lost)
+    # Без апострофа перед цифрами это не сокращение года: «68» → «1968» — подмена.
+    replaced = audit(tmp_path, ["He counted 68 crates in the yard."], ["Во дворе 1968 ящиков."])
+    assert "числа" in kinds(replaced)
 
 
 def test_structure_mismatch_is_an_error(tmp_path):

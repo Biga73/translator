@@ -437,6 +437,15 @@ def _number_tokens(text: str) -> list[str]:
             continue
         if end + 1 < len(text) and text[end] == "/" and text[end + 1].isdigit():
             continue
+        # «.50-cal» → «крупнокалиберный пулемёт», «7.62-mm» → «семимиллиметровка»:
+        # цифра внутри составного термина переходит в слово.
+        if (
+            end + 1 < len(text)
+            and text[end] == "-"
+            and text[end + 1].isascii()
+            and text[end + 1].isalpha()
+        ):
+            continue
         tokens.append(_canonical_number(match.group("number")))
     return tokens
 
@@ -510,6 +519,24 @@ def _time_without_minutes(token: str, target: str, target_numbers: Counter) -> b
     )
 
 
+def _elided_century_year(number: str, source: str, target_numbers: Counter) -> bool:
+    """«in ’68» → «в 1968 году»: сокращённый апострофом год остаётся тем же годом.
+
+    Сокращение узнаётся по апострофу перед двумя цифрами: «the 68th regiment» →
+    «1968» таким не считается и остаётся ошибкой.
+    """
+    if len(number) != 2 or not number.isdigit():
+        return False
+    if not re.search(rf"[’']{number}(?![0-9])", source):
+        return False
+    return any(
+        len(token) == 4
+        and token.endswith(number)
+        and token[:2] in {"18", "19", "20"}
+        for token in target_numbers
+    )
+
+
 def _missing_numbers(source: str, target: str) -> list[str]:
     source_numbers = Counter(_number_tokens(source))
     target_numbers = Counter(_number_tokens(target))
@@ -522,6 +549,8 @@ def _missing_numbers(source: str, target: str) -> list[str]:
             if _time_without_minutes(number, target, target_numbers):
                 continue
         elif _number_in_words(number, target):
+            continue
+        elif _elided_century_year(number, source, target_numbers):
             continue
         missing.extend([number] * deficit)
     return missing
