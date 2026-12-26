@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from bs4.element import PreformattedString
 from ebooklib import ITEM_DOCUMENT, epub
 
+from .archive import check_zip_archive
 from .inline import InlineMismatch, Template, build_template, rebuild, strip_tokens
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -150,6 +151,7 @@ class EpubDocument:
         self.path = Path(path)
         if not self.path.exists():
             raise FileNotFoundError(f"Файл не найден: {self.path}")
+        check_zip_archive(self.path, "EPUB")
         self.book = epub.read_epub(str(self.path))
         self.chapters: list[Chapter] = []
         for item in self._reading_order():

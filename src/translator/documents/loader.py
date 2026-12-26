@@ -3,8 +3,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
-from lxml import etree
-
+from .archive import check_zip_archive, parse_xml
 from .docx import CORE_XML, DocxDocument, inline_signature as docx_inline_signature, paragraph_text
 from .epub import EpubDocument
 
@@ -21,18 +20,20 @@ def _first_text(root, name: str) -> str:
 
 
 def _epub_metadata(path: Path) -> tuple[str, str]:
+    check_zip_archive(path, "EPUB")
     with zipfile.ZipFile(path) as archive:
-        container = etree.fromstring(archive.read("META-INF/container.xml"))
+        container = parse_xml(archive.read("META-INF/container.xml"))
         rootfiles = container.xpath("//*[local-name()='rootfile']/@full-path")
         if not rootfiles:
             raise ValueError("В EPUB нет OPF-манифеста")
-        opf = etree.fromstring(archive.read(rootfiles[0]))
+        opf = parse_xml(archive.read(rootfiles[0]))
     return _first_text(opf, "title"), _first_text(opf, "creator")
 
 
 def _docx_metadata(path: Path) -> tuple[str, str]:
+    check_zip_archive(path, "DOCX")
     with zipfile.ZipFile(path) as archive:
-        root = etree.fromstring(archive.read(CORE_XML))
+        root = parse_xml(archive.read(CORE_XML))
     return _first_text(root, "title"), _first_text(root, "creator")
 
 

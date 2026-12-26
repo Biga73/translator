@@ -9,6 +9,7 @@ from pathlib import Path
 
 from lxml import etree
 
+from .archive import check_zip_archive, parse_xml
 from .inline import (
     InlineMismatch,
     Template,
@@ -268,9 +269,8 @@ class DocxDocument:
         if not self.path.exists():
             raise FileNotFoundError(f"Файл не найден: {self.path}")
         self._entries = self._read_entries()
-        parser = etree.XMLParser(remove_blank_text=False, resolve_entities=False)
         try:
-            self._root = etree.fromstring(self._entries[DOCUMENT_XML], parser)
+            self._root = parse_xml(self._entries[DOCUMENT_XML])
         except KeyError as exc:
             raise ValueError(f"{self.path.name}: это не DOCX (нет {DOCUMENT_XML})") from exc
         except etree.XMLSyntaxError as exc:
@@ -279,18 +279,16 @@ class DocxDocument:
         self.chapters = self._build_chapters()
 
     def _read_entries(self) -> dict[str, bytes]:
-        try:
-            with zipfile.ZipFile(self.path) as archive:
-                return {name: archive.read(name) for name in archive.namelist()}
-        except zipfile.BadZipFile as exc:
-            raise ValueError(f"{self.path.name}: это не DOCX (не zip-архив)") from exc
+        check_zip_archive(self.path, "DOCX")
+        with zipfile.ZipFile(self.path) as archive:
+            return {name: archive.read(name) for name in archive.namelist()}
 
     def _read_style_names(self) -> dict[str, str]:
         raw = self._entries.get(STYLES_XML)
         if not raw:
             return {}
         try:
-            root = etree.fromstring(raw)
+            root = parse_xml(raw)
         except etree.XMLSyntaxError:
             return {}
         names: dict[str, str] = {}
@@ -421,7 +419,7 @@ class DocxDocument:
         if not raw:
             return ""
         try:
-            root = etree.fromstring(raw)
+            root = parse_xml(raw)
         except etree.XMLSyntaxError:
             return ""
         if name == "title":
@@ -466,7 +464,7 @@ def verify_docx(path: str | Path, entries: dict[str, bytes], root) -> None:
         lost = set(entries) - set(archive.namelist())
         if lost:
             raise ValueError(f"DOCX: нет части {', '.join(sorted(lost))}")
-        body = etree.fromstring(archive.read(DOCUMENT_XML))
+        body = parse_xml(archive.read(DOCUMENT_XML))
     kept = len(body.findall(f".//{qn('w:p')}"))
     expected = len(root.findall(f".//{qn('w:p')}"))
     if kept != expected:
