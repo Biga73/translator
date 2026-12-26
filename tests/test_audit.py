@@ -286,6 +286,27 @@ def test_advice_to_follow_rules_is_not_a_prompt_leak(tmp_path):
     assert "промпт" not in kinds(report)
 
 
+def test_strict_rule_in_prose_is_not_a_prompt_leak(tmp_path):
+    # «Приказ соблюдать строго» — обычная проза; раньше глагол с наречием сам
+    # по себе считался утечкой промпта.
+    report = audit(
+        tmp_path,
+        ["The order was to observe the strict silence."],
+        ["Приказ было соблюдать строго."],
+    )
+    assert "промпт" not in kinds(report)
+
+
+def test_parenthesized_strict_rule_is_a_prompt_leak(tmp_path):
+    # В скобках после служебной фразы — тот же переведённый заголовок надставки.
+    report = audit(
+        tmp_path,
+        ["Only echoes returned."],
+        ["Приказ (соблюдать строго): Термины:"],
+    )
+    assert "промпт" in kinds(report)
+
+
 def test_decimal_comma_and_magnitude_suffix_are_the_same_number(tmp_path):
     report = audit(
         tmp_path,
@@ -431,6 +452,23 @@ def test_lost_emphasis_next_to_a_dropped_span_is_still_reported(tmp_path):
     assert inline_severity(report) == "warning"
     detail = next(f.detail for f in report.findings if f.kind == "inline-разметка")
     assert "span" not in detail
+
+
+def test_echo_with_lost_image_is_reported(tmp_path):
+    # Эхо-ответ раньше выходил по return раньше сверки inline: «не переведено»
+    # было, потеря картинки — нет.
+    source = '<p>Figure <img src="i.png" alt="pic"/> follows below here.</p>'
+    report = audit_raw(tmp_path, source, "<p>Figure follows below here.</p>")
+    assert inline_severity(report) == "error"
+    assert "не переведено" in kinds(report)
+
+
+def test_verbatim_block_with_lost_link_is_reported(tmp_path):
+    # Дословный адрес разрешено оставлять как есть, но не терять ссылку:
+    # раньше причина «дословно» возвращала бланк-мимо сверки inline.
+    source = '<p><a href="https://example.org/book">https://example.org/book</a></p>'
+    report = audit_raw(tmp_path, source, "<p>https://example.org/book</p>")
+    assert inline_severity(report) == "error"
 
 
 def test_untranslated_text_around_a_nested_block_is_reported(tmp_path):

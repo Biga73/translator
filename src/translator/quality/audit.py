@@ -48,9 +48,11 @@ PROMPT_LEAK_RE = re.compile(
     r"|book\s+memory"
     r"|must\s+be\s+followed"
     # Модель иногда переводит сам служебный заголовок: «ПАМЯТЬ О КНИГЕ
-    # (следует соблюдать точно)».
+    # (следует соблюдать точно)». Голое «соблюдать строго» — обычная проза
+    # («приказ соблюдать строго»): утечкой считается фраза в скобках, а не
+    # глагол в обычном предложении.
     r"|следует\s+соблюдать\s+точно"
-    r"|соблюдать\s+(?:точно|строго)",
+    r"|соблюдать\s+(?:точно|строго)\s*\)",
     re.IGNORECASE,
 )
 # Разряды и десятичный разделитель: «1:24,000», «1:24 000», «2,5» и «2.5» —
@@ -420,6 +422,19 @@ def _check_block(
             )
         )
 
+    # Структура проверяется раньше текстовых исходов: дословный эхо-ответ,
+    # пустой перевод и «не осталось букв» раньше выходили по return мимо
+    # сверки inline, и потерянная картинка или ссылка в таком блоке не
+    # замечалась ни одним правилом.
+    source_inline = inline_signature(source_element)
+    target_inline = inline_signature(output_element)
+    if source_inline != target_inline:
+        add(
+            "inline-разметка",
+            f"inline-теги не совпадают: {source_inline} → {target_inline}",
+            "error" if _lost_content(source_inline, target_inline) else "warning",
+        )
+
     if not visible(target, literal_markers(source, ())):
         # «Перевод» из одних маркеров (`⟦1⟧⟦/1⟧` вместо `<em>…</em>`) — пустой блок:
         # как строка он непустой, и без этой правки узел исчезал из главы молча.
@@ -506,15 +521,6 @@ def _check_block(
             f"похоже на английский текст (латиница {latin_ratio:.0%}, "
             f"служебных слов {english_words})",
             "warning",
-        )
-
-    source_inline = inline_signature(source_element)
-    target_inline = inline_signature(output_element)
-    if source_inline != target_inline:
-        add(
-            "inline-разметка",
-            f"inline-теги не совпадают: {source_inline} → {target_inline}",
-            "error" if _lost_content(source_inline, target_inline) else "warning",
         )
 
 
