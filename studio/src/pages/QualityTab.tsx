@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { api, AuditReport, BookDetail, Bootstrap, errText, Finding, Job, LlamaState, ModelInfo, modelRunnable } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconAlertCircle, IconCheck, IconCheckCircle, IconRefresh, IconSearch, IconShield, IconWand } from '../icons'
@@ -103,22 +103,26 @@ export default function QualityTab({
   const [issueBusy, setIssueBusy] = useState(false)
   const [issueMsg, setIssueMsg] = useState('')
 
-  async function reportQuality(keys: string[]) {
-    setIssueBusy(true)
-    setIssueMsg(t('issuePreparing'))
-    try {
-      const res = await api.qualityIssue(detail.book.id, keys)
-      setIssueMsg(
-        res.opened
-          ? t('issueOpened', { n: res.count })
-          : t('issueLink', { url: res.url }),
-      )
-    } catch (error) {
-      setIssueMsg(errText(error))
-    } finally {
-      setIssueBusy(false)
-    }
-  }
+  const reportQuality = useCallback(
+    async (keys: string[]) => {
+      setIssueBusy(true)
+      setIssueMsg(t('issuePreparing'))
+      try {
+        const res = await api.qualityIssue(detail.book.id, keys)
+        setIssueMsg(
+          res.opened
+            ? t('issueOpened', { n: res.count })
+            : t('issueLink', { url: res.url }),
+        )
+      } catch (error) {
+        setIssueMsg(errText(error))
+      } finally {
+        setIssueBusy(false)
+      }
+    },
+    [detail.book.id, t],
+  )
+  const reportOne = useCallback((key: string) => reportQuality([key]), [reportQuality])
 
   const running = !!job && ['queued', 'running', 'stopping'].includes(job.status)
   const fixRunning = running && job?.kind === 'fix'
@@ -130,10 +134,23 @@ export default function QualityTab({
   )
   const residual = useMemo(() => new Set(lastFix?.keys ?? []), [lastFix])
 
+  // Версия набора замечаний для сброса выбора: одни и те же счётчики при других
+  // координатах (новый аудит после правки) не должны сохранять старый выбор,
+  // а обновление детали страницы каждые 15 с не должно его снимать.
+  const findingsVersion = useMemo(
+    () =>
+      report
+        ? report.findings
+            .map((finding) => `${finding.chapter}:${finding.block}:${finding.kind}:${finding.severity}`)
+            .join('|')
+        : '',
+    [report],
+  )
+
   useEffect(() => {
     setSelected(new Set())
     setIssueMsg('')
-  }, [report?.checked_blocks, report?.errors, report?.warnings, detail.book.id, lastFix?.time])
+  }, [detail.book.id, findingsVersion, lastFix?.time])
 
   useEffect(() => {
     setFixModel((current) => current || detail.book.run?.model || '')
@@ -145,7 +162,10 @@ export default function QualityTab({
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return groups.filter((group) => {
-      if (severity !== 'all' && group.severity !== severity) return false
+      // смешанная группа (ошибка и предупреждение на одном блоке) видна
+      // в обоих фильтрах: скрывать её из предупреждений — терять замечания
+      if (severity !== 'all' && !group.findings.some((finding) => finding.severity === severity))
+        return false
       if (kind !== 'all' && !group.kinds.includes(kind)) return false
       if (!needle) return true
       return group.findings.some((finding) =>
@@ -154,14 +174,14 @@ export default function QualityTab({
     })
   }, [groups, severity, kind, query])
 
-  const toggle = (key: string) => {
+  const toggle = useCallback((key: string) => {
     setSelected((current) => {
       const next = new Set(current)
       if (next.has(key)) next.delete(key)
       else next.add(key)
       return next
     })
-  }
+  }, [])
 
   const allFilteredSelected = filtered.length > 0 && filtered.every((group) => selected.has(group.key))
   const toggleAll = () => {
@@ -391,11 +411,11 @@ export default function QualityTab({
                     key={group.key}
                     group={group}
                     checked={selected.has(group.key)}
-                    onToggle={() => toggle(group.key)}
+                    onToggle={toggle}
                     fixedBefore={residual.has(group.key)}
                     unchanged={unchanged.has(group.key)}
                     busy={issueBusy}
-                    onReport={(key) => reportQuality([key])}
+                    onReport={reportOne}
                   />
                 ))}
               </div>
@@ -511,7 +531,8 @@ export default function QualityTab({
   )
 }
 
-function FindingRow({
+// memo: клик по чекбоксу перерисовывает две строки, а не все полторы тысячи
+const FindingRow = memo(function FindingRow({
   group,
   checked,
   onToggle,
@@ -522,7 +543,7 @@ function FindingRow({
 }: {
   group: Group
   checked: boolean
-  onToggle: () => void
+  onToggle: (key: string) => void
   fixedBefore?: boolean
   unchanged?: boolean
   busy: boolean
@@ -540,7 +561,7 @@ function FindingRow({
       )}
     >
       <span className="mt-0.5">
-        <input type="checkbox" checked={checked} onChange={onToggle} className="peer sr-only" />
+        <input type="checkbox" checked={checked} onChange={() => onToggle(group.key)} className="peer sr-only" />
         <span
           className={cx(
             'flex h-4 w-4 items-center justify-center rounded border transition',
@@ -627,7 +648,7 @@ function FindingRow({
       </button>
     </div>
   )
-}
+})
 
 function Compare({ label, a, b }: { label: string; a: number; b: number }) {
   const tone = a === b ? 'text-slate-400' : 'text-amber-300'
