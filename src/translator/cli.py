@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import zipfile
 from dataclasses import asdict
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -397,29 +398,29 @@ def _serving_of(cfg: Config, model: str, *, num_ctx=None, parallel=None) -> dict
         return {}
 
 
-def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
-    print()
-    print(f"Глав: {stats.chapters}, сегментов: {stats.segments}")
+def _report(stats: Stats, output: Path | None, dry_run: bool, progress=print) -> None:
+    progress()
+    progress(f"Глав: {stats.chapters}, сегментов: {stats.segments}")
     if dry_run:
-        print(f"Из памяти: {stats.cached}, к переводу: {stats.pending}")
+        progress(f"Из памяти: {stats.cached}, к переводу: {stats.pending}")
         return
-    print(
+    progress(
         f"Из памяти: {stats.cached} | переведено: {stats.translated} | "
         f"fallback: {stats.fallbacks} | ошибок: {stats.failed}"
     )
     if stats.verbatim:
-        print(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
+        progress(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
     if stats.inline_restored:
-        print(
+        progress(
             f"Маркеры inline: восстановлены по шаблону без запроса — {stats.inline_restored}"
         )
     if stats.tm_degraded:
-        print(
+        progress(
             f"Из памяти без разметки: {stats.tm_degraded} "
             "(модель не вернула теги; блок помечен в памяти переводов)"
         )
     if stats.inline_retried:
-        print(
+        progress(
             f"Маркеры inline: повторено {stats.inline_retried}, "
             f"вернулось с повтора {stats.inline_kept}"
         )
@@ -429,18 +430,18 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
             if stats.llm_seconds > stats.seconds * 1.2
             else ""
         )
-        print(
+        progress(
             f"Перевод: {stats.seconds:.1f} c{overlap}, {stats.eval_tokens} токенов, "
             f"{stats.tokens_per_second:.1f} tok/s"
         )
     if output:
-        print(f"Файл: {output}")
+        progress(f"Файл: {output}")
     if stats.issues:
-        print(f"QA: {len(stats.issues)} замечаний")
+        progress(f"QA: {len(stats.issues)} замечаний")
         for issue in stats.issues[:10]:
-            print(f"  {issue.format()}")
+            progress(f"  {issue.format()}")
         if len(stats.issues) > 10:
-            print(f"  ... ещё {len(stats.issues) - 10}")
+            progress(f"  ... ещё {len(stats.issues) - 10}")
 
 
 def _auto_fix_after_translate(
@@ -1094,12 +1095,44 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_fix(args: argparse.Namespace) -> int:
-    cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
-    source = Path(args.source)
+def _stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def run_fix(
+    source: Path,
+    output: Path | None,
+    report_path: Path | None,
+    cfg: Config,
+    *,
+    model: str | None = None,
+    think: bool | None = None,
+    dry_run: bool = False,
+    trust_addressing: bool = False,
+    memory: Path | None = None,
+    glossary: str | None = None,
+    severity: str = "error",
+    kinds: str | None = None,
+    chapters: int | None = None,
+    max_examples: int = 3,
+    db: Path | None = None,
+    audit_json: Path | None = None,
+    num_ctx: int | None = None,
+    parallel: int | None = None,
+    client: LlamaClient | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    progress=print,
+    error=_stderr,
+) -> int:
+    """Правка по отчёту аудита — один слой на CLI и студию.
+
+    Студия передаёт готовый `client`: её сервер уже поднят под ту же модель,
+    и остановка ради дочернего `translator fix` стоила бы холодного старта
+    на каждый auto-fix. CLI создаёт клиента сам (client=None).
+    """
     document = load_document(source)
     if not document.chapters:
-        print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
+        error("Ошибка: в книге не найдено текстовых глав")
         return 1
 
     # Журнал берётся по ключу книги; старое имя без формата и языка подходит только
@@ -1108,101 +1141,88 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     run = read_run_log(source, cfg.target_lang)
     cfg.source_lang = run.get("source_lang") or cfg.source_lang
     cfg.target_lang = run.get("target_lang") or cfg.target_lang
-    if args.model:
-        cfg.model = args.model
+    if model:
+        cfg.model = model
     elif run.get("model") and run["model"] in cfg.models:
         # Журналы прежних прогонов хранят теги Ollama («translategemma:27b») — это данные
         # из прошлого движка, профиля llama.cpp в реестре под таким именем нет.
         cfg.model = run["model"]
 
-    think: bool | None = None
-    if args.think:
-        think = True
-    elif args.no_think:
-        think = False
-    elif "think" in run:
+    if think is None and "think" in run:
         think = run["think"]
 
-    output = Path(args.output) if args.output else Path(
-        run.get("output") or output_path(source, cfg.target_lang)
-    )
+    output = output or Path(run.get("output") or output_path(source, cfg.target_lang))
     if not output.exists():
-        print(f"Ошибка: нет переведённого файла: {output}", file=sys.stderr)
+        error(f"Ошибка: нет переведённого файла: {output}")
         return 1
     if same_file(output, source):
-        print("Ошибка: файл перевода совпадает с исходником", file=sys.stderr)
+        error("Ошибка: файл перевода совпадает с исходником")
         return 1
     base = load_document(output)
     if len(base.chapters) != len(document.chapters):
-        print(
+        error(
             f"Ошибка: число глав в переводе не совпадает: "
-            f"{len(document.chapters)} → {len(base.chapters)}",
-            file=sys.stderr,
+            f"{len(document.chapters)} → {len(base.chapters)}"
         )
         return 1
     for index, (source_chapter, base_chapter) in enumerate(zip(document.chapters, base.chapters)):
         if len(source_chapter.elements) != len(base_chapter.elements):
-            print(
+            error(
                 f"Ошибка: гл. {index + 1}: блоков {len(source_chapter.elements)} → "
-                f"{len(base_chapter.elements)}",
-                file=sys.stderr,
+                f"{len(base_chapter.elements)}"
             )
             return 1
 
     memory_path = (
-        Path(args.memory)
-        if args.memory
-        else Path(run["memory"])
-        if run.get("memory")
-        else memory_file(document.path, cfg.target_lang)
+        memory
+        if memory
+        else Path(run["memory"]) if run.get("memory") else memory_file(document.path, cfg.target_lang)
     )
     memory = None
     if memory_path.exists():
         memory = load_book_memory(
             memory_path,
             document.path,
-            progress=print,
+            progress=progress,
             source_lang=cfg.source_lang,
             target_lang=cfg.target_lang,
         )
         if memory:
-            print(
+            progress(
                 f"Память книги: {memory_path} "
                 f"(персонажей: {len(memory.characters)}, терминов: {len(memory.terms)})"
             )
-    elif args.memory:
-        print(f"Ошибка: файл памяти не найден: {memory_path}", file=sys.stderr)
+    elif memory:
+        error(f"Ошибка: файл памяти не найден: {memory_path}")
         return 1
 
-    if args.glossary is not None:
-        glossary_path = args.glossary
+    if glossary is not None:
+        glossary_resolved = glossary
     else:
         # Прогон без глоссария пишет null; это не повод игнорировать файл,
         # который появился после перевода.
-        glossary_path = run.get("glossary") or _resolve_glossary_path(
+        glossary_resolved = run.get("glossary") or _resolve_glossary_path(
             None, cfg.source_lang, cfg.target_lang
         )
-    glossary = load_glossary(glossary_path)
+    glossary = load_glossary(glossary_resolved)
     if glossary:
-        print(
-            f"Глоссарий: {glossary_path} "
+        progress(
+            f"Глоссарий: {glossary_resolved} "
             f"(терминов: {len(glossary.terms)}, имён: {len(glossary.keep)})"
         )
 
-    if args.report:
-        report = load_report(args.report)
+    if report_path:
+        report = load_report(report_path)
         findings = report.findings
-        report_path = Path(args.report)
-        print(f"Замечания: {report_path}")
+        progress(f"Замечания: {report_path}")
         # Отчёт живёт в файле, книга — в другом файле: без суммы блоков не понять,
         # та ли это редакция. Правка по устаревшему JSON переписала бы чужой абзац.
-        if not args.trust_addressing:
+        if not trust_addressing:
             reason = report_mismatch(report, file_sha256(source), file_sha256(output))
             if reason:
-                print(
+                error(
                     f"Ошибка: отчёт {report_path} снят с другой версии книги: {reason}. "
-                    "Сделайте аудит заново или передайте --trust-addressing.",
-                    file=sys.stderr,
+                    "Сделайте аудит заново или передайте --trust-addressing."
                 )
                 return 1
     else:
@@ -1210,49 +1230,47 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             source,
             output,
             memory=memory,
-            chapter_limit=args.chapters,
+            chapter_limit=chapters,
             keep=tuple(glossary.keep) if glossary else (),
             terms=glossary.terms if glossary else None,
         )
         findings = [asdict(finding) for finding in audit.findings]
-        report_path = (
-            Path(args.audit_json) if args.audit_json else audit_report_path(source, cfg.target_lang)
-        )
+        report_path = audit_json or audit_report_path(source, cfg.target_lang)
         write_json(report_path, audit.to_dict())
-        print(format_audit_report(audit, args.max_examples))
-        print(f"Отчёт: {report_path}")
+        progress(format_audit_report(audit, max_examples))
+        progress(f"Отчёт: {report_path}")
 
-    selected = select_findings(findings, severity=args.severity, kinds=args.kinds)
-    if args.chapters:
+    selected = select_findings(findings, severity=severity, kinds=kinds)
+    if chapters:
         selected = [
             finding
             for finding in selected
-            if 0 <= int(finding.get("chapter", -1)) < args.chapters
+            if 0 <= int(finding.get("chapter", -1)) < chapters
         ]
     targets, skipped = collect_sources(
-        document.chapters, selected, require_snippet=not args.trust_addressing
+        document.chapters, selected, require_snippet=not trust_addressing
     )
-    print()
-    print(f"К исправлению: {len(targets)} блоков (замечаний: {len(selected)})")
-    for finding in selected[: args.max_examples]:
+    progress()
+    progress(f"К исправлению: {len(targets)} блоков (замечаний: {len(selected)})")
+    for finding in selected[:max_examples]:
         chapter = int(finding.get("chapter", -1))
         block = int(finding.get("block", -1))
         location = f"гл. {chapter + 1}" + (f", абзац {block + 1}" if block >= 0 else "")
-        print(f"  {location}: {finding.get('kind')} — {finding.get('detail')}")
-    if len(selected) > args.max_examples:
-        print(f"  … ещё {len(selected) - args.max_examples}")
+        progress(f"  {location}: {finding.get('kind')} — {finding.get('detail')}")
+    if len(selected) > max_examples:
+        progress(f"  … ещё {len(selected) - max_examples}")
     if len(targets) < len(selected):
         reasons = "; ".join(f"{count} — {reason}" for reason, count in skipped.items())
-        print(
+        progress(
             f"  Внимание: {len(selected) - len(targets)} замечаний не привязались к блокам"
             + (f" ({reasons})" if reasons else "")
             + "; правка их не тронет"
         )
     if not targets:
-        print("Исправлять нечего.")
+        progress("Исправлять нечего.")
         return 0
-    if args.dry_run:
-        print("dry-run: память переводов не менялась")
+    if dry_run:
+        progress("dry-run: память переводов не менялась")
         return 0
 
     def block_text(chapter: int, block: int) -> str:
@@ -1267,11 +1285,11 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         for target in targets
     }
 
-    tm_path = resolve_path(args.db or run.get("tm") or cfg.tm_path)
+    tm_path = resolve_path(db) if db else resolve_path(run.get("tm") or cfg.tm_path)
     tm = TranslationMemory(tm_path, model=cfg.model)
-    print(f"Память переводов: {tm_path} (записей: {tm.count()})")
+    progress(f"Память переводов: {tm_path} (записей: {tm.count()})")
 
-    chapters_for_fix = document.chapters[: args.chapters] if args.chapters else document.chapters
+    chapters_for_fix = document.chapters[:chapters] if chapters else document.chapters
     missing = sum(
         1
         for chapter in chapters_for_fix
@@ -1279,34 +1297,36 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         if not tm.get(text, cfg.source_lang, cfg.target_lang)
     )
     if missing:
-        print(f"Вне памяти переводов: {missing} сегментов — они будут переведены заново")
+        progress(f"Вне памяти переводов: {missing} сегментов — они будут переведены заново")
 
-    try:
-        # Модель правка берёт из журнала прогона — слоты и ctx обязаны прийти из
-        # профиля именно этой модели, а не из глобальных значений конфига.
-        client = _llm_client(
-            cfg,
-            cfg.model,
-            num_ctx=args.num_ctx,
-            parallel=args.parallel,
-            think=think,
-        )
-    except LlamaError as exc:
-        print(f"Ошибка: {exc}", file=sys.stderr)
-        tm.close()
-        return 1
+    if client is None:
+        try:
+            # CLI поднимает сервер сам. Модель правка берёт из журнала прогона —
+            # слоты и ctx обязаны прийти из профиля именно этой модели, а не из
+            # глобальных значений конфига.
+            client = _llm_client(
+                cfg,
+                cfg.model,
+                num_ctx=num_ctx,
+                parallel=parallel,
+                think=think,
+            )
+        except LlamaError as exc:
+            error(f"Ошибка: {exc}")
+            tm.close()
+            return 1
 
     unique_texts = {target.text for target in targets}
     deleted = 0
     for text in unique_texts:
         deleted += tm.delete(text, cfg.source_lang, cfg.target_lang)
     tm.commit()
-    print(
+    progress(
         f"Инвалидировано записей: {deleted} "
         f"(блоков: {len(targets)}, уникальных текстов: {len(unique_texts)})"
     )
 
-    issue_log = IssueLog(fix_issues_log_path(source, cfg.target_lang), document.chapters)
+    issue_log = IssueLog(fix_issues_log_path(source, cfg.target_lang), document.chapters, progress=progress)
     started = now_iso()
     stats, chapter_targets = translate_chapters(
         document.chapters,
@@ -1315,8 +1335,10 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         tm=tm,
         glossary=glossary,
         memory=memory,
-        limit_chapters=args.chapters,
+        limit_chapters=chapters,
+        progress=progress,
         on_issue=issue_log,
+        should_stop=should_stop,
     )
     # Меняем только блоки из выбранных замечаний: остальные узлы готовой книги
     # могли быть поправлены вручную, и перезапись из TM их бы потеряла.
@@ -1351,9 +1373,9 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             )
     tm.commit()
     base.save(output)
-    _report(stats, output, dry_run=False)
+    _report(stats, output, dry_run=False, progress=progress)
     if rejected:
-        print(
+        progress(
             f"Отклонено кандидатов: {len(rejected)} — блоки остались с прежним текстом"
         )
 
@@ -1363,7 +1385,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         if block_text(chapter, block) == text
     )
     if unchanged_blocks:
-        print(
+        progress(
             f"Модель вернула прежний текст в {len(unchanged_blocks)} "
             f"из {len(before_texts)} блоков"
         )
@@ -1376,8 +1398,8 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         "output": str(output),
         "target_lang": cfg.target_lang,
         "report": str(report_path),
-        "severity": args.severity,
-        "kinds": args.kinds,
+        "severity": severity,
+        "kinds": kinds,
         "findings": len(selected),
         "blocks": len(targets),
         "deleted": deleted,
@@ -1392,9 +1414,33 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         "rejected_blocks": sorted(rejected),
     }
     fixes_path = append_jsonl(fixes_log_path(source, cfg.target_lang), record)
-    print(f"Журнал правок: {fixes_path}")
+    progress(f"Журнал правок: {fixes_path}")
     tm.close()
     return 0
+
+
+def _cmd_fix(args: argparse.Namespace) -> int:
+    cfg = _apply_overrides(load_config(Path(args.config) if args.config else None), args)
+    return run_fix(
+        Path(args.source),
+        Path(args.output) if args.output else None,
+        Path(args.report) if args.report else None,
+        cfg,
+        model=args.model,
+        think=True if args.think else False if args.no_think else None,
+        dry_run=args.dry_run,
+        trust_addressing=args.trust_addressing,
+        memory=Path(args.memory) if args.memory else None,
+        glossary=args.glossary,
+        severity=args.severity,
+        kinds=args.kinds,
+        chapters=args.chapters,
+        max_examples=args.max_examples,
+        db=Path(args.db) if args.db else None,
+        audit_json=Path(args.audit_json) if args.audit_json else None,
+        num_ctx=args.num_ctx,
+        parallel=args.parallel,
+    )
 
 
 def _human_size(path: Path) -> str:

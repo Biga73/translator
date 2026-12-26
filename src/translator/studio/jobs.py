@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec, serving_record
+from ..cli import run_fix
 from ..documents.loader import load_document, output_suffix
 from ..glossary.loader import default_glossary_path, load_glossary, load_pair_glossary
 from ..llm.client import LlamaClient, connect
@@ -505,6 +506,8 @@ def _auto_fix_after_translate(
     entry: BookEntry,
     output: Path,
     audit: dict[str, Any],
+    cfg: Config,
+    client,
     model: str,
     think: bool | None,
     chapters: int | None,
@@ -513,7 +516,9 @@ def _auto_fix_after_translate(
 
     Предупреждения не трогаем: половина из них — легитимный текст. Ошибки
     чинятся по отчёту аудита, поэтому остальные блоки и ручные правки не
-    перезаписываются.
+    перезаписываются. Правка идёт в этом же процессе с клиентом перевода:
+    сервер под той же моделью уже тёплый, и остановка ради дочернего CLI
+    стоила бы холодного старта на каждую книгу с ошибками.
     """
     summary = audit.get("summary") or {}
     errors = int(summary.get("errors") or 0)
@@ -534,33 +539,29 @@ def _auto_fix_after_translate(
         job.emit("Автоисправление: структурные ошибки переводом не чинятся")
         return audit, None
 
-    args = [
-        "fix",
-        entry.path,
-        "--output",
-        str(output),
-        "--report",
-        str(audit["path"]),
-        "--model",
-        model,
-        "--severity",
-        "error",
-        "--max-examples",
-        "20",
-    ]
-    if chapters:
-        args += ["--chapters", str(chapters)]
-    if think is True:
-        args.append("--think")
-    elif think is False:
-        args.append("--no-think")
-
     before = {"errors": errors, "warnings": int(summary.get("warnings") or 0)}
     job.emit(f"Автоисправление: ошибок {errors} в {len(keys)} блоках")
     try:
-        _run_cli(job, args)
+        code = run_fix(
+            entry.path,
+            output,
+            Path(audit["path"]),
+            cfg,
+            model=model,
+            think=think,
+            severity="error",
+            chapters=chapters,
+            max_examples=20,
+            client=client,
+            should_stop=job.cancel.is_set,
+            progress=job.emit,
+            error=job.emit,
+        )
     except Exception as exc:  # noqa: BLE001 - перевод уже сохранён
         job.emit(f"Внимание: автоисправление не выполнено: {exc}")
+        return audit, None
+    if code != 0:
+        job.emit(f"Внимание: автоисправление не выполнено: правка вернула код {code}")
         return audit, None
     if job.cancel.is_set():
         job.emit("Автоисправление остановлено")
@@ -968,7 +969,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
             if auto_fix:
                 try:
                     audit, auto_fix_result = _auto_fix_after_translate(
-                        job, fresh, output, audit, model, think, chapters
+                        job, fresh, output, audit, cfg, client, model, think, chapters
                     )
                 except Exception as exc:  # noqa: BLE001 - перевод уже сохранён
                     job.emit(f"Внимание: автоисправление не выполнено: {exc}")

@@ -916,29 +916,36 @@ def test_studio_auto_fix_selected_errors_and_records_result(tmp_path, monkeypatc
         "path": str(report_path),
         "summary": {"errors": 2, "warnings": 1},
     }
-    calls: list[list[str]] = []
+    captured: dict = {}
+    fake_client = object()
 
-    def fake_run(_job, args):
-        calls.append(args)
+    def fake_run_fix(source, output, report, cfg, **kwargs):
+        captured.update(kwargs, source=source, output=output, report=report)
         return 0
 
     def fake_audit(_job, _entry, chapters=None):
         assert chapters == 3
         return {"path": str(report_path), "summary": {"errors": 0, "warnings": 1}}
 
-    monkeypatch.setattr(jobs, "_run_cli", fake_run)
+    monkeypatch.setattr(jobs, "run_fix", fake_run_fix)
     monkeypatch.setattr(jobs, "_audit", fake_audit)
     monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
     monkeypatch.setattr(jobs, "log_file", lambda path, lang, kind, owner=None: tmp_path / "fixes.jsonl")
 
     job = jobs.Job(id="j", kind="translate", book_id="b", book_title="t")
     _audit_result, info = jobs._auto_fix_after_translate(
-        job, entry, Path(entry.output), audit, "fake", False, 3
+        job, entry, Path(entry.output), audit, object(), fake_client, "fake", False, 3
     )
 
-    assert calls[0][:2] == ["fix", entry.path]
-    assert calls[0][calls[0].index("--severity") + 1] == "error"
-    assert calls[0][calls[0].index("--chapters") + 1] == "3"
+    assert captured["source"] == entry.path
+    assert captured["output"] == Path(entry.output)
+    assert captured["report"] == Path(report_path)
+    assert captured["model"] == "fake"
+    assert captured["severity"] == "error"
+    assert captured["chapters"] == 3
+    assert captured["max_examples"] == 20
+    assert captured["client"] is fake_client
+    assert captured["should_stop"] == job.cancel.is_set
     assert info == {
         "before": {"errors": 2, "warnings": 1},
         "after": {"errors": 0, "warnings": 1},

@@ -518,6 +518,66 @@ def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
     assert "--trust-addressing" not in calls[0]
 
 
+def test_auto_fix_reuses_the_warm_client_instead_of_a_child(tmp_path, monkeypatch):
+    """Auto-fix той же модели не останавливает тёплый сервер: правка идёт в этом
+    же процессе с клиентом перевода. Прежний путь гасил сервер ради дочернего
+    `translator fix`, и модель грузилась с диска заново на каждой книге."""
+    released: list[str] = []
+    monkeypatch.setattr(jobs, "release_server", lambda job, cfg: released.append("stop"))
+    monkeypatch.setattr(
+        jobs,
+        "_run_cli",
+        lambda job, args: pytest.fail("auto-fix не должен рождать дочерний CLI"),
+    )
+    monkeypatch.setattr(
+        jobs,
+        "_audit",
+        lambda *args, **kwargs: {"path": str(tmp_path / "audit.json"), "summary": {}},
+    )
+    monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
+
+    captured: dict = {}
+    fake_client = object()
+
+    def fake_run_fix(source, output, report, cfg, **kwargs):
+        captured.update(kwargs, source=source, output=output, report=report)
+        return 0
+
+    monkeypatch.setattr(jobs, "run_fix", fake_run_fix)
+    job = jobs.Job(id="af", kind="translate", book_id="book", book_title="Book")
+    audit_path = tmp_path / "audit.json"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {"chapter": 0, "block": 1, "kind": "числа", "severity": "error", "source": "One"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit = {"path": str(audit_path), "summary": {"errors": 2, "warnings": 1}}
+
+    _result, fix = jobs._auto_fix_after_translate(
+        job,
+        _entry("book", output=str(tmp_path / "book.ru.epub")),
+        tmp_path / "book.ru.epub",
+        audit,
+        _FakeConfig(),
+        fake_client,
+        "translategemma-27b",
+        None,
+        None,
+    )
+
+    assert released == [], "тёплый сервер обязан остаться работать"
+    assert captured["client"] is fake_client, "правка переиспользует клиента перевода"
+    assert captured["model"] == "translategemma-27b"
+    assert captured["severity"] == "error"
+    assert captured["should_stop"] == job.cancel.is_set, "мягкая остановка доезжает до правки"
+    assert fix is not None
+
+
 class _FakeStdout:
     def __init__(self, lines):
         self._lines = lines
