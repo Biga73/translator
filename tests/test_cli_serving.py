@@ -28,6 +28,9 @@ FAST = "many-slots"  # профиль просит больше слотов, ч
 BARE = "no-keys"     # профиль без ctx/parallel — наследует глобальные значения
 TUNED = "knobs"      # профиль с подкрученным сервингом: KV, attention, спекуляция
 
+GGUF_STUB = b"GGUF" + bytes(2048)  # файл проходит проверку заголовка в check/weights
+EXE_STUB = b"MZ" + bytes(2048)
+
 
 def make_config(tmp_path, **overrides) -> str:
     """Конфиг с существующими «GGUF» и профилями, заведомо отличающимися от глобалей."""
@@ -35,7 +38,7 @@ def make_config(tmp_path, **overrides) -> str:
     for name, ctx, parallel in ((BIG, 8192, 1), (FAST, 2048, 4), (BARE, None, None), (TUNED, 4096, 2)):
         gguf = tmp_path / "models" / f"{name}.gguf"
         gguf.parent.mkdir(parents=True, exist_ok=True)
-        gguf.write_bytes(b"gguf")
+        gguf.write_bytes(GGUF_STUB)
         profile = {"file": str(gguf)}
         if ctx:
             profile["ctx"] = ctx
@@ -43,7 +46,7 @@ def make_config(tmp_path, **overrides) -> str:
             profile["parallel"] = parallel
         models[name] = profile
     draft = tmp_path / "models" / "knobs-draft.gguf"
-    draft.write_bytes(b"gguf")
+    draft.write_bytes(GGUF_STUB)
     models[TUNED].update(
         {
             "draft": str(draft),
@@ -55,8 +58,11 @@ def make_config(tmp_path, **overrides) -> str:
             "extra_args": ["--no-mmap"],
         }
     )
+    exe = tmp_path / "bin" / "llama-server.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(EXE_STUB)
     data = {
-        "llama_bin": str(__file__),
+        "llama_bin": str(exe),
         "llama_port": 9099,
         "model": BIG,
         "glossary_model": BIG,
@@ -483,7 +489,7 @@ def test_check_fails_loudly_on_an_unsupported_profile_key(tmp_path, monkeypatch,
     # старыми аргументами, поэтому ошибка — до поднятия сервера.
     path = tmp_path / "config.yaml"
     gguf = tmp_path / "m.gguf"
-    gguf.write_bytes(b"gguf")
+    gguf.write_bytes(GGUF_STUB)
     path.write_text(
         f"model: m\nglossary_model: m\nmodels:\n  m:\n    file: {gguf.as_posix()}\n    top_k: 5\n",
         encoding="utf-8",

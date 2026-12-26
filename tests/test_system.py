@@ -69,10 +69,10 @@ def registry(tmp_path, *, present=("big",), llama=True, blind=False) -> str:
     for name in present:
         path = Path(models[name]["file"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"gguf")
+        path.write_bytes(b"GGUF" + bytes(2048))
     if llama:
         (tmp_path / "bin").mkdir(exist_ok=True)
-        (tmp_path / "bin" / "llama-server.exe").write_bytes(b"MZ")
+        (tmp_path / "bin" / "llama-server.exe").write_bytes(b"MZ" + bytes(2048))
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     return str(path)

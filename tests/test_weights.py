@@ -34,7 +34,8 @@ from translator.weights import (
     unpack_binary,
 )
 
-PAYLOAD = bytes(range(256)) * 4096  # ровно 1 МиБ
+PAYLOAD = b"GGUF" + bytes(range(256)) * 4095  # начинается с magic GGUF, ~1 МиБ
+EXE = b"MZ" + bytes(2048)  # начинается с MZ: сойдёт за Windows-бинарник
 
 
 class Stub:
@@ -230,6 +231,40 @@ def test_collect_names_narrow_the_list(tmp_path):
     cfg = make_config(tmp_path)
     assert [item.name for item in collect(cfg, names=["big"])] == ["big"]
     assert [item.name for item in collect(cfg, names=["llama-server"])] == ["llama-server"]
+
+
+def test_collect_rejects_an_unknown_explicit_name(tmp_path):
+    """Опечатка в имени не растворяется в пустом списке: ошибка называет доступные."""
+    with pytest.raises(WeightsError, match=r"Неизвестное имя: nope\. Доступны: big, llama-server"):
+        collect(make_config(tmp_path), names=["nope"])
+
+
+def test_collect_rejects_a_profile_without_a_source(tmp_path):
+    cfg = make_config(tmp_path, models={"big": {"file": str(tmp_path / "models" / "big.gguf"), "ctx": 4096}})
+    with pytest.raises(WeightsError, match=r"models\.big\.source"):
+        collect(cfg, names=["big"])
+
+
+def test_collect_rejects_a_profile_without_a_file(tmp_path):
+    cfg = make_config(tmp_path, models={"big": {"source": "repo/model-gguf", "ctx": 4096}})
+    with pytest.raises(WeightsError, match=r"models\.big\.file"):
+        collect(cfg, names=["big"])
+
+
+def test_collect_rejects_a_draft_without_a_draft_source(tmp_path):
+    cfg = make_config(
+        tmp_path,
+        models={
+            "big": {
+                "file": str(tmp_path / "models" / "big.gguf"),
+                "source": "repo/model-gguf",
+                "draft": str(tmp_path / "models" / "draft.gguf"),
+                "ctx": 4096,
+            }
+        },
+    )
+    with pytest.raises(WeightsError, match=r"models\.big\.draft_source"):
+        collect(cfg, names=["big"])
 
 
 def test_collect_dir_override_moves_the_download_folder(tmp_path):
@@ -751,9 +786,9 @@ def test_weights_list_needs_no_network(tmp_path, monkeypatch, capsys):
 
 def test_weights_skips_files_that_are_already_there(tmp_path, monkeypatch, capsys):
     (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "big.gguf").write_bytes(b"gguf")
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
     (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "llama-server.exe").write_bytes(b"MZ")
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
     monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
     monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
     asked: list[str] = []
@@ -791,7 +826,9 @@ def test_weights_downloads_a_missing_gguf_and_fixes_the_config(tmp_path, monkeyp
 
 def test_check_points_at_the_weights_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
-    config = cli_config(tmp_path, llama_bin=str(__file__))
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    config = cli_config(tmp_path)
     code = main(["--config", config, "check"])
     err = capsys.readouterr().err
     assert code == 1
@@ -801,7 +838,78 @@ def test_check_points_at_the_weights_command(tmp_path, monkeypatch, capsys):
 def test_check_stays_quiet_when_everything_is_there(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
     (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "big.gguf").write_bytes(b"gguf")
-    config = cli_config(tmp_path, llama_bin=str(__file__))
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    config = cli_config(tmp_path)
     assert main(["--config", config, "check"]) == 0
     assert "Добрать недостающее" not in capsys.readouterr().err
+
+
+def test_weights_redownloads_a_file_that_lost_its_magic(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
+    config = cli_config(tmp_path)
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(b"truncated junk, no magic")
+    asked: list[str] = []
+    monkeypatch.setattr(
+        weights, "download", lambda item, **kwargs: asked.append(item.name) or item.target
+    )
+    assert main(["--config", config, "weights", "big"]) == 0
+    assert asked == ["big"], "файл без GGUF-заголовка обязан перекачаться"
+    assert "готов" in capsys.readouterr().out
+
+
+def test_check_flags_a_gguf_that_lost_its_magic(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(b"junk")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    config = cli_config(tmp_path)
+    assert main(["--config", config, "check"]) == 1
+    err = capsys.readouterr().err
+    assert "заголовка GGUF" in err
+    assert "Добрать недостающее: translator weights big" in err
+
+
+def test_check_flags_a_binary_that_lost_its_magic(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(b"junk")
+    config = cli_config(tmp_path)
+    assert main(["--config", config, "check"]) == 1
+    assert "не похож на exe" in capsys.readouterr().err
+
+
+def test_check_flags_a_foreign_server_on_the_port(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    monkeypatch.setattr(
+        cli, "_live_server", lambda cfg: {"state": "ok", "alias": "other", "file": ""}
+    )
+    config = cli_config(tmp_path)
+    assert main(["--config", config, "check"]) == 1
+    err = capsys.readouterr().err
+    assert "чужой llama-server (other)" in err
+    assert "llama_port" in err
+
+
+def test_check_notes_a_server_holding_the_right_model(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    monkeypatch.setattr(
+        cli, "_live_server", lambda cfg: {"state": "ok", "alias": "big", "file": ""}
+    )
+    config = cli_config(tmp_path)
+    assert main(["--config", config, "check"]) == 0
+    assert "Порт занят сервером с нужной моделью" in capsys.readouterr().out

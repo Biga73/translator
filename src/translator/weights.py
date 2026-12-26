@@ -48,10 +48,31 @@ BIN_DIR = PROJECT_ROOT / "bin"
 CHUNK = 1024 * 1024
 USER_AGENT = "translator-weights/1.0"
 PROGRESS_EVERY = 5.0
+GGUF_MAGIC = b"GGUF"
+MIN_ARTIFACT_BYTES = 1024
 
 
 class WeightsError(RuntimeError):
-    """Файл не скачан или не сошёлся по размеру."""
+    """Файл не скачан, не сошёлся по размеру или не узнал своё имя."""
+
+
+def is_serveable(path: Path | None, kind: str) -> bool:
+    """Файл похож на своё назначение: заголовок GGUF/MZ и не огрызок.
+
+    Существования пути мало: пустышка или усечённая копия на месте файла
+    считалась готовой, и закачка никогда не чинила её. Заголовок читается
+    без разбора гигабайтов; настоящую целостность уже дал sha256 при закачке.
+    """
+    if not path or not path.is_file():
+        return False
+    try:
+        with open(path, "rb") as probe:
+            head = probe.read(4)
+    except OSError:
+        return False
+    if kind == "gguf":
+        return head == GGUF_MAGIC and path.stat().st_size >= MIN_ARTIFACT_BYTES
+    return head[:2] == b"MZ" and path.stat().st_size >= MIN_ARTIFACT_BYTES
 
 
 @dataclass
@@ -70,6 +91,11 @@ class WeightItem:
     @property
     def exists(self) -> bool:
         return bool(self.current and self.current.is_file())
+
+    @property
+    def usable(self) -> bool:
+        """Файл на месте и похож на своё назначение; пустышку надо перекачать."""
+        return is_serveable(self.current, self.kind)
 
     @property
     def label(self) -> str:
@@ -132,9 +158,31 @@ def collect(
     `models_dir` из конфига, `variant` — сборка llama.cpp вместо подобранной по
     nvidia-smi. Без имён и без `every` качаются профили `model` и `glossary_model`:
     запасные профили реестра на машине пользователя могут не поместиться.
+    Явно запрошенное имя обязано существовать и иметь источник закачки: опечатка,
+    молча выпавшая из списка, утаила бы настоящую цель.
     """
     target_dir = resolve_path(dir_override or cfg.models_dir)
     if names:
+        known = set(cfg.models or {}) | {"llama-server"}
+        unknown = sorted(set(names) - known)
+        if unknown:
+            raise WeightsError(
+                f"Неизвестное имя: {', '.join(unknown)}. Доступны: {', '.join(sorted(known))}"
+            )
+        for name in names:
+            profile = (cfg.models or {}).get(name)
+            if not isinstance(profile, dict):
+                continue
+            if not profile.get("file"):
+                raise WeightsError(f"models.{name}.file — не задан путь к GGUF")
+            if not profile.get("source"):
+                raise WeightsError(
+                    f"models.{name}.source — не задан репозиторий Hugging Face"
+                )
+            if profile.get("draft") and not profile.get("draft_source"):
+                raise WeightsError(
+                    f"models.{name}.draft_source — не задан репозиторий для черновика"
+                )
         wanted = set(names)
     elif every:
         wanted = set(cfg.models or {})

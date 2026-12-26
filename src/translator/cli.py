@@ -1510,7 +1510,12 @@ def _profile_report(cfg: Config, name: str, *, required: bool = True) -> tuple[s
         if required:
             problems.append(f"models.{name}.file — не задан путь к GGUF")
     elif gguf.is_file():
-        bits.append(f"{gguf.name} ({_human_size(gguf)})")
+        if weights.is_serveable(gguf, "gguf"):
+            bits.append(f"{gguf.name} ({_human_size(gguf)})")
+        else:
+            bits.append(f"{gguf.name} — не GGUF" + spare)
+            if required:
+                problems.append(f"models.{name}.file — файл без заголовка GGUF (обрыв закачки?): {gguf}")
     else:
         bits.append("GGUF не найден" + spare)
         if required:
@@ -1520,7 +1525,14 @@ def _profile_report(cfg: Config, name: str, *, required: bool = True) -> tuple[s
         if path is None:
             bits.append(f"{label}: нет")
         elif path.is_file():
-            bits.append(f"{label} {_human_size(path)}")
+            if key == "draft" and not weights.is_serveable(path, "gguf"):
+                bits.append(f"{label} — не GGUF" + spare)
+                if required:
+                    problems.append(
+                        f"models.{name}.{key} — файл без заголовка GGUF (обрыв закачки?): {path}"
+                    )
+            else:
+                bits.append(f"{label} {_human_size(path)}")
         else:
             bits.append(f"{label} не найден" + spare)
             if required:
@@ -1609,6 +1621,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     binary = resolve_path(cfg.llama_bin)
     if binary.is_file():
         print(f"llama-server: {binary} — есть ({_human_size(binary)})")
+        if not weights.is_serveable(binary, "binary"):
+            print("  файл не начинается с MZ — это не exe: обрыв закачки или чужой файл", file=sys.stderr)
+            problems.append(f"llama_bin — {binary} не похож на exe (нет MZ)")
     else:
         print(f"llama-server: {binary} — НЕ найден", file=sys.stderr)
         problems.append("llama_bin — не найден бинарник llama-server")
@@ -1669,10 +1684,21 @@ def _cmd_check(args: argparse.Namespace) -> int:
     _print_live_server(cfg, live)
     if live["state"] != "down" and cfg.model in cfg.models:
         gguf = _profile_value(_profile_dict(cfg, cfg.model), "file")
-        if not _holds_profile(live, cfg.model, gguf):
+        if _holds_profile(live, cfg.model, gguf):
             print(
-                f"Внимание: под модель '{cfg.model}' сервер придётся перезапустить "
-                f"(сейчас держит '{live['alias'] or 'другую'}')"
+                "Порт занят сервером с нужной моделью — студия пользуется им сама; "
+                "отдельный запуск перевода упадёт, пока он держит порт"
+            )
+        else:
+            who = live["alias"] or (Path(live["file"]).name if live["file"] else "модель не опознана")
+            print(
+                f"Внимание: на порту чужой llama-server ({who}) — отдельный запуск перевода "
+                f"не поднимет свой сервер, пока тот жив",
+                file=sys.stderr,
+            )
+            problems.append(
+                f"llama_port — чужой сервер держит не '{cfg.model}': остановите его "
+                f"(scripts\\llama-stop.cmd) или закройте студию"
             )
 
     if problems:
@@ -1713,7 +1739,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
 
 def _missing_weights(cfg: Config) -> list[str]:
-    """Имена для `translator weights`: недостающие файлы рабочих профилей и бинарник.
+    """Имена для `translator weights`: недостающие или битые файлы рабочих профилей и бинарник.
 
     Запасные профили реестра недостающими не считаем: ступени из README лежат в
     конфиге для любой карты, и качать их все — гигабайты впустую.
@@ -1722,19 +1748,19 @@ def _missing_weights(cfg: Config) -> list[str]:
     for name in used_models(cfg):
         if _profile_missing(cfg, name):
             names.append(name)
-    if not resolve_path(cfg.llama_bin).is_file():
+    if not weights.is_serveable(resolve_path(cfg.llama_bin), "binary"):
         names.append("llama-server")
     return names
 
 
 def _profile_missing(cfg: Config, name: str) -> bool:
-    """Хотя бы один файл профиля (GGUF или черновик) не лежит по пути из конфига."""
+    """Хотя бы один файл профиля отсутствует или не похож на GGUF (обрыв закачки)."""
     if name not in (cfg.models or {}):
         return False
     profile = _profile_dict(cfg, name)
     for key in ("file", "draft"):
         path = _profile_value(profile, key)
-        if path is not None and not path.is_file():
+        if path is not None and not weights.is_serveable(path, "gguf"):
             return True
     return False
 
@@ -1747,8 +1773,9 @@ def _weights_command(cfg: Config) -> str:
 def _cmd_weights(args: argparse.Namespace) -> int:
     """Скачать то, на что ссылается конфиг: GGUF профилей и бинарник llama-server.
 
-    Качается только недостающее: файлы, которые уже лежат по путям конфига, не
-    трогаем, поэтому машина с весами на другом диске проходит без запросов.
+    Качается только недостающее: файл по пути из конфига, похожий на своё назначение
+    (заголовок GGUF/MZ), не трогаем. Обрыв — место занято, а заголовка нет —
+    перекачивается, хотя формально файл «лежит».
     """
     config_path = Path(args.config) if args.config else DEFAULT_CONFIG
     cfg = load_config(config_path)
@@ -1775,8 +1802,13 @@ def _cmd_weights(args: argparse.Namespace) -> int:
     if args.list:
         print(f"Папка выгрузки: {folder}")
         for item in items:
+            if item.usable:
+                state = "на диске"
+            elif item.exists:
+                state = "битый (обрыв закачки?)"
+            else:
+                state = "нет"
             where = item.current if item.exists else item.target
-            state = "на диске" if item.exists else "нет"
             print(f"  {item.label} ({item.kind}) — {state}: {where}")
             print(f"    источник: {item.url}")
         return 0
@@ -1785,7 +1817,7 @@ def _cmd_weights(args: argparse.Namespace) -> int:
     failed: list[str] = []
     for item in items:
         label = item.label
-        if item.exists and not args.force:
+        if item.usable and not args.force:
             print(f"  {label}: уже есть — {item.current}")
             continue
         if args.force and item.exists:
