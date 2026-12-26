@@ -31,9 +31,10 @@ from ebooklib import ITEM_COVER, ITEM_DOCUMENT, ITEM_IMAGE, epub
 from ..config import PROJECT_ROOT, load_config, resolve_path
 from ..documents.loader import is_supported, load_document, output_suffix, read_metadata
 from ..glossary.loader import default_glossary_path
-from ..memory.analyzer import file_sha256, memory_file, source_matches
+from ..memory.analyzer import memory_file, source_matches
 from ..quality.runlog import (
     artifact_key,
+    file_sha256,
     load_json,
     log_file,
     read_audit_report,
@@ -805,14 +806,6 @@ def invalidate(identifier: str) -> None:
         _detail_cache.pop(key, None)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def import_book(source: str | Path) -> tuple[Path, bool]:
     """Copy a user-picked EPUB/DOCX into ``data/input``: returns (path, already there).
 
@@ -828,11 +821,11 @@ def import_book(source: str | Path) -> tuple[Path, bool]:
     if destination.resolve() == path.resolve():
         return destination, True
     size = path.stat().st_size
-    digest = _sha256(path)
+    digest = file_sha256(path)
     for existing in _iter_sources():
         if existing.stat().st_size != size:
             continue
-        if _sha256(existing) == digest:
+        if file_sha256(existing) == digest:
             return existing, True
     destination.parent.mkdir(parents=True, exist_ok=True)
     index = 1

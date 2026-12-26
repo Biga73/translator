@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import json
 import re
+import zipfile
 
 import pytest
 from ebooklib import epub
 
 from translator.cli import main
 from translator.documents.epub import EpubDocument
+from translator.documents.loader import load_document
 from translator.llm.client import ChatResult
 from translator.quality.audit import audit_books
 from translator.quality.qa import Issue
-from translator.quality.repair import collect_sources, select_findings
+from translator.quality.repair import (
+    SKIP_BAD_ADDRESS,
+    SKIP_NO_SNIPPET,
+    SKIP_TEXT_MISMATCH,
+    collect_sources,
+    select_findings,
+)
 from translator.quality.runlog import IssueLog, load_json, write_json
 from translator.tm.store import TranslationMemory
 
@@ -71,17 +79,39 @@ def test_select_findings_dedupes_and_skips_structure():
 def test_collect_sources_maps_blocks_to_source_text(tmp_path):
     write_book(tmp_path / "book.epub", ["First sentence.", "Second sentence."])
     document = EpubDocument(tmp_path / "book.epub")
-    targets = collect_sources(
+    targets, skipped = collect_sources(
         document.chapters,
         [
-            {"chapter": 0, "block": 1},
-            {"chapter": 0, "block": 1},
-            {"chapter": 0, "block": 9},
+            {"chapter": 0, "block": 1, "source": "Second sentence."},
+            {"chapter": 0, "block": 1, "source": "Second sentence."},
+            {"chapter": 0, "block": 9, "source": "Second sentence."},
         ],
     )
     assert [(target.chapter, target.block, target.text) for target in targets] == [
         (0, 1, "Second sentence.")
     ]
+    assert skipped == {SKIP_BAD_ADDRESS: 1}
+
+
+def test_collect_sources_needs_the_block_text_to_match(tmp_path):
+    """Отчёт указывает блок числами, и номера переживают перестановку абзацев.
+
+    Без подтверждения текстом правка перезаписала бы другой абзац.
+    """
+    write_book(tmp_path / "book.epub", ["First sentence.", "Second sentence."])
+    document = EpubDocument(tmp_path / "book.epub")
+    findings = [
+        {"chapter": 0, "block": 0, "source": "Second sentence."},
+        {"chapter": 0, "block": 1, "source": "Second sentence."},
+        {"chapter": 0, "block": 0},
+    ]
+    targets, skipped = collect_sources(document.chapters, findings)
+    assert [(target.chapter, target.block) for target in targets] == [(0, 1)]
+    assert skipped == {SKIP_TEXT_MISMATCH: 1, SKIP_NO_SNIPPET: 1}
+
+    trusted, skipped = collect_sources(document.chapters, findings, require_snippet=False)
+    assert [(target.chapter, target.block) for target in trusted] == [(0, 0), (0, 1)]
+    assert skipped == {}
 
 
 def test_issue_log_writes_source_and_message(tmp_path):
@@ -209,7 +239,13 @@ def prepare_gapped_book(tmp_path, cached_blocks: int) -> tuple:
         report_json,
         {
             "findings": [
-                {"chapter": 0, "block": 1, "kind": "числа", "severity": "error"},
+                {
+                    "chapter": 0,
+                    "block": 1,
+                    "kind": "числа",
+                    "severity": "error",
+                    "source": blocks[1],
+                },
             ]
         },
     )
@@ -410,7 +446,17 @@ def test_fix_preserves_blocks_outside_selection(tmp_path, monkeypatch):
     report_json = tmp_path / "manual.audit.json"
     write_json(
         report_json,
-        {"findings": [{"chapter": 0, "block": 0, "kind": "числа", "severity": "error"}]},
+        {
+            "findings": [
+                {
+                    "chapter": 0,
+                    "block": 0,
+                    "kind": "числа",
+                    "severity": "error",
+                    "source": blocks[0],
+                }
+            ]
+        },
     )
 
     fake = FakeClient()
@@ -464,7 +510,17 @@ def test_fix_never_overwrites_a_translation_with_the_source(tmp_path, monkeypatc
     report_json = tmp_path / "regress.audit.json"
     write_json(
         report_json,
-        {"findings": [{"chapter": 0, "block": 0, "kind": "числа", "severity": "error"}]},
+        {
+            "findings": [
+                {
+                    "chapter": 0,
+                    "block": 0,
+                    "kind": "числа",
+                    "severity": "error",
+                    "source": block,
+                }
+            ]
+        },
     )
     monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: EchoClient())
     _patch_fix_paths(monkeypatch, tmp_path)
@@ -512,7 +568,17 @@ def test_fix_restores_inline_link_from_source(tmp_path, monkeypatch):
     report_json = tmp_path / "link.audit.json"
     write_json(
         report_json,
-        {"findings": [{"chapter": 0, "block": 0, "kind": "inline-разметка", "severity": "error"}]},
+        {
+            "findings": [
+                {
+                    "chapter": 0,
+                    "block": 0,
+                    "kind": "inline-разметка",
+                    "severity": "error",
+                    "source": "See the map now, it is important.",
+                }
+            ]
+        },
     )
 
     fake = FakeClient()
@@ -536,6 +602,166 @@ def test_fix_restores_inline_link_from_source(tmp_path, monkeypatch):
     link = EpubDocument(output).chapters[0].elements[0].find("a")
     assert link is not None
     assert link.get("href") == "ch2.xhtml"
+
+
+def test_fix_refuses_a_report_from_another_revision(tmp_path, monkeypatch):
+    """Число глав и блоков совпадает у двух редакций; контрольная сумма — нет."""
+    source, output, database, blocks, _second, report, _written = prepare_book(tmp_path)
+    stale = report.to_dict()
+    stale["source_sha256"] = "0" * 64
+    report_json = tmp_path / "stale.audit.json"
+    write_json(report_json, stale)
+
+    asked: list[int] = []
+    fake = FakeClient()
+
+    def spy_client(*args, **kwargs):
+        asked.append(1)
+        return fake
+
+    monkeypatch.setattr("translator.cli._llm_client", spy_client)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 1
+    assert not asked, "чужой отчёт обязан остановить правку до сервера модели"
+    memory = TranslationMemory(database)
+    assert memory.get(blocks[0], "en", "ru") == blocks[0], "ключи TM не тронуты"
+    memory.close()
+
+    # Тот же отчёт с явным подтверждением адресации — прежний осознанный выбор.
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+            "--trust-addressing",
+            "--kinds",
+            "не переведено",
+        ]
+    )
+    assert code == 0
+    assert fake.calls == 1
+
+
+def test_fix_bare_numbers_need_the_trust_flag(tmp_path, monkeypatch, capsys):
+    """Свой JSON с одними номерами блока не должен переписывать ничего."""
+    block = "The first sentence is long enough to look like prose to the audit checks."
+    kept = "Прежний перевод блока, его править не просили."
+    source = tmp_path / "bare.epub"
+    write_book(source, [block])
+    document = EpubDocument(source)
+    document.chapters[0].apply([kept])
+    output = tmp_path / "bare.ru.epub"
+    document.save(output)
+    database = tmp_path / "bare.sqlite3"
+    TranslationMemory(database).close()
+    report_json = tmp_path / "bare.audit.json"
+    write_json(
+        report_json,
+        {"findings": [{"chapter": 0, "block": 0, "kind": "числа", "severity": "error"}]},
+    )
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    argv = [
+        "fix",
+        str(source),
+        "--output",
+        str(output),
+        "--db",
+        str(database),
+        "--report",
+        str(report_json),
+        "--dry-run",
+    ]
+    assert main(argv) == 0
+    summary = capsys.readouterr().out
+    assert "К исправлению: 0 блоков" in summary
+    assert SKIP_NO_SNIPPET in summary, "пустой фрагмент — не «текст не совпал»"
+    assert not fake.calls
+    assert EpubDocument(output).chapters[0].texts() == [kept]
+
+    assert main([*argv, "--trust-addressing"]) == 0
+    assert "К исправлению: 1 блоков" in capsys.readouterr().out
+
+
+def test_fix_repairs_a_docx_block_end_to_end(tmp_path, monkeypatch):
+    """У DOCX-узла нет BeautifulSoup-ового `get_text`: блок читается через loader.
+
+    До переезда на общий доступ `fix` спотыкался о DOCX ещё до запроса модели.
+    """
+    blocks = [
+        "The first paragraph is long enough to look like prose to the audit checks.",
+        "The second paragraph is long enough to look like prose to the audit checks.",
+    ]
+    source = tmp_path / "manual.docx"
+    body = "".join(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>" for text in blocks)
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/></Types>',
+        )
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{body}<w:sectPr/></w:body></w:document>",
+        )
+    document = load_document(source)
+    document.chapters[0].apply([blocks[0], f"РУ:{blocks[1]}"])
+    output = tmp_path / "manual.ru.docx"
+    document.save(output)
+
+    database = tmp_path / "manual.sqlite3"
+    tm = TranslationMemory(database)
+    tm.put(blocks[1], f"РУ:{blocks[1]}", "en", "ru")
+    tm.commit()
+    tm.close()
+
+    report_json = tmp_path / "manual.audit.json"
+    write_json(report_json, audit_books(source, output).to_dict())
+    fake = FakeClient()
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+            "--kinds",
+            "не переведено",
+        ]
+    )
+
+    assert code == 0
+    assert fake.calls == 1
+    texts = load_document(output).chapters[0].texts()
+    assert texts == [f"РУ:{blocks[0]}", f"РУ:{blocks[1]}"]
 
 
 class DigitDroppingClient:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime
@@ -55,6 +56,15 @@ def same_file(left: str | Path, right: str | Path) -> bool:
         return a.exists() and b.exists() and os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def file_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
+    """Контрольная сумма книги: путь говорит, где файл, сумма — что в нём."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def book_matches(record: dict, source: str | Path) -> bool:

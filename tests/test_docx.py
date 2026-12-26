@@ -92,6 +92,27 @@ def test_docx_translation_keeps_formatting_and_links(tmp_path):
     assert reloaded.chapters[0].texts()[1] == "Привет ⟦1⟧мир⟦/1⟧ снова"
 
 
+def test_docx_save_checks_the_container_before_publishing(tmp_path, monkeypatch):
+    """Запись отвечает «успешно» и про обрезанный архив: готовый файл проверяется чтением."""
+    source = write_docx(tmp_path / "manual.docx")
+    document = DocxDocument(source)
+    output = tmp_path / "manual.ru.docx"
+    output.write_bytes(b"previous-docx")
+    real_writestr = zipfile.ZipFile.writestr
+
+    def skipping(self, name, data, *args, **kwargs):
+        if name == "word/styles.xml":
+            return
+        real_writestr(self, name, data, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", skipping)
+    with pytest.raises(ValueError):
+        document.save(output)
+
+    assert output.read_bytes() == b"previous-docx"
+    assert [item.name for item in tmp_path.iterdir() if item.name.startswith(".")] == []
+
+
 def test_docx_audit_does_not_report_formatting_or_structure(tmp_path):
     source = write_docx(tmp_path / "manual.docx")
     document = DocxDocument(source)

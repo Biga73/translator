@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -264,12 +265,32 @@ def load_memory(path: str | Path) -> BookMemory | None:
 
 
 def save_memory(memory: BookMemory, path: str | Path) -> Path:
+    """Память пишется целиком: оборванная запись не съедает ручные правки.
+
+    Файл правят руками, поэтому `write_text` на месте опасен: кончилось место на
+    диске или процесс убит посреди записи — и вместо собранной памяти лежит
+    усечённый YAML, который `load_memory` уже не примет. Пишем временный файл
+    рядом, перечитываем его и публикуем одним `os.replace`.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     header = (
         "# Book Memory: имена, термины и стиль книги.\n"
         "# Файл читается при переводе; правьте translation и добавляйте записи руками.\n"
     )
-    body = yaml.safe_dump(memory.to_dict(), allow_unicode=True, sort_keys=False)
-    path.write_text(header + body, encoding="utf-8")
+    payload = memory.to_dict()
+    body = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(header + body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        written = yaml.safe_load(temporary.read_text(encoding="utf-8"))
+        if written != payload:
+            raise ValueError(f"{path}: записанная память не совпала с собранной")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return path

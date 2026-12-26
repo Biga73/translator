@@ -364,11 +364,31 @@ class DocxDocument:
             with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
                 for name, payload in self._entries.items():
                     archive.writestr(name, payload)
+            verify_docx(temporary, self._entries, self._root)
             os.replace(temporary, destination)
         except BaseException:
             Path(temporary).unlink(missing_ok=True)
             raise
         return destination
+
+
+def verify_docx(path: str | Path, entries: dict[str, bytes], root) -> None:
+    """Контейнер читается с диска до публикации: zip «записался успешно» ещё не значит,
+    что книга открылась. Проверка ловит обрезанный архив, потерянную часть и тело,
+    в котором не досчитались абзацев; готовый файл при этом остаётся прежним.
+    """
+    with zipfile.ZipFile(path) as archive:
+        damaged = archive.testzip()
+        if damaged is not None:
+            raise ValueError(f"DOCX: повреждена часть {damaged}")
+        lost = set(entries) - set(archive.namelist())
+        if lost:
+            raise ValueError(f"DOCX: нет части {', '.join(sorted(lost))}")
+        body = etree.fromstring(archive.read(DOCUMENT_XML))
+    kept = len(body.findall(f".//{qn('w:p')}"))
+    expected = len(root.findall(f".//{qn('w:p')}"))
+    if kept != expected:
+        raise ValueError(f"DOCX: в файле {kept} абзацев вместо {expected}")
 
 
 def _collapse(text: str) -> str:

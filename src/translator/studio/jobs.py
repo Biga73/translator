@@ -28,13 +28,14 @@ from ..glossary.loader import default_glossary_path, load_glossary
 from ..llm.client import LlamaClient, connect
 from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
-from ..memory.analyzer import file_sha256, load_book_memory, memory_file
+from ..memory.analyzer import load_book_memory, memory_file
 from ..pipeline.runner import translate_chapters
 from ..quality.audit import audit_books
 from ..quality.runlog import (
     IssueLog,
     artifact_key,
     audit_report_path,
+    file_sha256,
     issues_log_path,
     load_json,
     log_file,
@@ -909,6 +910,10 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         {
             "source": entry.path,
             "output": entry.output,
+            # Следы книг из отчёта: `fix` по этому JSON сверяет редакции, а не верит
+            # номерам главы и абзаца на слово.
+            "source_sha256": report.get("source_sha256") or "",
+            "output_sha256": report.get("output_sha256") or "",
             "findings": selected,
             "errors": sum(1 for f in selected if f.get("severity") == "error"),
             "warnings": sum(1 for f in selected if f.get("severity") == "warning"),

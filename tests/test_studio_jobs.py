@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -370,3 +371,39 @@ def test_start_client_records_the_serving_mode_it_launched(tmp_path, monkeypatch
         "extra_args": [],
     }
     assert "F:" not in str(job.meta["serving"]) and ":\\" not in str(job.meta["serving"])
+
+
+def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
+    """Свой JSON выбранных замечаний несёт и следы книг: правка сверяет редакции."""
+    entry = _entry("fixme", output=str(tmp_path / "fixme.ru.epub"))
+    (tmp_path / "fixme.ru.epub").write_bytes(b"docx")
+    report = {
+        "findings": [
+            {"chapter": 0, "block": 1, "kind": "числа", "severity": "error", "source": "One"}
+        ],
+        "errors": 1,
+        "warnings": 0,
+        "source_sha256": "a" * 64,
+        "output_sha256": "b" * 64,
+    }
+    monkeypatch.setattr(jobs.library, "audit_report", lambda book_id: report)
+    monkeypatch.setattr(jobs, "_audit_path", lambda _entry: tmp_path / "audit.json")
+    monkeypatch.setattr(
+        jobs,
+        "_audit",
+        lambda *args, **kwargs: {"path": str(tmp_path / "audit.json"), "summary": {}},
+    )
+    monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
+    monkeypatch.setattr(
+        jobs, "log_file", lambda path, lang, kind, owner=None: tmp_path / "fixes.jsonl"
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(jobs, "_run_cli", lambda job, args: calls.append(args) or 0)
+
+    job = jobs.Job(id="j", kind="fix", book_id="b", book_title="t")
+    jobs.fix(job, entry, {"severity": "error"})
+
+    selected = json.loads(next(tmp_path.glob("*.selected.json")).read_text(encoding="utf-8"))
+    assert selected["source_sha256"] == "a" * 64
+    assert selected["output_sha256"] == "b" * 64
+    assert "--trust-addressing" not in calls[0]

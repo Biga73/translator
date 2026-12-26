@@ -137,6 +137,50 @@ def test_memory_roundtrip(tmp_path):
     assert loaded.dialogue == ["Use dashes, not quotation marks."]
 
 
+def test_failed_memory_write_keeps_the_previous_file(tmp_path, monkeypatch):
+    """Файл памяти правят руками: оборванная запись не съедает ручные правки."""
+    import translator.memory.book as book_module
+
+    path = tmp_path / "book.epub.ru.yaml"
+    save_memory(make_memory(), path)
+    before = path.read_text(encoding="utf-8")
+    path.write_text(before + "# ручная правка перевода\n", encoding="utf-8")
+    hand_edited = path.read_text(encoding="utf-8")
+
+    def explode(fd):
+        raise OSError("диск кончился")
+
+    monkeypatch.setattr(book_module.os, "fsync", explode)
+    with pytest.raises(OSError):
+        save_memory(make_memory(), path)
+
+    assert path.read_text(encoding="utf-8") == hand_edited
+    assert [item.name for item in tmp_path.iterdir() if item.name.startswith(".")] == []
+
+
+def test_memory_write_is_checked_by_reading_it_back(tmp_path, monkeypatch):
+    """Усечённый YAML пишется «успешно», но не перечитывается целиком."""
+    import yaml
+
+    import translator.memory.book as book_module
+
+    path = tmp_path / "book.epub.ru.yaml"
+    save_memory(make_memory(), path)
+    hand_edited = path.read_text(encoding="utf-8") + "# правка руками\n"
+    path.write_text(hand_edited, encoding="utf-8")
+    real_dump = yaml.safe_dump
+
+    def cut(data, **kwargs):
+        return "\n".join(real_dump(data, **kwargs).splitlines()[:-1]) + "\n"
+
+    monkeypatch.setattr(book_module.yaml, "safe_dump", cut)
+    with pytest.raises(ValueError):
+        save_memory(make_memory(), path)
+
+    assert path.read_text(encoding="utf-8") == hand_edited
+    assert [item.name for item in tmp_path.iterdir() if item.name.startswith(".")] == []
+
+
 def test_load_missing_or_empty_returns_none(tmp_path):
     path = tmp_path / "empty.yaml"
     path.write_text("characters: []\nterms: []\nstyle: []\ndialogue: []\n", encoding="utf-8")

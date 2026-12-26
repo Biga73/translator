@@ -25,7 +25,7 @@ from .config import (
     serving_record,
     used_models,
 )
-from .documents.loader import load_document, output_path
+from .documents.loader import element_text, load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
 from .glossary.loader import default_glossary_path, load_glossary
@@ -38,7 +38,6 @@ from .memory.analyzer import (
     analyze_book,
     build_material,
     default_memory_path,
-    file_sha256,
     load_book_memory,
     memory_file,
 )
@@ -48,13 +47,14 @@ from .memory.index import book_stats, index_book, load_candidates, save_candidat
 from .pipeline.runner import Stats, translate_chapters
 from .quality.audit import audit_books, format_report as format_audit_report
 from .quality.semantic import scan_semantic
-from .quality.repair import collect_sources, load_findings, select_findings
+from .quality.repair import collect_sources, load_report, report_mismatch, select_findings
 from .quality.runlog import (
     IssueLog,
     append_jsonl,
     artifact_key,
     artifact_stem,
     audit_report_path,
+    file_sha256,
     fix_issues_log_path,
     fixes_log_path,
     issues_log_path,
@@ -234,6 +234,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--report", help="JSON отчёта audit (по умолчанию аудит выполняется заново)"
     )
     fix.add_argument("--audit-json", help="куда сохранить новый отчёт audit")
+    fix.add_argument(
+        "--trust-addressing",
+        action="store_true",
+        help=(
+            "брать блоки по номерам из отчёта, не сверяя отчёт с книгой: нужно для "
+            "своего JSON без фрагментов исходника"
+        ),
+    )
     fix.add_argument(
         "--severity",
         choices=["error", "all"],
@@ -1078,17 +1086,29 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         )
 
     if args.report:
-        findings = load_findings(args.report)
+        report = load_report(args.report)
+        findings = report.findings
         report_path = Path(args.report)
         print(f"Замечания: {report_path}")
+        # Отчёт живёт в файле, книга — в другом файле: без суммы блоков не понять,
+        # та ли это редакция. Правка по устаревшему JSON переписала бы чужой абзац.
+        if not args.trust_addressing:
+            reason = report_mismatch(report, file_sha256(source), file_sha256(output))
+            if reason:
+                print(
+                    f"Ошибка: отчёт {report_path} снят с другой версии книги: {reason}. "
+                    "Сделайте аудит заново или передайте --trust-addressing.",
+                    file=sys.stderr,
+                )
+                return 1
     else:
-        report = audit_books(source, output, memory=memory, chapter_limit=args.chapters)
-        findings = [asdict(finding) for finding in report.findings]
+        audit = audit_books(source, output, memory=memory, chapter_limit=args.chapters)
+        findings = [asdict(finding) for finding in audit.findings]
         report_path = (
             Path(args.audit_json) if args.audit_json else audit_report_path(source, cfg.target_lang)
         )
-        write_json(report_path, report.to_dict())
-        print(format_audit_report(report, args.max_examples))
+        write_json(report_path, audit.to_dict())
+        print(format_audit_report(audit, args.max_examples))
         print(f"Отчёт: {report_path}")
 
     selected = select_findings(findings, severity=args.severity, kinds=args.kinds)
@@ -1098,7 +1118,9 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             for finding in selected
             if 0 <= int(finding.get("chapter", -1)) < args.chapters
         ]
-    targets = collect_sources(document.chapters, selected)
+    targets, skipped = collect_sources(
+        document.chapters, selected, require_snippet=not args.trust_addressing
+    )
     print()
     print(f"К исправлению: {len(targets)} блоков (замечаний: {len(selected)})")
     for finding in selected[: args.max_examples]:
@@ -1109,7 +1131,12 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     if len(selected) > args.max_examples:
         print(f"  … ещё {len(selected) - args.max_examples}")
     if len(targets) < len(selected):
-        print(f"  Внимание: {len(selected) - len(targets)} замечаний не привязались к блокам")
+        reasons = "; ".join(f"{count} — {reason}" for reason, count in skipped.items())
+        print(
+            f"  Внимание: {len(selected) - len(targets)} замечаний не привязались к блокам"
+            + (f" ({reasons})" if reasons else "")
+            + "; правка их не тронет"
+        )
     if not targets:
         print("Исправлять нечего.")
         return 0
@@ -1119,8 +1146,10 @@ def _cmd_fix(args: argparse.Namespace) -> int:
 
     def block_text(chapter: int, block: int) -> str:
         # Chapter.texts() хранит исходные шаблоны; после apply читаем сам узел.
+        # Только через loader: у DOCX-узла нет BeautifulSoup-ового get_text, и
+        # правка DOCX падала на AttributeError ещё до запроса модели.
         element = base.chapters[chapter].elements[block]
-        return " ".join(element.get_text(" ", strip=True).split())
+        return " ".join(element_text(element).split())
 
     before_texts = {
         (target.chapter, target.block): block_text(target.chapter, target.block)

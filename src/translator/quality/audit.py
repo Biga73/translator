@@ -9,6 +9,7 @@ from ..documents.inline import MALFORMED_CLOSING
 from ..documents.loader import element_name, element_text, inline_signature, load_document
 from ..memory.book import BookMemory
 from ..verbatim import is_verbatim
+from .runlog import file_sha256
 
 MIN_RATIO = 0.4
 MAX_RATIO = 3.0
@@ -107,6 +108,9 @@ NUMBER_WORDS: dict[str, tuple[str, ...]] = {
 
 @dataclass
 class Finding:
+    """Замечание аудита. `source` — фрагмент исходника блока: по нему правка
+    проверяет, что указанный адрес всё ещё про тот же текст."""
+
     chapter: int
     block: int
     kind: str
@@ -141,6 +145,8 @@ class GlossaryStat:
 class AuditReport:
     source: str
     output: str
+    source_sha256: str = ""
+    output_sha256: str = ""
     source_chapters: int = 0
     source_blocks: int = 0
     output_chapters: int = 0
@@ -211,8 +217,8 @@ def block_pairs(
                 (
                     chapter_index,
                     block_index,
-                    _normalized(element_text(source_element)),
-                    _normalized(element_text(output_element)),
+                    normalized_text(element_text(source_element)),
+                    normalized_text(element_text(output_element)),
                 )
             )
     return pairs
@@ -229,6 +235,10 @@ def audit_books(
     report = AuditReport(
         source=str(source_path),
         output=str(output_path),
+        # Контрольные суммы связывают отчёт с этими байтами книг: `fix` по отчёту,
+        # снятому с другой версии, выбирал бы блоки по прежним позициям.
+        source_sha256=file_sha256(source_path),
+        output_sha256=file_sha256(output_path),
         source_chapters=len(source.chapters),
         source_blocks=sum(len(chapter.elements) for chapter in source.chapters),
         output_chapters=len(output.chapters),
@@ -303,8 +313,8 @@ def audit_books(
             zip(source_chapter.elements, output_chapter.elements)
         ):
             report.checked_blocks += 1
-            source_text = _normalized(element_text(source_element))
-            target_text = _normalized(element_text(output_element))
+            source_text = normalized_text(element_text(source_element))
+            target_text = normalized_text(element_text(output_element))
             _check_block(
                 report,
                 chapter_index,
@@ -445,18 +455,19 @@ def _check_duplicates(
                 kind="повтор",
                 detail=f"одинаковый перевод у {len(entries)} разных абзацев",
                 severity="warning",
+                source=_snippet(entries[1][2]),
                 target=_snippet(target),
             )
         )
 
 
-def _normalized(text: str) -> str:
+def normalized_text(text: str) -> str:
     text = text.replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
     return " ".join(text.split())
 
 
 def _snippet(text: str, limit: int = 120) -> str:
-    text = _normalized(text)
+    text = normalized_text(text)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
