@@ -855,19 +855,27 @@ def import_book(source: str | Path) -> tuple[Path, bool]:
     while target.exists():
         target = INPUT_DIR / f"{path.stem} ({index}){path.suffix}"
         index += 1
-    # Копия идёт во временный файл и публикуется одним `os.replace`: оборвавшаяся
-    # закачка не оставляет в библиотеке обрезанную книгу, а имя к моменту
-    # публикации занято только нашей копией.
-    temporary = INPUT_DIR / f".{target.name}.{os.getpid()}.part"
-    try:
-        with path.open("rb") as reader, temporary.open("xb") as writer:
-            shutil.copyfileobj(reader, writer, 1 << 20)
-            writer.flush()
-            os.fsync(writer.fileno())
-        _publish(temporary, target)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
+    while True:
+        # Копия идёт во временный файл и публикуется одним `os.rename`:
+        # оборвавшаяся закачка не оставляет в библиотеке обрезанную книгу.
+        # На Windows rename отказывается писать поверх занятого имени, поэтому
+        # конкурентный импорт того же имени берёт следующее «(1)» уже после
+        # копии — выбор имени до записи гонку не закрывал.
+        temporary = INPUT_DIR / f".{target.name}.{os.getpid()}.{threading.get_ident()}.part"
+        try:
+            with path.open("rb") as reader, temporary.open("xb") as writer:
+                shutil.copyfileobj(reader, writer, 1 << 20)
+                writer.flush()
+                os.fsync(writer.fileno())
+            os.rename(temporary, target)
+            break
+        except FileExistsError:
+            temporary.unlink(missing_ok=True)
+            target = INPUT_DIR / f"{path.stem} ({index}){path.suffix}"
+            index += 1
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
     reset_index()
     return target, False
 

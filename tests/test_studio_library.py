@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from translator.studio.library import BookEntry, memory_file_for, sort_key, status_of
@@ -162,6 +164,51 @@ def test_import_publishes_the_whole_file_or_nothing(tmp_path, monkeypatch):
     assert duplicate is False
     assert target.read_bytes() == b"epub-bytes"
     assert [path.name for path in shelf.iterdir()] == ["Book.epub"]
+
+
+def test_concurrent_imports_do_not_clobber_each_other(tmp_path, monkeypatch):
+    """Два импорта одного имени берут каждый своё имя, а не затирают чужой файл.
+
+    Имя выбиралось до записи: второй импорт успевал опубликовать свой файл
+    поверх только что записанного — обе загрузки отчитывались успехом,
+    а в библиотеке оставалась одна книга.
+    """
+    library, shelf, _picked = import_shelf(tmp_path, monkeypatch)
+    first_source = tmp_path / "downloads1" / "Book.epub"
+    second_source = tmp_path / "downloads2" / "Book.epub"
+    first_source.parent.mkdir()
+    second_source.parent.mkdir()
+    first_source.write_bytes(b"first book bytes")
+    second_source.write_bytes(b"second book bytes")
+
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def bring(source, label):
+        barrier.wait(5)
+        try:
+            results[label] = library.import_book(source)
+        except BaseException as exc:  # noqa: BLE001 - collected below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=bring, args=(source, label))
+        for source, label in ((first_source, "first"), (second_source, "second"))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert errors == []
+
+    (first_path, first_dup), (second_path, second_dup) = results["first"], results["second"]
+    assert first_path != second_path, "имя у каждого своё"
+    assert not first_dup and not second_dup
+    assert sorted(path.name for path in shelf.iterdir()) == ["Book (1).epub", "Book.epub"]
+    # содержание не перепуталось: на полке лежат обе книги в своих байтах
+    contents = sorted(path.read_bytes() for path in shelf.iterdir())
+    assert contents == [b"first book bytes", b"second book bytes"]
 
 
 def test_import_keeps_a_different_book_with_the_same_name(tmp_path, monkeypatch):
