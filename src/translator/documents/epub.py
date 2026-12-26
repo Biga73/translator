@@ -6,7 +6,7 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bs4 import BeautifulSoup, Comment, XMLParsedAsHTMLWarning
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from bs4.element import PreformattedString
 from ebooklib import ITEM_DOCUMENT, epub
 
@@ -93,6 +93,9 @@ class Chapter:
     # внутри свой блочный элемент, а слова родителя остаются в книге как есть.
     # Без этого списка случай тихий — ни аудит, ни правка его не видят.
     uncovered: list[tuple[str, int]] = field(default_factory=list)
+    # Хоть один блок главы был заменён переводом: только такие главы
+    # пересериализуются при save(), остальные уходят в книгу исходными байтами.
+    changed: bool = False
 
     def texts(self) -> list[str]:
         return [template.text for template in self.templates]
@@ -116,6 +119,7 @@ class Chapter:
         element.clear()
         for node in nodes:
             element.append(node)
+        self.changed = True
 
     def apply(self, translations: list[str]) -> None:
         if len(translations) != len(self.elements):
@@ -126,6 +130,21 @@ class Chapter:
             self.replace_block(index, translated)
 
 
+def _freeze_content(item, raw: bytes) -> None:
+    """Отдавать документ как есть при записи книги.
+
+    ebooklib на каждый вызов `get_content()` строит XHTML заново из своего
+    шаблона: пустой head (стили главы теряются), body без id/class, комментарии
+    вычищать приходилось бы отдельным проходом. Подмена метода на уровне
+    экземпляра оставляет байты, которые читались или которые построил суп.
+    """
+
+    def get_content(default=None):
+        return raw
+
+    item.get_content = get_content
+
+
 class EpubDocument:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -133,10 +152,10 @@ class EpubDocument:
             raise FileNotFoundError(f"Файл не найден: {self.path}")
         self.book = epub.read_epub(str(self.path))
         self.chapters: list[Chapter] = []
-        for item in self.book.get_items_of_type(ITEM_DOCUMENT):
-            if isinstance(item, epub.EpubNav):
-                continue
-            soup = BeautifulSoup(item.get_content(), "lxml")
+        for item in self._reading_order():
+            # Сырые байты, а не `item.get_content()`: ebooklib строит XHTML
+            # заново из шаблона и теряет head и атрибуты body ещё до парсинга.
+            soup = BeautifulSoup(item.content, "lxml")
             blocks = soup.find_all(BLOCK_TAGS)
             elements = [element for element in blocks if not element.find(BLOCK_TAGS)]
             # Код и листинги переводить нельзя: модель ломает отступы и символы.
@@ -151,7 +170,10 @@ class EpubDocument:
             if not elements:
                 continue
             uncovered = _uncovered(soup, elements)
-            heading = soup.find(["h1", "h2", "h3", "title"])
+            # Заголовок главы берётся из тела, как раньше: <title> в head теперь
+            # тоже доезжает (суп строится из сырых байтов), но у книг он бывает
+            # обобщённым («Глава»), а h1 — фактическим названием.
+            heading = soup.find(["h1", "h2", "h3"]) or soup.find("title")
             title = _clean(heading.get_text()) if heading else item.get_name()
             self.chapters.append(
                 Chapter(
@@ -165,6 +187,33 @@ class EpubDocument:
                 )
             )
 
+    def _reading_order(self) -> list:
+        """Порядок чтения: spine, затем документы вне spine в порядке manifest.
+
+        Порядок manifest расходится со spine даже у половины книг библиотеки:
+        обложки и раздачи редакций стоят в manifest не там, где их листает читалка.
+        Нелинейные itemref (linear="no") — часть порядка чтения. Документы вне
+        spine (оглавления, страницы раздачи) идут в конце: молча оставаться
+        исходником они не должны. Навигация пропускается всегда.
+        """
+        order: list = []
+        seen: set[int] = set()
+        for entry in self.book.spine:
+            idref = entry[0] if isinstance(entry, (list, tuple)) else entry
+            item = self.book.get_item_with_id(idref) if isinstance(idref, str) else idref
+            if item is None or item.get_type() != ITEM_DOCUMENT or isinstance(item, epub.EpubNav):
+                continue
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            order.append(item)
+        for item in self.book.get_items_of_type(ITEM_DOCUMENT):
+            if isinstance(item, epub.EpubNav) or id(item) in seen:
+                continue
+            seen.add(id(item))
+            order.append(item)
+        return order
+
     def metadata(self, name: str) -> str:
         values = self.book.get_metadata("DC", name)
         return values[0][0].strip() if values else ""
@@ -172,13 +221,17 @@ class EpubDocument:
     def save(self, destination: str | Path) -> Path:
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        changed = {id(chapter.item) for chapter in self.chapters if chapter.changed}
         for chapter in self.chapters:
-            # ebooklib 0.21 падает в _get_nav (epub3_pages) на HTML-комментариях:
-            # lxml возвращает None вместо дефолта у Comment, re.split бросает TypeError,
-            # а write_epub без raise_exceptions молча оставляет обрезанный архив.
-            for comment in chapter.soup.find_all(string=lambda text: isinstance(text, Comment)):
-                comment.extract()
-            chapter.item.set_content(str(chapter.soup).encode("utf-8"))
+            if not chapter.changed:
+                continue
+            raw = str(chapter.soup).encode("utf-8")
+            chapter.item.content = raw
+            _freeze_content(chapter.item, raw)
+        for item in self.book.get_items_of_type(ITEM_DOCUMENT):
+            if isinstance(item, epub.EpubNav) or id(item) in changed:
+                continue
+            _freeze_content(item, item.content)
         # Пишем рядом и подменяем только после проверки: сбой посреди записи
         # не должен уничтожить уже готовый перевод.
         handle, temporary = tempfile.mkstemp(
@@ -186,7 +239,13 @@ class EpubDocument:
         )
         os.close(handle)
         try:
-            ok = epub.write_epub(temporary, self.book, {"raise_exceptions": True})
+            # epub3_pages выключен: сборщик page-list падает на комментариях в
+            # body — lxml возвращает None вместо дефолта у Comment, re.split
+            # бросает TypeError. Page-list переведённой книге не нужен, а без
+            # него комментарии переживают запись без вычищения.
+            ok = epub.write_epub(
+                temporary, self.book, {"raise_exceptions": True, "epub3_pages": False}
+            )
             if ok is False:
                 raise RuntimeError(f"EPUB не сохранён: {destination}")
             check = epub.read_epub(temporary)

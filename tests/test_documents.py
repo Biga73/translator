@@ -153,6 +153,142 @@ def test_save_with_html_comment_keeps_all_items(tmp_path, monkeypatch):
     assert [c.texts() for c in reloaded.chapters] == [["Ch", "Text here."]]
 
 
+def write_raw_epub(path, files: dict[str, bytes]):
+    """EPUB с точными байтами XHTML: ebooklib-запись пересобрала бы главы."""
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:raw</dc:identifier>'
+        "<dc:title>Raw Book</dc:title><dc:language>en</dc:language>"
+        '<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>'
+        "<manifest>"
+        '<item id="css" href="style.css" media-type="text/css"/>'
+        '<item id="ch_b" href="text/b.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="ch_a" href="text/a.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="loose" href="text/loose.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        "</manifest>"
+        '<spine><itemref idref="ch_a"/><itemref idref="ch_b" linear="no"/></spine>'
+        "</package>"
+    )
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr("OEBPS/content.opf", opf)
+        zf.writestr("OEBPS/nav.xhtml", RAW_NAV)
+        zf.writestr("OEBPS/style.css", b"body { color: navy; }")
+        for name, data in files.items():
+            zf.writestr(f"OEBPS/{name}", data)
+    return path
+
+
+RAW_NAV = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+    "<head><title>Nav</title></head><body>"
+    '<nav epub:type="toc"><ol><li><a href="text/a.xhtml">A</a></li>'
+    '<li><a href="text/b.xhtml">B</a></li></ol></nav></body></html>'
+).encode("utf-8")
+
+RAW_CHAPTER_A = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    "<!DOCTYPE html>"
+    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en">'
+    "<head><title>Chapter A</title>"
+    '<link rel="stylesheet" type="text/css" href="../style.css"/></head>'
+    '<body id="main-body" class="chapter" epub:type="chapter">'
+    "<!-- epub comment in body -->"
+    "<p>Alpha paragraph.</p>"
+    '<p>Second <a href="b.xhtml#frag">anchor link</a> paragraph.</p>'
+    "</body></html>"
+).encode("utf-8")
+
+RAW_CHAPTER_B = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter B</title></head>'
+    "<body><p>Beta paragraph.</p></body></html>"
+).encode("utf-8")
+
+RAW_LOOSE = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Loose</title></head>'
+    "<body><p>Loose page outside spine.</p></body></html>"
+).encode("utf-8")
+
+
+def raw_chapter_files():
+    return {
+        "text/a.xhtml": RAW_CHAPTER_A,
+        "text/b.xhtml": RAW_CHAPTER_B,
+        "text/loose.xhtml": RAW_LOOSE,
+    }
+
+
+def test_chapters_follow_spine_order(tmp_path):
+    """Порядок manifest расходится со spine — главы идут по чтению, не по manifest."""
+    path = write_raw_epub(tmp_path / "order.epub", raw_chapter_files())
+    document = EpubDocument(path)
+    # manifest: b, a, loose; spine: a, b; вне spine — loose в конце
+    assert [chapter.name for chapter in document.chapters] == [
+        "text/a.xhtml",
+        "text/b.xhtml",
+        "text/loose.xhtml",
+    ]
+    assert document.chapters[0].texts() == [
+        "Alpha paragraph.",
+        "Second ⟦1⟧anchor link⟦/1⟧ paragraph.",
+    ]
+
+
+def test_untouched_chapters_are_written_byte_identical(tmp_path):
+    import zipfile
+
+    path = write_raw_epub(tmp_path / "raw.epub", raw_chapter_files())
+    document = EpubDocument(path)
+    output = document.save(tmp_path / "out.epub")
+    with zipfile.ZipFile(output) as zf:
+        for name, raw in raw_chapter_files().items():
+            # ebooklib пишет документы в своём каталоге EPUB/, главы — по href
+            assert zf.read(f"EPUB/{name}") == raw, name
+
+
+def test_changed_chapter_keeps_head_body_attributes_and_comment(tmp_path):
+    """Пересборка ebooklib теряла head (стили!) и атрибуты body даже без перевода."""
+    import zipfile
+
+    path = write_raw_epub(tmp_path / "raw.epub", raw_chapter_files())
+    document = EpubDocument(path)
+    document.chapters[0].replace_block(0, "Альфа-абзац.")
+    output = document.save(tmp_path / "out.epub")
+    with zipfile.ZipFile(output) as zf:
+        data = zf.read("EPUB/text/a.xhtml").decode("utf-8")
+        assert zf.read("EPUB/text/b.xhtml") == RAW_CHAPTER_B
+    assert "Альфа-абзац." in data
+    assert "<title>Chapter A</title>" in data
+    assert "stylesheet" in data
+    assert 'id="main-body"' in data
+    assert 'epub:type="chapter"' in data
+    assert "epub comment" in data
+    assert "<!DOCTYPE" in data
+
+
+def test_title_prefers_body_heading_over_head_title(tmp_path):
+    path = write_raw_epub(tmp_path / "raw.epub", raw_chapter_files())
+    document = EpubDocument(path)
+    assert document.chapters[0].title == "Chapter A"
+    # у главы без заголовочного тега в теле срабатывает <title> из head
+    assert document.chapters[1].title == "Chapter B"
+
+
 def test_apply_without_tokens_drops_markup(sample_epub):
     document = EpubDocument(sample_epub)
     chapter = document.chapters[0]
