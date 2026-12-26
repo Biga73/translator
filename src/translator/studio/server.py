@@ -249,8 +249,8 @@ def bootstrap():
             "attention": sum(1 for b in books if b.status == "attention"),
             "memory": sum(1 for b in books if b.memory),
         },
-        "active_job": (MANAGER.active().snapshot(0) if MANAGER.active() else None),
-        "queue": [job.snapshot(0) for job in MANAGER.queue()],
+        "active_job": (MANAGER.active().snapshot(0, log=False) if MANAGER.active() else None),
+        "queue": [job.snapshot(0, log=False) for job in MANAGER.queue()],
     }
 
 
@@ -314,7 +314,7 @@ def book_detail(book_id: str):
         raise HTTPException(404, "Книга не найдена")
     entry = _book(book_id)
     active = MANAGER.active()
-    payload["job"] = active.snapshot(0) if active and active.book_id == book_id else None
+    payload["job"] = active.snapshot(0, log=False) if active and active.book_id == book_id else None
     payload["queued"] = any(job.book_id == book_id for job in MANAGER.queue())
     payload["audit"] = library.audit_report(book_id)
     memory_payload = library.memory_data(book_id)
@@ -465,7 +465,7 @@ def _start(
         job = MANAGER.start(kind, entry, options, runner, enqueue=enqueue, meta=meta)
     except Busy as exc:
         raise HTTPException(409, str(exc)) from exc
-    return job.snapshot(0)
+    return job.snapshot(0, log=False)
 
 
 def _job_meta(entry: library.BookEntry, options: dict[str, Any]) -> dict[str, Any]:
@@ -487,8 +487,8 @@ def _job_meta(entry: library.BookEntry, options: dict[str, Any]) -> dict[str, An
 def _queue_state() -> dict[str, Any]:
     active = MANAGER.active()
     return {
-        "active": active.snapshot(0) if active else None,
-        "queue": [job.snapshot(0) for job in MANAGER.queue()],
+        "active": active.snapshot(0, log=False) if active else None,
+        "queue": [job.snapshot(0, log=False) for job in MANAGER.queue()],
     }
 
 

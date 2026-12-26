@@ -109,9 +109,15 @@ class Job:
             self.progress.update(values)
             self.progress["updated"] = time.time()
 
-    def snapshot(self, after: int = 0) -> dict[str, Any]:
+    def snapshot(self, after: int = 0, *, log: bool = True) -> dict[str, Any]:
+        """Снимок задачи; `log=False` — без строк журнала.
+
+        Список задач опрашивается каждые несколько секунд, и тянуть за ним до
+        5000 строк живого журнала — семь миллионов строк в час: строки отдаёт
+        только курсорный `/api/jobs/{id}` и баг-репорт.
+        """
         with self.lock:
-            lines = [line for line in self.lines if line["i"] > after]
+            lines = [line for line in self.lines if line["i"] > after] if log else []
             return {
                 "id": self.id,
                 "kind": self.kind,

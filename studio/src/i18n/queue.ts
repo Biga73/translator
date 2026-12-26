@@ -36,6 +36,7 @@ export const queue = makePack(
     reportBusy: 'Готовлю обращение…',
     reportOpened: 'Открыл страницу с готовым текстом — проверь и нажми Create issue.',
     reportNotOpened: 'Браузер не открылся. Скопируй ссылку: {url}',
+    jobGone: 'Задача больше не существует — сервер студии перезапускался.',
   },
   {
     nightQueueTitle: 'Overnight queue',
@@ -69,5 +70,6 @@ export const queue = makePack(
     reportBusy: 'Preparing the report…',
     reportOpened: 'Opened the page with the text filled in — check it and press Create issue.',
     reportNotOpened: 'The browser did not open. Copy the link: {url}',
+    jobGone: 'The job no longer exists — the Studio server has been restarted.',
   },
 )

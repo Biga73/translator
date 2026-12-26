@@ -28,10 +28,12 @@ export function JobLog({
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState('')
   const lines = job?.lines ?? []
+  // буфер хвоста ограничен, длина перестаёт меняться — следим за id последней строки
+  const lastLineId = lines.length ? lines[lines.length - 1].i : 0
 
   useEffect(() => {
     if (follow && box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [lines.length, follow])
+  }, [lastLineId, follow])
 
   useEffect(() => setReport(''), [job?.id])
 

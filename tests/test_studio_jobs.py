@@ -275,6 +275,30 @@ def test_snapshot_carries_meta_for_the_queue_view():
     assert _wait_until(lambda: manager.active() is None)
 
 
+def test_queue_snapshot_does_not_carry_the_whole_log():
+    """Список задач опрашивается каждые пару секунд и не должен тянуть журнал.
+
+    Строки отдаёт курсорный /api/jobs/{id}: до 5000 строк активной задачи каждые
+    2.5 с — до семи миллионов строк в час.
+    """
+    manager = JobManager()
+    gate = threading.Event()
+
+    def runner(job, entry, options):
+        for index in range(60):
+            job.emit(f"строка {index}")
+        gate.wait(5.0)
+
+    job = manager.start("translate", _entry("first"), {}, runner, enqueue=True)
+    assert _wait_until(lambda: len(job.snapshot(0)["lines"]) == 60)
+    compact = job.snapshot(0, log=False)
+    assert compact["lines"] == [], "списку задач журнал не нужен"
+    assert compact["next"] == 60, "курсор сохраняется — строки достанет /api/jobs/{id}"
+    assert len(job.snapshot(0)["lines"]) == 60, "полный снапшот журнал продолжает отдавать"
+    gate.set()
+    assert _wait_until(lambda: manager.active() is None)
+
+
 def test_history_keeps_the_latest_jobs():
     manager = JobManager()
     for index in range(70):
