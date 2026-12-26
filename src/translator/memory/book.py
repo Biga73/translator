@@ -119,6 +119,20 @@ def _as_int(value) -> int:
         return 0
 
 
+def string_list(value: object) -> list[str]:
+    """Строки из значения любого типа: строка — один элемент, в списке — только
+    строки, остальное — мусор.
+
+    aliases: 42 ронял загрузку памяти TypeError'ом, а строка "ABC"
+    разворачивалась в буквы A/B/C — и то и то мусорная форма поля.
+    """
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
 def _mentioned(term: str, text: str) -> bool:
     if not term:
         return False
@@ -144,7 +158,7 @@ def memory_from_dict(data: dict) -> BookMemory:
                 translation=str(item.get("translation") or "").strip(),
                 gender=str(item.get("gender") or "").strip(),
                 speech=str(item.get("speech_style") or item.get("speech") or "").strip(),
-                aliases=[str(alias).strip() for alias in item.get("aliases") or [] if str(alias).strip()],
+                aliases=string_list(item.get("aliases")),
                 description=str(item.get("description") or "").strip(),
                 count=_as_int(item.get("count")),
             )
@@ -168,7 +182,7 @@ def memory_from_dict(data: dict) -> BookMemory:
         )
 
     def strings(key: str) -> list[str]:
-        return [str(value).strip() for value in data.get(key) or [] if str(value).strip()]
+        return string_list(data.get(key))
 
     return BookMemory(
         source=str(data.get("source") or ""),

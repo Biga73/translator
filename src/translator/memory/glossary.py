@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..llm.client import LlamaClient
 from ..llm.prompts import lang_name
-from .book import BookMemory, Character, Term
+from .book import BookMemory, Character, Term, string_list
 from .index import Candidate
 
 GLOSSARY_NUM_CTX = 8192
@@ -115,9 +115,21 @@ def build_glossary(
     if resume and checkpoint and checkpoint.exists():
         state = _read_checkpoint(checkpoint)
         if state and state.get("sha256") == sha256:
-            done = dict(state.get("entries") or {})
-            failed = list(state.get("failed") or [])
-            log(f"Контрольная точка: уже обработано {len(done)}, ошибок {len(failed)}")
+            effective_model = model or client.model
+            same_run = (
+                (state.get("model") or "") == effective_model
+                and (state.get("source_lang") or "") == (source_lang or "")
+                and (state.get("target_lang") or "") == (target_lang or "")
+            )
+            if same_run:
+                done = dict(state.get("entries") or {})
+                failed = list(state.get("failed") or [])
+                log(f"Контрольная точка: уже обработано {len(done)}, ошибок {len(failed)}")
+            else:
+                # Записи прежнего прогона под новым именем модели врали бы
+                # происхождение: классификация начинается заново. Ручные правки
+                # это не задевает — они сливаются из файла памяти отдельно.
+                log("Контрольная точка от другого прогона (модель или пара языков) — начинаю заново")
 
     pending = [candidate for candidate in selected if _key(candidate.text) not in done]
     batches = 0
@@ -138,7 +150,15 @@ def build_glossary(
             f"{time.perf_counter() - batch_started:.0f} c"
         )
         if checkpoint:
-            _write_checkpoint(checkpoint, sha256, model or client.model, done, failed)
+            _write_checkpoint(
+                checkpoint,
+                sha256,
+                model or client.model,
+                source_lang,
+                target_lang,
+                done,
+                failed,
+            )
 
     elapsed = time.perf_counter() - started
     memory = _to_memory(done, selected, target_lang, source_lang, source, sha256, model or client.model)
@@ -237,9 +257,7 @@ def _validate(data: dict, batch: list[Candidate]) -> dict[str, dict]:
 
         gender = str(item.get("gender") or "").strip().casefold()
         aliases = [
-            str(alias).strip()
-            for alias in item.get("aliases") or []
-            if str(alias).strip() and _key(str(alias)) != _key(candidate.text)
+            alias for alias in string_list(item.get("aliases")) if _key(alias) != _key(candidate.text)
         ]
         result[_key(candidate.text)] = {
             "original": candidate.text,
@@ -324,6 +342,8 @@ def _write_checkpoint(
     path: Path,
     sha256: str,
     model: str,
+    source_lang: str,
+    target_lang: str,
     entries: dict[str, dict],
     failed: list[str],
 ) -> None:
@@ -331,6 +351,8 @@ def _write_checkpoint(
     payload = {
         "sha256": sha256,
         "model": model,
+        "source_lang": source_lang,
+        "target_lang": target_lang,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "entries": entries,
         "failed": failed,

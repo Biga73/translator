@@ -110,6 +110,86 @@ def test_resume_is_ignored_for_another_file_version(tmp_path):
     assert len(client.calls) == 2
 
 
+def test_resume_is_ignored_for_another_model(tmp_path):
+    """Записи прежней модели не выдаются за классификацию новой: происхождение
+    в памяти книги должно быть правдой, иначе смена модели незаметна.
+    """
+    candidates = [Candidate("Owen", 5, "word", contexts=["Owen arrived."])]
+    client = FakeClient(
+        lambda user: json.dumps({"entries": [entry("Owen", "character", "Оуэн")]})
+    )
+    checkpoint = tmp_path / "partial.json"
+
+    build_glossary(
+        candidates, client, sha256="abc", model="gemma4-31b", checkpoint=checkpoint, log=lambda _: None
+    )
+    result = build_glossary(
+        candidates,
+        client,
+        sha256="abc",
+        model="translategemma-27b",
+        checkpoint=checkpoint,
+        log=lambda _: None,
+    )
+
+    assert len(client.calls) == 2, "смена модели пересобирает классификацию"
+    assert result.memory.model == "translategemma-27b"
+
+
+def test_resume_is_ignored_for_another_language_pair(tmp_path):
+    candidates = [Candidate("Owen", 5, "word", contexts=["Owen arrived."])]
+    client = FakeClient(
+        lambda user: json.dumps({"entries": [entry("Owen", "character", "Оуэн")]})
+    )
+    checkpoint = tmp_path / "partial.json"
+
+    build_glossary(
+        candidates,
+        client,
+        sha256="abc",
+        source_lang="en",
+        target_lang="ru",
+        checkpoint=checkpoint,
+        log=lambda _: None,
+    )
+    result = build_glossary(
+        candidates,
+        client,
+        sha256="abc",
+        source_lang="en",
+        target_lang="uk",
+        checkpoint=checkpoint,
+        log=lambda _: None,
+    )
+
+    assert len(client.calls) == 2, "контрольная точка не переезжает между парами"
+    assert result.memory.target_lang == "uk"
+
+
+def test_wrong_field_types_are_dropped_not_fatal():
+    """Валидный JSON с мусорным типом поля не валит сборку.
+
+    aliases: 42 раньше уходило TypeError'ом мимо перехвата ValueError — батч
+    не дробился и не сообщал проблему; строка разворачивалась в буквы A/B/C.
+    """
+    candidates = [Candidate("Owen", 5, "word"), Candidate("Aurora", 3, "word")]
+
+    def responder(user):
+        answers = {
+            "Owen": entry("Owen", "character", "Оуэн", aliases=42),
+            "Aurora": entry("Aurora", "character", "Аврора", aliases="Jo"),
+        }
+        return json.dumps({"entries": [answers[name] for name in originals(user)]})
+
+    result = build_glossary(candidates, FakeClient(responder), log=lambda _: None)
+
+    assert [character.name for character in result.memory.characters] == ["Owen", "Aurora"]
+    assert result.memory.characters[0].aliases == [], "число — мусор"
+    assert result.memory.characters[1].aliases == ["Jo"], (
+        "строка — один элемент, а не буквы A/B/C"
+    )
+
+
 def test_drops_invented_entries_and_empty_translations():
     candidates = [Candidate("Owen", 5, "word"), Candidate("Aurora", 3, "word")]
     client = FakeClient(

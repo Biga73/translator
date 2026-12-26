@@ -203,6 +203,31 @@ def test_memory_from_dict_skips_invalid_entries():
     assert memory.chapter_summaries == ["One"]
 
 
+def test_memory_from_dict_tolerates_wrong_field_types():
+    """Файл памяти правят руками: число вместо списка не должно ронять загрузку.
+
+    aliases: 42 ловился TypeError'ом выше любого перехвата — `translator
+    translate` умирал с трейсом вместо чтения остальной памяти.
+    """
+    memory = memory_from_dict(
+        {
+            "characters": [
+                {"name": "Ann", "aliases": 42},
+                {"name": "Bob", "aliases": "Bobek"},
+            ],
+            "terms": [{"original": "Light", "translation": "Свет", "count": "many"}],
+            "style": "Короткие фразы",
+            "dialogue": 7,
+        }
+    )
+    assert [character.name for character in memory.characters] == ["Ann", "Bob"]
+    assert memory.characters[0].aliases == [], "число — мусор"
+    assert memory.characters[1].aliases == ["Bobek"], "строка — один элемент, а не буквы"
+    assert memory.style == ["Короткие фразы"]
+    assert memory.dialogue == []
+    assert memory.terms[0].count == 0, "счётчик словом — ноль, не падение"
+
+
 def test_parse_json_accepts_fences_and_prose():
     raw = 'Here you go:\n```json\n{"style": ["dry"]}\n```\nThanks.'
     assert parse_json(raw) == {"style": ["dry"]}
