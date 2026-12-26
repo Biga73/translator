@@ -1,6 +1,7 @@
 export type Tone = 'green' | 'red' | 'amber' | 'blue' | 'violet' | 'teal' | 'gray'
 
 export type AuditSummary = {
+  output?: string | null
   errors: number
   warnings: number
   checked_blocks: number
@@ -68,9 +69,10 @@ export type Book = {
   run: RunSummary | null
   memory: MemorySummary | null
   fixes: Record<string, unknown>[]
-  status: 'new' | 'translated' | 'attention' | 'partial'
+  status: 'new' | 'translated' | 'attention' | 'partial' | 'stale'
   chapters: number | null
   blocks: number | null
+  cover_tag?: string
 }
 
 export type Finding = {
@@ -294,6 +296,21 @@ export type MemoryData = {
   source_changed?: boolean
 }
 
+export class ApiError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+/** 404 — ответ сервера, а не отсутствие сети: его нельзя прятать за старым кэшем. */
+export function isGone(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404
+}
+
 async function j(response: Response) {
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`
@@ -303,7 +320,7 @@ async function j(response: Response) {
     } catch {
       /* keep the status line */
     }
-    throw new Error(message)
+    throw new ApiError(message, response.status)
   }
   return response.json()
 }
@@ -383,4 +400,5 @@ export function errText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export const coverUrl = (id: string) => `${bookUrl(id)}/cover`
+export const coverUrl = (id: string, tag?: string) =>
+  `${bookUrl(id)}/cover${tag ? `?v=${encodeURIComponent(tag)}` : ''}`

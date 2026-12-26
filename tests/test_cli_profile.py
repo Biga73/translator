@@ -22,6 +22,7 @@ import translator.cli as cli
 from translator.cli import main
 from translator.config import DEFAULT_CONFIG, Config, load_config, model_profile
 from translator.llm.client import LlamaClient
+from translator.quality import runlog
 
 from test_repair import write_book
 
@@ -91,11 +92,8 @@ def cfg(tmp_path) -> Config:
 
 @pytest.fixture
 def logs(tmp_path, monkeypatch):
-    """Журналы прогона — в тестовый каталог, а не в data/reports репозитория."""
-    monkeypatch.setattr(cli, "run_log_path", lambda path: tmp_path / "book.run.json")
-    monkeypatch.setattr(cli, "issues_log_path", lambda path: tmp_path / "book.issues.jsonl")
-    monkeypatch.setattr(cli, "fixes_log_path", lambda path: tmp_path / "book.fixes.jsonl")
-    monkeypatch.setattr(cli, "fix_issues_log_path", lambda path: tmp_path / "book.fix.issues.jsonl")
+    """Журналы прогона — в тестовый каталог, имена как у настоящих артефактов."""
+    monkeypatch.setattr(runlog, "reports_dir", lambda: tmp_path)
     monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
     return tmp_path
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from translator.studio.library import BookEntry, sort_key, status_of
 
 
@@ -30,6 +32,48 @@ def test_run_without_output_is_partial():
     assert status_of(entry(run={"stats": {"failed": 0}})) == "partial"
 
 
+def test_partial_translation_is_not_done():
+    """Файл выхода есть, но переведена часть книги — «готово» ставить нельзя.
+
+    `--limit-chapters` и остановка посреди прогона оставляют EPUB с первыми
+    главами; очередь с «пропускать готовые» на статусе «переведена» такую книгу
+    больше никогда не добирает.
+    """
+    done = {"failed": 0, "segments": 100}
+    assert status_of(
+        entry(output="b.ru.epub", run={"stats": done, "limit_chapters": 3})
+    ) == "partial"
+    assert status_of(entry(output="b.ru.epub", run={"stats": done, "cancelled": True})) == "partial"
+    assert status_of(
+        entry(output="b.ru.epub", run={"stats": {**done, "cancelled": True}})
+    ) == "partial", "CLI пишет признак отмены только в статистике"
+    assert status_of(
+        entry(output="b.ru.epub", chapters=22, run={"stats": {**done, "chapters": 5}})
+    ) == "partial", "журнал молчит про лимит, но глав переведено меньше, чем в книге"
+
+
+def test_stale_output_is_not_done():
+    """Исходник правили после прогона: перевод устарел, а не готов."""
+    from datetime import datetime
+
+    finished = datetime.fromtimestamp(1_700_000_000).isoformat(timespec="seconds")
+    before = entry(
+        output="b.ru.epub", mtime=1_700_000_000 - 60, run={"stats": {"failed": 0}, "finished": finished}
+    )
+    assert status_of(before) == "translated", "прогон кончился позже правки файла"
+    edited = entry(
+        output="b.ru.epub", mtime=1_700_000_600, run={"stats": {"failed": 0}, "finished": finished}
+    )
+    assert status_of(edited) == "stale"
+
+
+def test_output_without_journal_is_not_done():
+    """Без журнала про книгу неизвестно, чей это перевод: выход мог достаться от одноимённой."""
+    assert status_of(entry()) == "new"
+    assert status_of(entry(output="b.ru.epub")) == "partial"
+    assert status_of(entry(output="b.ru.epub", audit={"errors": 0})) == "partial"
+
+
 def test_audit_errors_outweigh_failed_stats():
     book = entry(
         output="book.ru.epub",
@@ -40,7 +84,7 @@ def test_audit_errors_outweigh_failed_stats():
 
 
 def test_order_undone_before_done():
-    order = ["new", "partial", "attention", "translated"]
+    order = ["new", "partial", "stale", "attention", "translated"]
     books = [entry(id=name, status=name, mtime=100) for name in order]
     assert [b.id for b in sorted(books, key=sort_key)] == order
 
@@ -80,3 +124,52 @@ def test_import_book_does_not_duplicate_identical_files(tmp_path, monkeypatch):
     assert duplicate is True
     assert second == first
     assert [path.name for path in shelf.iterdir()] == ["Book.epub"]
+
+
+def import_shelf(tmp_path, monkeypatch):
+    from translator.studio import library
+
+    shelf = tmp_path / "input"
+    shelf.mkdir()
+    monkeypatch.setattr(library, "INPUT_DIR", shelf)
+    picked = tmp_path / "downloads" / "Book.epub"
+    picked.parent.mkdir()
+    picked.write_bytes(b"epub-bytes")
+    return library, shelf, picked
+
+
+def test_import_publishes_the_whole_file_or_nothing(tmp_path, monkeypatch):
+    """Оборванная копия не должна оставаться в библиотеке книгой-обрубком.
+
+    `write_bytes(read_bytes())` публиковал файл частями: при ENOSPC или закрытии
+    окна на полке висел EPUB без половины глав, и перевод стартовал по нему.
+    """
+    library, shelf, picked = import_shelf(tmp_path, monkeypatch)
+    original = library.shutil.copyfileobj
+
+    def broken(reader, writer, length):
+        writer.write(b"ep")  # часть байт уже долетела до диска
+        raise OSError(28, "нет места на диске")
+
+    monkeypatch.setattr(library.shutil, "copyfileobj", broken)
+    with pytest.raises(OSError):
+        library.import_book(picked)
+    assert [path.name for path in shelf.iterdir()] == []
+
+    # только copyfileobj обратно: INPUT_DIR остаётся тестовой полкой
+    library.shutil.copyfileobj = original
+    target, duplicate = library.import_book(picked)
+    assert duplicate is False
+    assert target.read_bytes() == b"epub-bytes"
+    assert [path.name for path in shelf.iterdir()] == ["Book.epub"]
+
+
+def test_import_keeps_a_different_book_with_the_same_name(tmp_path, monkeypatch):
+    """Занятое имя — не перезапись: другая книга получает «(1)» и свой `book_id`."""
+    library, shelf, picked = import_shelf(tmp_path, monkeypatch)
+    (shelf / "Book.epub").write_bytes(b"a completely different book")
+
+    target, duplicate = library.import_book(picked)
+    assert duplicate is False
+    assert target == shelf / "Book (1).epub"
+    assert (shelf / "Book.epub").read_bytes() == b"a completely different book"

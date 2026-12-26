@@ -142,14 +142,12 @@ def test_fix_retranslates_only_invalidated_block(tmp_path, monkeypatch):
 
     fake = FakeClient()
     monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: fake)
+    monkeypatch.setattr("translator.cli.read_run_log", lambda path, lang: {})
     monkeypatch.setattr(
-        "translator.cli.run_log_path", lambda path: tmp_path / "book.run.json"
+        "translator.cli.fixes_log_path", lambda path, lang: tmp_path / "book.fixes.jsonl"
     )
     monkeypatch.setattr(
-        "translator.cli.fixes_log_path", lambda path: tmp_path / "book.fixes.jsonl"
-    )
-    monkeypatch.setattr(
-        "translator.cli.fix_issues_log_path", lambda path: tmp_path / "book.fix.issues.jsonl"
+        "translator.cli.fix_issues_log_path", lambda path, lang: tmp_path / "book.fix.issues.jsonl"
     )
 
     code = main(
@@ -219,15 +217,13 @@ def prepare_gapped_book(tmp_path, cached_blocks: int) -> tuple:
 
 
 def _patch_fix_paths(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("translator.cli.read_run_log", lambda path, lang: {})
     monkeypatch.setattr(
-        "translator.cli.run_log_path", lambda path: tmp_path / "gapped.run.json"
-    )
-    monkeypatch.setattr(
-        "translator.cli.fixes_log_path", lambda path: tmp_path / "gapped.fixes.jsonl"
+        "translator.cli.fixes_log_path", lambda path, lang: tmp_path / "gapped.fixes.jsonl"
     )
     monkeypatch.setattr(
         "translator.cli.fix_issues_log_path",
-        lambda path: tmp_path / "gapped.fix.issues.jsonl",
+        lambda path, lang: tmp_path / "gapped.fix.issues.jsonl",
     )
 
 
@@ -570,21 +566,21 @@ class DigitDroppingClient:
 
 def _patch_translate_paths(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
-        "translator.cli.run_log_path", lambda path: tmp_path / "auto.run.json"
+        "translator.cli.read_run_log", lambda path, lang: {"target_lang": "ru"}
     )
     monkeypatch.setattr(
-        "translator.cli.issues_log_path", lambda path: tmp_path / "auto.issues.jsonl"
+        "translator.cli.issues_log_path", lambda path, lang: tmp_path / "auto.issues.jsonl"
     )
     monkeypatch.setattr(
         "translator.cli.fix_issues_log_path",
-        lambda path: tmp_path / "auto.fix.issues.jsonl",
+        lambda path, lang: tmp_path / "auto.fix.issues.jsonl",
     )
     monkeypatch.setattr(
-        "translator.cli.fixes_log_path", lambda path: tmp_path / "auto.fixes.jsonl"
+        "translator.cli.fixes_log_path", lambda path, lang: tmp_path / "auto.fixes.jsonl"
     )
     monkeypatch.setattr("translator.cli.reports_dir", lambda: tmp_path)
     monkeypatch.setattr(
-        "translator.cli.default_memory_path",
+        "translator.cli.memory_file",
         lambda path, *args, **kwargs: tmp_path / "missing.yaml",
     )
 
@@ -707,7 +703,7 @@ def test_studio_auto_fix_selected_errors_and_records_result(tmp_path, monkeypatc
     monkeypatch.setattr(jobs, "_run_cli", fake_run)
     monkeypatch.setattr(jobs, "_audit", fake_audit)
     monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
-    monkeypatch.setattr(jobs, "fixes_log_path", lambda path: tmp_path / "fixes.jsonl")
+    monkeypatch.setattr(jobs, "log_file", lambda path, lang, kind, owner=None: tmp_path / "fixes.jsonl")
 
     job = jobs.Job(id="j", kind="translate", book_id="b", book_title="t")
     _audit_result, info = jobs._auto_fix_after_translate(
@@ -723,7 +719,9 @@ def test_studio_auto_fix_selected_errors_and_records_result(tmp_path, monkeypatc
         "changed": 1,
         "blocks": 1,
     }
-    last_fix = json.loads((tmp_path / "book.last-fix.json").read_text(encoding="utf-8"))
+    last_fix = json.loads(
+        (tmp_path / "book.epub.ru.last-fix.json").read_text(encoding="utf-8")
+    )
     assert last_fix["keys"] == ["0:1"]
     assert last_fix["findings"] == 1
     assert last_fix["changed"] == 1

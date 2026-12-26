@@ -436,6 +436,8 @@ export function statusMeta(status: string): { label: string; tone: Tone; pulse?:
       return { label: pick(kit, 'statusAttention'), tone: 'amber' }
     case 'partial':
       return { label: pick(kit, 'statusPartial'), tone: 'blue' }
+    case 'stale':
+      return { label: pick(kit, 'statusStale'), tone: 'teal' }
     default:
       return { label: pick(kit, 'statusUntranslated'), tone: 'gray' }
   }

@@ -331,7 +331,7 @@ function BookCard({
   const tc = useT('common')
   const formatNumber = useNumberFormatter()
   const status = statusMeta(book.status)
-  const coverage = book.output
+  const coverage = book.status === 'translated'
     ? 100
     : book.run?.stats?.segments
       ? pct((book.run.stats.cached ?? 0) + (book.run.stats.translated ?? 0), book.run.stats.segments)
@@ -347,7 +347,7 @@ function BookCard({
       <button onClick={() => onOpen(book.id)} className="w-full p-4 text-left">
         <div className="flex gap-3.5">
           <div className="cover-shine rounded-lg">
-            <Cover id={book.id} title={book.title} size="md" />
+            <Cover id={book.id} tag={book.cover_tag} title={book.title} size="md" />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-start justify-between gap-2">

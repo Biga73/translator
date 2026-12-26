@@ -20,7 +20,7 @@ from .. import support
 from ..config import Config, PROJECT_ROOT, load_config, resolve_path, server_spec
 from ..llm.client import LlamaClient
 from ..llm.prompts import LANG_NAMES
-from ..memory.analyzer import default_memory_path
+from ..memory.analyzer import memory_file
 from ..tm.store import TranslationMemory
 from . import jobs, library
 from .jobs import MANAGER, Busy
@@ -399,7 +399,7 @@ def book_cover(book_id: str):
     path = library.cover_path(book_id)
     if path is None:
         raise HTTPException(404, "Обложка не найдена")
-    return FileResponse(path, headers={"Cache-Control": "max-age=86400"})
+    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400, immutable"})
 
 
 @app.post("/api/books/{book_id}/open")
@@ -415,7 +415,7 @@ def book_open(book_id: str, body: dict = Body(default={})):
     elif target == "folder":
         path = Path(entry.path).parent
     elif target == "memory":
-        path = default_memory_path(entry.path, entry.target_lang)
+        path = memory_file(entry.path, entry.target_lang)
     else:
         raise HTTPException(400, "Неизвестная цель")
     if not path.exists():

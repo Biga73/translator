@@ -8,6 +8,7 @@ export const kit = makePack(
     statusTranslated: 'переведена',
     statusAttention: 'нужна правка',
     statusPartial: 'не завершена',
+    statusStale: 'перевод устарел',
     statusUntranslated: 'не переведена',
     // статус задачи
     statusQueued: 'ожидает',
@@ -37,6 +38,7 @@ export const kit = makePack(
     statusTranslated: 'Translated',
     statusAttention: 'Needs repair',
     statusPartial: 'Incomplete',
+    statusStale: 'Translation outdated',
     statusUntranslated: 'Not translated',
     // статус задачи
     statusQueued: 'Queued',

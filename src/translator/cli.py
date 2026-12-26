@@ -39,8 +39,10 @@ from .memory.analyzer import (
     build_material,
     default_memory_path,
     file_sha256,
+    load_book_memory,
+    memory_file,
 )
-from .memory.book import load_memory, merge_memory, save_memory
+from .memory.book import merge_memory, save_memory
 from .memory.glossary import BATCH_SIZE, GLOSSARY_NUM_CTX, build_glossary
 from .memory.index import book_stats, index_book, load_candidates, save_candidates
 from .pipeline.runner import Stats, translate_chapters
@@ -50,13 +52,19 @@ from .quality.repair import collect_sources, load_findings, select_findings
 from .quality.runlog import (
     IssueLog,
     append_jsonl,
+    artifact_key,
+    artifact_stem,
+    audit_report_path,
     fix_issues_log_path,
     fixes_log_path,
     issues_log_path,
     load_json,
+    log_file,
     now_iso,
+    read_run_log,
     reports_dir,
     run_log_path,
+    same_file,
     write_json,
 )
 from . import support, system, weights
@@ -359,14 +367,13 @@ def _resolve_glossary_path(
     return str(default) if default else None
 
 
-def _same_file(first: Path, second: Path) -> bool:
-    # Windows не различает регистр, а жёсткие ссылки дают разные пути к одному файлу.
-    if os.path.normcase(str(first.absolute())) == os.path.normcase(str(second.absolute())):
-        return True
-    try:
-        return first.exists() and second.exists() and os.path.samefile(first, second)
-    except OSError:
-        return False
+def _candidates_path(document_path: str | Path) -> Path:
+    """Файл кандидатов глоссария: его пишет `index`, его же перечитывает `glossary`.
+
+    Языка в имени нет: кандидатов ищет индексатор по исходному тексту, языком
+    пары занимается классификация.
+    """
+    return PROJECT_ROOT / "data" / "glossary" / f"{artifact_stem(document_path)}.candidates.json"
 
 
 def _serving_of(cfg: Config, model: str, *, num_ctx=None, parallel=None) -> dict:
@@ -433,7 +440,7 @@ def _auto_fix_after_translate(
     report = audit_books(
         document.path, output, memory=memory, chapter_limit=args.limit_chapters
     )
-    report_path = reports_dir() / f"{document.path.stem}.audit.json"
+    report_path = audit_report_path(document.path, cfg.target_lang)
     write_json(report_path, report.to_dict())
     print()
     print(format_audit_report(report, 15))
@@ -501,7 +508,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     print(f"Книга: {document.path.name}, глав с текстом: {len(document.chapters)}")
 
     output = Path(args.out) if args.out else output_path(document.path, cfg.target_lang)
-    if _same_file(output, document.path):
+    if same_file(output, document.path):
         print(
             f"Ошибка: файл результата совпадает с исходником: {output}",
             file=sys.stderr,
@@ -527,10 +534,10 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         memory_path = (
             Path(args.memory)
             if args.memory
-            else default_memory_path(document.path, cfg.target_lang)
+            else memory_file(document.path, cfg.target_lang)
         )
         if memory_path.exists():
-            memory = load_memory(memory_path)
+            memory = load_book_memory(memory_path, document.path, progress=print)
             if memory:
                 print(
                     f"Память книги: {memory_path} "
@@ -571,7 +578,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
             tm.close()
         return 1
 
-    issue_log = IssueLog(issues_log_path(document.path), selected)
+    issue_log = IssueLog(issues_log_path(document.path, cfg.target_lang), selected)
     started = now_iso()
     stats, chapter_targets = translate_chapters(
         selected,
@@ -588,7 +595,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     document.save(output)
     _report(stats, output, dry_run=False)
     run_path = write_json(
-        run_log_path(document.path),
+        run_log_path(document.path, cfg.target_lang),
         {
             "command": "translate",
             "source": str(document.path),
@@ -711,16 +718,20 @@ def _cmd_memory(args: argparse.Namespace) -> int:
         if args.out
         else default_memory_path(document.path, cfg.target_lang)
     )
-    previous = load_memory(output) if output.exists() else None
+    # Ручные правки берём из файла, который книга использует сейчас (в том числе под
+    # старым именем без формата), а пишем под новый ключ: память одноимённой книги
+    # из другой папки от этого не меняется.
+    origin = Path(args.out) if args.out else memory_file(document.path, cfg.target_lang)
+    previous = load_book_memory(origin, document.path) if origin.exists() else None
     if previous is not None and previous.sha256 and previous.sha256 != memory.sha256:
         print(
-            f"Внимание: {output.name} собран для другого файла — правки не переношу.",
+            f"Внимание: {origin.name} собран для другого файла — правки не переношу.",
             file=sys.stderr,
         )
         previous = None
     if previous is not None:
         memory = merge_memory(previous, memory)
-        print(f"Сохранены ручные правки из {output.name}")
+        print(f"Сохранены ручные правки из {origin.name}")
     save_memory(memory, output)
     print(
         f"Готово: {output} "
@@ -765,9 +776,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
         return 0
 
     output = (
-        Path(args.out)
-        if args.out
-        else PROJECT_ROOT / "data" / "glossary" / f"{document.path.stem}.candidates.json"
+        Path(args.out) if args.out else _candidates_path(document.path)
     )
     save_candidates(
         candidates,
@@ -810,9 +819,7 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
             f"(имён: {len(candidates) - lowercase}, строчных терминов: {lowercase})"
         )
         if not args.dry_run:
-            candidates_path = (
-                PROJECT_ROOT / "data" / "glossary" / f"{document.path.stem}.candidates.json"
-            )
+            candidates_path = _candidates_path(document.path)
             save_candidates(
                 candidates,
                 candidates_path,
@@ -862,16 +869,13 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         else PROJECT_ROOT
         / "data"
         / "glossary"
-        / (
-            f"{document.path.stem}.glossary.partial.json"
-            if cfg.target_lang == "ru"
-            else f"{document.path.stem}.{cfg.target_lang}.glossary.partial.json"
-        )
+        / f"{artifact_key(document.path, cfg.target_lang)}.glossary.partial.json"
     )
-    existing = load_memory(output) if output.exists() else None
+    origin = Path(args.out) if args.out else memory_file(document.path, cfg.target_lang)
+    existing = load_book_memory(origin, document.path) if origin.exists() else None
     if existing is not None and existing.sha256 and existing.sha256 != sha:
         print(
-            f"Внимание: {output.name} собран для другого файла — правки не переношу.",
+            f"Внимание: {origin.name} собран для другого файла — правки не переношу.",
             file=sys.stderr,
         )
         existing = None
@@ -895,7 +899,7 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
     )
     if existing:
         result.memory = merge_memory(existing, result.memory)
-        print(f"Сохранены ручные правки из {output.name}")
+        print(f"Сохранены ручные правки из {origin.name}")
 
     save_memory(result.memory, output)
     print()
@@ -919,19 +923,18 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config) if args.config else None)
     memory = None
     if not args.no_glossary:
-        run = load_json(run_log_path(args.source))
-        target_lang = run.get("target_lang") or load_config(
-            Path(args.config) if args.config else None
-        ).target_lang
+        run = read_run_log(args.source, cfg.target_lang)
+        target_lang = run.get("target_lang") or cfg.target_lang
         memory_path = (
             Path(args.memory)
             if args.memory
-            else default_memory_path(args.source, target_lang)
+            else memory_file(args.source, target_lang)
         )
         if memory_path.exists():
-            memory = load_memory(memory_path)
+            memory = load_book_memory(memory_path, args.source, progress=print)
             if memory:
                 print(
                     f"Память книги: {memory_path} "
@@ -948,7 +951,6 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         chapter_limit=args.chapters,
     )
     if args.semantic:
-        cfg = load_config(Path(args.config) if args.config else None)
         client = _llm_client(
             cfg,
             args.semantic_model,
@@ -994,7 +996,10 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         print("Ошибка: в книге не найдено текстовых глав", file=sys.stderr)
         return 1
 
-    run = load_json(run_log_path(source))
+    # Журнал берётся по ключу книги; старое имя без формата и языка подходит только
+    # если в нём записан этот же файл. Иначе правка по чужому журналу ушла бы
+    # переводить соседнюю книгу с тем же именем.
+    run = read_run_log(source, cfg.target_lang)
     cfg.source_lang = run.get("source_lang") or cfg.source_lang
     cfg.target_lang = run.get("target_lang") or cfg.target_lang
     if args.model:
@@ -1018,7 +1023,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     if not output.exists():
         print(f"Ошибка: нет переведённого файла: {output}", file=sys.stderr)
         return 1
-    if _same_file(output, source):
+    if same_file(output, source):
         print("Ошибка: файл перевода совпадает с исходником", file=sys.stderr)
         return 1
     base = load_document(output)
@@ -1043,11 +1048,11 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         if args.memory
         else Path(run["memory"])
         if run.get("memory")
-        else default_memory_path(document.path, cfg.target_lang)
+        else memory_file(document.path, cfg.target_lang)
     )
     memory = None
     if memory_path.exists():
-        memory = load_memory(memory_path)
+        memory = load_book_memory(memory_path, document.path, progress=print)
         if memory:
             print(
                 f"Память книги: {memory_path} "
@@ -1080,9 +1085,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         report = audit_books(source, output, memory=memory, chapter_limit=args.chapters)
         findings = [asdict(finding) for finding in report.findings]
         report_path = (
-            Path(args.audit_json)
-            if args.audit_json
-            else reports_dir() / f"{source.stem}.audit.json"
+            Path(args.audit_json) if args.audit_json else audit_report_path(source, cfg.target_lang)
         )
         write_json(report_path, report.to_dict())
         print(format_audit_report(report, args.max_examples))
@@ -1163,7 +1166,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         f"(блоков: {len(targets)}, уникальных текстов: {len(unique_texts)})"
     )
 
-    issue_log = IssueLog(fix_issues_log_path(source), document.chapters)
+    issue_log = IssueLog(fix_issues_log_path(source, cfg.target_lang), document.chapters)
     started = now_iso()
     stats, chapter_targets = translate_chapters(
         document.chapters,
@@ -1227,6 +1230,11 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     record = {
         "time": now_iso(),
         "started": started,
+        # Книга в самой записи: без `source` журнал правок нельзя ни проверить на
+        # принадлежность, ни прочитать после переезда файлов.
+        "source": str(source),
+        "output": str(output),
+        "target_lang": cfg.target_lang,
         "report": str(report_path),
         "severity": args.severity,
         "kinds": args.kinds,
@@ -1243,7 +1251,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         "rejected": len(rejected),
         "rejected_blocks": sorted(rejected),
     }
-    fixes_path = append_jsonl(fixes_log_path(source), record)
+    fixes_path = append_jsonl(fixes_log_path(source, cfg.target_lang), record)
     print(f"Журнал правок: {fixes_path}")
     tm.close()
     return 0

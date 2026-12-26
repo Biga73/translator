@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, BookDetail, Bootstrap, errText, Job, llamaUsable, ModelInfo } from '../api'
+import { api, BookDetail, Bootstrap, errText, isGone, Job, llamaUsable, ModelInfo } from '../api'
 import { Cover } from '../Cover'
 import { useInterval, useJob } from '../hooks'
 import { IconAlertCircle, IconArrowLeft, IconBrain, IconFolder, IconList, IconShield, IconSparkles } from '../icons'
@@ -85,7 +85,16 @@ export default function BookPage({
         }))
       }
     } catch (err) {
-      if (!detailCache.has(id)) setError(errText(err))
+      // 404 — книга удалена или ещё не сканирована: показываем ошибку и выбрасываем
+      // кэш, иначе карточка переведённой книги висит после её удаления. Сетевую
+      // ошибку при наличии кэша переживаем молча: данные на экране не устарели.
+      if (isGone(err)) {
+        detailCache.delete(id)
+        setDetail(null)
+        setError(errText(err))
+      } else if (!detailCache.has(id)) {
+        setError(errText(err))
+      }
     }
   }
 
@@ -315,7 +324,7 @@ export default function BookPage({
         <div className="pointer-events-none absolute inset-x-0 top-0 h-40 bg-gradient-to-br from-violet-600/[0.12] via-indigo-600/[0.05] to-transparent" />
         <div className="relative flex flex-col gap-5 p-5 md:flex-row">
           <div className="cover-shine rounded-lg">
-            <Cover id={book.id} title={book.title} size="xl" rounded="rounded-lg" />
+            <Cover id={book.id} tag={book.cover_tag} title={book.title} size="xl" rounded="rounded-lg" />
           </div>
 
           <div className="min-w-0 flex-1">

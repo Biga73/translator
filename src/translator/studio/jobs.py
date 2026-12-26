@@ -28,17 +28,17 @@ from ..glossary.loader import default_glossary_path, load_glossary
 from ..llm.client import LlamaClient, connect
 from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
-from ..memory.analyzer import default_memory_path, file_sha256
-from ..memory.book import load_memory
+from ..memory.analyzer import file_sha256, load_book_memory, memory_file
 from ..pipeline.runner import translate_chapters
 from ..quality.audit import audit_books
 from ..quality.runlog import (
     IssueLog,
-    fixes_log_path,
+    artifact_key,
+    audit_report_path,
     issues_log_path,
     load_json,
+    log_file,
     now_iso,
-    reports_dir,
     run_log_path,
     write_json,
 )
@@ -326,7 +326,7 @@ def _output_path(entry: BookEntry, lang: str) -> Path:
 
 
 def _audit_path(entry: BookEntry) -> Path:
-    return DATA / "audit" / f"{Path(entry.path).stem}.json"
+    return audit_report_path(entry.path, entry.target_lang, DATA / "audit", suffix=".json")
 
 
 def planned_seconds(entry: BookEntry) -> int | None:
@@ -431,7 +431,9 @@ def release_server(job: Job, cfg: Config) -> None:
     )
 
 
-def _last_jsonl(path: Path) -> dict[str, Any]:
+def _last_jsonl(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -455,7 +457,7 @@ def _write_last_fix(
     findings: int | None = None,
     blocks: int | None = None,
 ) -> dict[str, Any]:
-    record = _last_jsonl(fixes_log_path(entry.path))
+    record = _last_jsonl(log_file(entry.path, entry.target_lang, "fixes"))
     last_fix = {
         "time": now_iso(),
         "keys": keys,
@@ -467,7 +469,7 @@ def _write_last_fix(
         "before": before,
         "after": after,
     }
-    write_json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json", last_fix)
+    write_json(library.last_fix_path(entry, STUDIO_DIR), last_fix)
     return last_fix
 
 
@@ -560,8 +562,8 @@ def _audit(job: Job, entry: BookEntry, chapters: int | None = None) -> dict[str,
     output_path = Path(entry.output) if entry.output else _output_path(entry, entry.target_lang)
     if not output_path.exists():
         raise ValueError(f"Нет переведённого файла: {output_path}")
-    memory_path = default_memory_path(entry.path, entry.target_lang)
-    memory = load_memory(memory_path) if memory_path.exists() else None
+    memory_path = memory_file(entry.path, entry.target_lang)
+    memory = load_book_memory(memory_path, entry.path, progress=job.emit) if memory_path.exists() else None
     job.emit("Проверяю блоки, числа и inline-разметку…")
     report = audit_books(entry.path, output_path, memory=memory, chapter_limit=chapters)
     path = _audit_path(entry)
@@ -689,17 +691,19 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     # Память строится до перевода: иначе первые главы идут без единых имён,
     # и их потом приходится переводить заново. Сбой этапа не останавливает
     # перевод — книга выйдет без памяти, но выйдет.
-    memory_path = default_memory_path(entry.path, cfg.target_lang)
+    memory_path = memory_file(entry.path, cfg.target_lang)
     memory = None
     if want_memory and not _memory_stage(job, entry, cfg, options, memory_path):
         tm.close()
         job.result = {"cancelled": True, "stage": "memory"}
         return
     job.update(stage="translate")
+    # Этап памяти пишет под новый ключ — читаем то, что получилось, а не старое имя.
+    memory_path = memory_file(entry.path, cfg.target_lang)
 
     if memory_path.exists():
         try:
-            memory = load_memory(memory_path)
+            memory = load_book_memory(memory_path, entry.path, progress=job.emit)
         except ValueError as exc:
             job.emit(f"Внимание: память книги не прочитана: {exc}")
         if memory:
@@ -720,7 +724,9 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         job.emit("Остановлено до обращения к модели")
         return
 
-    issue_log = IssueLog(issues_log_path(entry.path), document.chapters, progress=job.emit)
+    issue_log = IssueLog(
+        issues_log_path(entry.path, cfg.target_lang), document.chapters, progress=job.emit
+    )
     started = now_iso()
     started_at = time.perf_counter()
     baseline: dict[str, int] = {}
@@ -786,7 +792,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     }
 
     if stats.cancelled:
-        write_json(run_log_path(entry.path), {**run_record, "finished": now_iso()})
+        write_json(run_log_path(entry.path, cfg.target_lang), {**run_record, "finished": now_iso()})
         job.result = {
             "cancelled": True,
             "stats": stats.as_dict(),
@@ -804,7 +810,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     output = _output_path(entry, cfg.target_lang)
     _save_atomic(document, output)
     run_record["finished"] = now_iso()
-    write_json(run_log_path(entry.path), run_record)
+    write_json(run_log_path(entry.path, cfg.target_lang), run_record)
     job.emit(f"Файл: {output}")
     if stats.inline_retried:
         job.emit(
@@ -897,7 +903,7 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     }
     job.emit(f"К исправлению: {len(blocks)} блоков ({len(selected)} замечаний)")
     STUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    selected_path = STUDIO_DIR / f"{Path(entry.path).stem}.selected.json"
+    selected_path = STUDIO_DIR / f"{artifact_key(entry.path, entry.target_lang)}.selected.json"
     write_json(
         selected_path,
         {

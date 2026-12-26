@@ -32,12 +32,14 @@ function palette(id: string): string {
 
 export function Cover({
   id,
+  tag,
   title,
   size = 'md',
   className,
   rounded = 'rounded-lg',
 }: {
   id: string
+  tag?: string
   title: string
   size?: keyof typeof SIZES
   className?: string
@@ -48,7 +50,7 @@ export function Cover({
 
   useEffect(() => {
     setBroken(false)
-  }, [id])
+  }, [id, tag])
 
   return (
     <div

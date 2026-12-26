@@ -11,8 +11,10 @@ references, not books to translate.
 from __future__ import annotations
 
 import hashlib
+import os
 import posixpath
 import re
+import shutil
 import threading
 import time
 import warnings
@@ -29,8 +31,15 @@ from ebooklib import ITEM_COVER, ITEM_DOCUMENT, ITEM_IMAGE, epub
 from ..config import PROJECT_ROOT, load_config, resolve_path
 from ..documents.loader import is_supported, load_document, output_suffix, read_metadata
 from ..glossary.loader import default_glossary_path
-from ..memory.analyzer import default_memory_path, file_sha256
-from ..quality.runlog import fix_issues_log_path, fixes_log_path, load_json, run_log_path
+from ..memory.analyzer import file_sha256, memory_file, source_matches
+from ..quality.runlog import (
+    artifact_key,
+    load_json,
+    log_file,
+    read_audit_report,
+    read_run_log,
+    record_file,
+)
 from ..tm.store import TranslationMemory
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -137,6 +146,9 @@ class BookEntry:
             "status": self.status,
             "chapters": self.chapters,
             "blocks": self.blocks,
+            # Версия обложки в URL: без неё браузер сутки отдаёт старую картинку
+            # после того, как книгу заменили тем же файлом.
+            "cover_tag": cover_tag(self),
         }
 
 
@@ -186,28 +198,42 @@ def _metadata(path: Path) -> tuple[str, str]:
     return result
 
 
-def _output_for(path: Path, lang: str) -> Path | None:
-    """The output the CLI would produce, wherever it already exists."""
+def _output_for(
+    path: Path, lang: str, run: dict[str, Any] | None = None, audit: dict[str, Any] | None = None
+) -> Path | None:
+    """The output the CLI would produce, wherever it already exists.
+
+    Пути берутся из журналов, которые `read_run_log`/`read_audit_report`
+    проверили по полю `source`, — значит, это перевод именно этой книги. В
+    `data/output` файл кладётся по имени исходника, поэтому без журнала на него
+    указывать нельзя: одноимённая книга иначе чужой перевод своей считает.
+    Рядом с исходником выход лежит только если его положили явно (`--out`), и
+    это тот же файл, спорить не с чем.
+    """
     stem = path.stem
     suffix = output_suffix(path)
-    candidates: list[Path] = []
-    run = _json(run_log_path(path)) or {}
+    run = run or {}
+    audit = audit or {}
+    candidates: list[Path] = [path.with_name(f"{stem}.{lang}{suffix}")]
     if run.get("output"):
         candidates.append(Path(run["output"]))
-    candidates.append(DATA / "output" / f"{stem}.{lang}{suffix}")
-    candidates.append(path.with_name(f"{stem}.{lang}{suffix}"))
+    if audit.get("output"):
+        candidates.append(Path(audit["output"]))
+    if run or audit:
+        candidates.append(DATA / "output" / f"{stem}.{lang}{suffix}")
     for candidate in candidates:
         if candidate.exists():
             return candidate
     return None
 
 
-def _audit_summary(path: Path) -> dict[str, Any] | None:
-    report = _json(DATA / "audit" / f"{path.stem}.json")
+def _audit_summary(path: Path, lang: str) -> dict[str, Any] | None:
+    report = read_audit_report(path, lang, DATA / "audit", suffix=".json")
     if not report:
         return None
     findings = report.get("findings") or []
     return {
+        "output": report.get("output"),
         "errors": report.get("errors", sum(1 for f in findings if f.get("severity") == "error")),
         "warnings": report.get(
             "warnings", sum(1 for f in findings if f.get("severity") == "warning")
@@ -217,12 +243,12 @@ def _audit_summary(path: Path) -> dict[str, Any] | None:
         "output_blocks": report.get("output_blocks", 0),
         "source_chapters": report.get("source_chapters", 0),
         "glossary_coverage": report.get("glossary_coverage", 1.0),
-        "time": _mtime_iso(DATA / "audit" / f"{path.stem}.json"),
+        "time": _mtime_iso(record_file(path, lang, DATA / "audit", suffix=".json")),
     }
 
 
-def _run_summary(path: Path) -> dict[str, Any] | None:
-    run = _json(run_log_path(path))
+def _run_summary(path: Path, lang: str) -> dict[str, Any] | None:
+    run = read_run_log(path, lang)
     if not run:
         return None
     return {
@@ -248,11 +274,15 @@ def _edited_after_build(memory_path: Path, created_at: Any) -> bool:
 
 
 def _memory_summary(path: Path, target_lang: str = "ru") -> dict[str, Any] | None:
-    memory_path = default_memory_path(path, target_lang)
+    memory_path = memory_file(path, target_lang)
     if not memory_path.exists():
         return None
     data = _yaml(memory_path)
     if data is None:
+        return None
+    if not source_matches(str(data.get("source") or ""), path):
+        # Память собрана по одноимённому файлу другой книги: карточка не должна
+        # показывать её как память этой книги.
         return None
     characters = data.get("characters") or []
     terms = data.get("terms") or []
@@ -270,9 +300,9 @@ def _memory_summary(path: Path, target_lang: str = "ru") -> dict[str, Any] | Non
     }
 
 
-def _fixes(path: Path) -> list[dict[str, Any]]:
-    log = fixes_log_path(path)
-    if not log.exists():
+def _fixes(path: Path, lang: str) -> list[dict[str, Any]]:
+    log = log_file(path, lang, "fixes")
+    if log is None:
         return []
 
     def read(candidate: Path) -> list[dict[str, Any]]:
@@ -296,7 +326,9 @@ def _fixes(path: Path) -> list[dict[str, Any]]:
     return records[-10:]
 
 
-def _mtime_iso(path: Path) -> str | None:
+def _mtime_iso(path: Path | None) -> str | None:
+    if path is None:
+        return None
     try:
         from datetime import datetime
 
@@ -305,22 +337,54 @@ def _mtime_iso(path: Path) -> str | None:
         return None
 
 
+def _epoch(value: Any) -> float | None:
+    """ISO-время журнала прогона как timestamp: сравнить со свежестью исходника."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return None
+
+
+# Файл исходника тронули спустя секунду после записи журнала — это не правка книги:
+# `finished` пишется с точностью до секунды, а перевод может кончиться раньше mtime.
+_STALE_TOLERANCE = 2.0
+
+
 def status_of(entry: BookEntry) -> str:
+    """Готова ли книга — по журналу прогона, а не по тому, что файл выхода есть.
+
+    Прогон с `--limit-chapters` или остановленный посреди книги даёт готовый EPUB
+    только на часть глав; перевод, сделанный до правки исходника, устарел. Оба
+    случая — не «переведена»: очередь с «пропускать готовые» иначе их пропускает.
+    Без журнала про книгу ничего не известно, даже если файл выхода существует:
+    это может быть перевод одноимённого файла.
+    """
+    run = entry.run or {}
+    stats = run.get("stats") or {}
     if entry.audit and entry.audit.get("errors", 0) > 0:
         return "attention"
-    stats = (entry.run or {}).get("stats") or {}
     if int(stats.get("failed") or 0) > 0:
         return "attention"
-    if entry.output:
-        return "translated"
-    if entry.run:
+    if not run:
+        return "partial" if entry.output else "new"
+    if run.get("cancelled") or stats.get("cancelled") or run.get("limit_chapters"):
         return "partial"
-    return "new"
+    if not entry.output:
+        return "partial"
+    done, total = int(stats.get("chapters") or 0), int(entry.chapters or 0)
+    if done and total and done < total:
+        return "partial"
+    finished = _epoch(run.get("finished"))
+    if finished is not None and entry.mtime > finished + _STALE_TOLERANCE:
+        return "stale"
+    return "translated"
 
 
 # Порядок в библиотеке: сначала то, что ещё не сделано, законченные — внизу.
 # Внутри группы — по дате добавления файла, свежие выше.
-_STATUS_ORDER = {"new": 0, "partial": 1, "attention": 2, "translated": 3}
+_STATUS_ORDER = {"new": 0, "partial": 1, "stale": 2, "attention": 3, "translated": 4}
 
 
 def sort_key(entry: BookEntry) -> tuple[int, float, str]:
@@ -340,11 +404,11 @@ def _scan_books() -> list[BookEntry]:
         except OSError:
             continue
         title, author = _metadata(path)
-        run = _run_summary(path)
+        run = _run_summary(path, config.target_lang)
         target_lang = (run or {}).get("target_lang") or config.target_lang
         source_lang = (run or {}).get("source_lang") or config.source_lang
-        output = _output_for(path, target_lang)
-        audit = _audit_summary(path)
+        audit = _audit_summary(path, target_lang)
+        output = _output_for(path, target_lang, run, audit)
         memory = _memory_summary(path, target_lang)
         entry = BookEntry(
             id=book_id(path),
@@ -361,7 +425,7 @@ def _scan_books() -> list[BookEntry]:
             audit=audit,
             run=run,
             memory=memory,
-            fixes=_fixes(path),
+            fixes=_fixes(path, target_lang),
             chapters=(audit or {}).get("source_chapters"),
             blocks=(audit or {}).get("source_blocks")
             or ((run or {}).get("stats") or {}).get("segments"),
@@ -500,25 +564,34 @@ def audit_report(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return _json(DATA / "audit" / f"{Path(entry.path).stem}.json") or None
+    return (
+        read_audit_report(entry.path, entry.target_lang, DATA / "audit", suffix=".json") or None
+    )
+
+
+def last_fix_path(entry: BookEntry, directory: Path | None = None) -> Path:
+    """Куда задача кладёт сводку последней правки; читает её карточка книги."""
+    return (directory or STUDIO_DIR) / f"{artifact_key(entry.path, entry.target_lang)}.last-fix.json"
 
 
 def last_fix(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return _json(STUDIO_DIR / f"{Path(entry.path).stem}.last-fix.json") or None
+    return _json(last_fix_path(entry)) or None
 
 
 def memory_data(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    path = default_memory_path(entry.path, entry.target_lang)
+    path = memory_file(entry.path, entry.target_lang)
     if not path.exists():
         return None
     data = _yaml(path)
     if data is None:
+        return None
+    if not source_matches(str(data.get("source") or ""), entry.path):
         return None
     return {
         "path": str(path),
@@ -635,17 +708,60 @@ def _cover_items(book):
         yield images[0]
 
 
+def cover_tag(entry: BookEntry) -> str:
+    """Метка исходника в имени обложки: файл заменили тем же именем — кэш другой.
+
+    Без метки обложка переживает книгу: `book_id` строится из пути, а на
+    `max-age=86400` браузер держит вчерашний файл, даже когда на диске уже
+    другая книга.
+    """
+    return f"{int(entry.mtime)}-{entry.size}"
+
+
+def _drop(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _publish(temporary: Path, target: Path) -> Path:
+    """Публикация одним `os.replace`: половину файла никто не должен увидеть."""
+    try:
+        os.replace(temporary, target)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+    return target
+
+
 def cover_path(identifier: str) -> Path | None:
     entry = resolve(identifier)
     if entry is None:
         return None
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
-    missing = COVERS_DIR / f"{entry.id}.none"
-    for existing in COVERS_DIR.glob(f"{entry.id}.*"):
-        if existing != missing:
-            return existing
-    if missing.exists():
-        return None
+    tag = cover_tag(entry)
+    prefix = f"{entry.id}."
+    wanted = f"{entry.id}.{tag}"
+    found: Path | None = None
+    stale: list[Path] = []
+    try:
+        siblings = list(COVERS_DIR.iterdir())
+    except OSError:
+        siblings = []
+    for existing in siblings:
+        if not existing.name.startswith(prefix):
+            continue
+        if existing.name.endswith(".part"):
+            stale.append(existing)  # недопечатанный остаток прошлого раза
+        elif existing.name.startswith(wanted):
+            found = existing
+        else:
+            stale.append(existing)
+    if found is not None:
+        _drop(stale)
+        return None if found.name.endswith(".none") else found
     source = Path(entry.path)
     try:
         book = epub.read_epub(str(source))
@@ -662,10 +778,20 @@ def cover_path(identifier: str) -> Path | None:
         suffix = Path(item.get_name() or "").suffix.lower() or ".jpg"
         if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
             suffix = ".jpg"
-        target = COVERS_DIR / f"{entry.id}{suffix}"
-        target.write_bytes(content)
+        temporary = COVERS_DIR / f"{wanted}{suffix}.part"
+        try:
+            temporary.write_bytes(content)
+            target = _publish(temporary, COVERS_DIR / f"{wanted}{suffix}")
+        except OSError:
+            continue
+        _drop(stale)
         return target
-    missing.write_text("", encoding="utf-8")
+    missing = COVERS_DIR / f"{wanted}.none"
+    try:
+        missing.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    _drop(stale)
     return None
 
 
@@ -710,20 +836,33 @@ def import_book(source: str | Path) -> tuple[Path, bool]:
             return existing, True
     destination.parent.mkdir(parents=True, exist_ok=True)
     index = 1
-    while destination.exists():
-        destination = INPUT_DIR / f"{path.stem} ({index}){path.suffix}"
+    target = destination
+    while target.exists():
+        target = INPUT_DIR / f"{path.stem} ({index}){path.suffix}"
         index += 1
-    destination.write_bytes(path.read_bytes())
+    # Копия идёт во временный файл и публикуется одним `os.replace`: оборвавшаяся
+    # закачка не оставляет в библиотеке обрезанную книгу, а имя к моменту
+    # публикации занято только нашей копией.
+    temporary = INPUT_DIR / f".{target.name}.{os.getpid()}.part"
+    try:
+        with path.open("rb") as reader, temporary.open("xb") as writer:
+            shutil.copyfileobj(reader, writer, 1 << 20)
+            writer.flush()
+            os.fsync(writer.fileno())
+        _publish(temporary, target)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
     reset_index()
-    return destination, False
+    return target, False
 
 
 def issues_file(identifier: str) -> str | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    path = fix_issues_log_path(entry.path)
-    return str(path) if path.exists() else None
+    path = log_file(entry.path, entry.target_lang, "fix-issues", owner=entry.run or {})
+    return str(path) if path else None
 
 
 def memory_summary(identifier: str) -> dict[str, Any] | None:

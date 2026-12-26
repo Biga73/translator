@@ -11,7 +11,8 @@ from ..documents.epub import Chapter
 from ..documents.inline import strip_tokens
 from ..llm.client import LlamaClient
 from ..llm.prompts import lang_name
-from .book import BookMemory, memory_from_dict
+from ..quality.runlog import artifact_key, same_file
+from .book import BookMemory, load_memory, memory_from_dict
 
 MATERIAL_BUDGET = 48_000
 PER_CHAPTER_CAP = 1_600
@@ -62,14 +63,65 @@ BOOK MATERIAL (chapter excerpts):
 
 
 def default_memory_path(document_path: str | Path, target_lang: str = "ru") -> Path:
+    """Куда класть память книги: имя с форматом файла и языком перевода."""
+    return PROJECT_ROOT / "data" / "memory" / f"{artifact_key(document_path, target_lang)}.yaml"
+
+
+def memory_file(document_path: str | Path, target_lang: str = "ru") -> Path:
+    """Файл памяти для чтения: новый ключ, иначе одно из прежних имён книги.
+
+    Старых имён два — без языка (`book.yaml`, только для ru) и без формата
+    (`book.ru.yaml`). Пересобранный всегда уходит под новый ключ, поэтому
+    чужой файл остаётся нетронутым: чья это память, решает `load_book_memory`.
+    """
     base = PROJECT_ROOT / "data" / "memory"
+    keyed = default_memory_path(document_path, target_lang)
+    if keyed.exists():
+        return keyed
     stem = Path(document_path).stem
+    legacy = base / f"{stem}.{target_lang}.yaml"
+    if legacy.exists():
+        return legacy
     if target_lang == "ru":
-        # Память старых en-ru книг лежит без языка в имени: не теряем её.
         legacy = base / f"{stem}.yaml"
         if legacy.exists():
             return legacy
-    return base / f"{stem}.{target_lang}.yaml"
+    return keyed
+
+
+def source_matches(recorded: str, document_path: str | Path) -> bool:
+    """Записанное в артефакте имя книги — про этот файл, а не про одноимённый другой.
+
+    Анализатор пишет в память имя книги без папки, поэтому сверяем имя; если там
+    всё же путь — сверяем путь целиком. Пустая строка — память из версии до
+    появления поля: считаем своей, иначе вся собранная память стала бы чужой.
+    """
+    if not recorded:
+        return True
+    book = Path(document_path)
+    if "/" in recorded or "\\" in recorded:
+        return same_file(recorded, book)
+    return Path(recorded).name.casefold() == book.name.casefold()
+
+
+def memory_belongs_to(memory: BookMemory | None, document_path: str | Path) -> bool:
+    """Память собрана по этой книге, а не по файлу с таким же именем."""
+    return memory is None or source_matches(memory.source, document_path)
+
+
+def load_book_memory(
+    path: str | Path, document_path: str | Path, progress=None
+) -> BookMemory | None:
+    """Память книги: чужую (собранный по одноимённому файлу) не подмешиваем."""
+    memory = load_memory(path)
+    if memory is not None and not memory_belongs_to(memory, document_path):
+        if progress:
+            progress(
+                f"  Внимание: память {Path(path).name} собрана по файлу "
+                f"{Path(memory.source).name} — не подмешиваю"
+            )
+        return None
+    return memory
 
 
 def file_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:

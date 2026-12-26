@@ -19,6 +19,7 @@ import translator.cli as cli
 from translator.cli import main
 from translator.config import Config, load_config, server_spec
 from translator.pipeline.runner import Stats
+from translator.quality import runlog
 
 from test_repair import FakeClient, prepare_book, write_book
 
@@ -100,13 +101,17 @@ def runner_parallel(monkeypatch):
 
 @pytest.fixture
 def logs(tmp_path, monkeypatch):
-    """Журналы прогона — в тестовый каталог, а не в data/reports репозитория."""
-    monkeypatch.setattr(cli, "run_log_path", lambda path: tmp_path / "book.run.json")
-    monkeypatch.setattr(cli, "issues_log_path", lambda path: tmp_path / "book.issues.jsonl")
-    monkeypatch.setattr(cli, "fixes_log_path", lambda path: tmp_path / "book.fixes.jsonl")
-    monkeypatch.setattr(cli, "fix_issues_log_path", lambda path: tmp_path / "book.fix.issues.jsonl")
+    """Журналы прогона — в тестовый каталог, а не в data/reports репозитория.
+
+    Имена файлов при этом настоящие: `<имя>.<формат>.<язык>.*`, иначе тест не
+    заметит, что книга с таким же stem в другом формате пишет в тот же журнал.
+    """
+    monkeypatch.setattr(runlog, "reports_dir", lambda: tmp_path)
     monkeypatch.setattr(cli, "reports_dir", lambda: tmp_path)
     return tmp_path
+
+
+RUN = "book.epub.ru.run.json"
 
 
 def test_translate_takes_ctx_and_slots_from_the_model_profile(tmp_path, logs, serving, runner_parallel):
@@ -257,12 +262,13 @@ def test_eval_stays_serial_even_when_the_profile_asks_for_slots(tmp_path, servin
 
 def test_fix_adopts_the_profile_of_the_model_from_the_run_log(tmp_path, logs, serving, runner_parallel):
     source, output, database, _blocks, _second, _report, report_json = prepare_book(tmp_path)
-    (logs / "book.run.json").write_text(
+    (logs / RUN).write_text(
         json.dumps(
             {
                 "model": BIG,
                 "think": None,
                 "tm": str(database),
+                "source": str(source),
                 "source_lang": "en",
                 "target_lang": "ru",
                 "glossary": None,
@@ -368,7 +374,7 @@ def test_run_log_records_the_serving_mode_of_the_run(tmp_path, logs, serving):
     )
 
     assert code == 0
-    record = json.loads((logs / "book.run.json").read_text(encoding="utf-8"))
+    record = json.loads((logs / RUN).read_text(encoding="utf-8"))
     assert record["model"] == TUNED
     assert record["serving"] == {
         "ctx": 4096,
@@ -410,7 +416,7 @@ def test_flags_beat_the_profile_in_the_run_log_too(tmp_path, logs, serving):
     )
 
     assert code == 0
-    record = json.loads((logs / "book.run.json").read_text(encoding="utf-8"))
+    record = json.loads((logs / RUN).read_text(encoding="utf-8"))
     assert (record["serving"]["ctx"], record["serving"]["parallel"]) == (6000, 1)
     assert record["serving"]["kv_type"] == "f16", "флаг не сбрасывает остальной профиль"
 
