@@ -9,9 +9,9 @@ from ..verbatim import is_verbatim, same_translation
 CHUNK_MARKER_RE = re.compile(r"\[\[\d+\]\]")
 INLINE_TOKEN_RE = re.compile(r"⟦/?\d+⟧")
 # Настоящий отказ — это мета-текст про сам перевод: шаблонная фраза стоит в
-# начале ответа и называет задачу («translate», «перевести», «текст»). В прозе
-# «К сожалению, я не могу…» обычна («Unfortunately, I can’t—»), поэтому в
-# середине ответа и без упоминания перевода она ничего не значит.
+# начале ответа и в той же фразе называет задачу («translate», «перевести»,
+# «текст»). В прозе «К сожалению, я не могу…» обычна («Unfortunately, I can’t—»),
+# поэтому в середине ответа и без упоминания перевода она ничего не значит.
 REFUSAL_LEAD_RE = re.compile(
     r"^\W*(?:"
     r"i(?:'m| am)?\s+(?:very\s+)?(?:sorry|unable|cannot|can['’]t|won['’]t|will not)"
@@ -21,9 +21,11 @@ REFUSAL_LEAD_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+# «книг» из списка убран: в книгах это слово в каждой второй реплике
+# («бухгалтерских книг»), а отказ без слова о переводе ловится и без него.
 REFUSAL_TASK_RE = re.compile(
     r"translat|passage|excerpt|the text|this text"
-    r"|переве|текст|отрывок|фрагмент|книг",
+    r"|переве|текст|отрывок|фрагмент",
     re.IGNORECASE,
 )
 AI_IDENTITY_RE = re.compile(
@@ -58,6 +60,13 @@ def _plain(text: str) -> str:
     return _normalized(INLINE_TOKEN_RE.sub("", text))
 
 
+def _opening(text: str, limit: int = 200) -> str:
+    """Первая фраза ответа — там, где у отказа стоит слово о переводе."""
+    head = text[:limit]
+    match = re.search(r"[!?…]|[.](?=\s|$)", head)
+    return head[: match.end()] if match else head
+
+
 def translation_problem(
     source: str, translation: str, keep: Iterable[str] = ()
 ) -> str | None:
@@ -88,7 +97,7 @@ def _refused(source: str, text: str) -> bool:
     plain_source = _plain(source)
     if not CYRILLIC_RE.search(text) and not CYRILLIC_RE.search(plain_source):
         return True
-    if not REFUSAL_TASK_RE.search(text):
+    if not REFUSAL_TASK_RE.search(_opening(text)):
         return False
     # Такая же конструкция в исходнике — реплика персонажа, её перевод и есть.
     return not (

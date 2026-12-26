@@ -103,6 +103,26 @@ def test_refusal_words_in_translated_prose_are_not_a_refusal():
     assert translation_problem(source, target) is None
 
 
+def test_dialogue_lead_with_task_word_in_next_sentence_is_allowed():
+    # Реплика «Не могу сказать.» открывает блок, а слово из списка отказов
+    # («текст») встречается дальше — в пересказе того, что герой сделал.
+    source = (
+        "“Can’t tell you.” He took out a sheet torn from the accounting text "
+        "and pushed the pile of notes across the table."
+    )
+    target = (
+        "— Не могу сказать. Он достал листок, оторванный от бухгалтерского "
+        "текста, и придвинул стопку купюр через стол."
+    )
+    assert translation_problem(source, target) is None
+
+
+def test_book_word_alone_is_not_a_task_word():
+    assert translation_problem(
+        "“I can’t remember the price.”", "— Не могу вспомнить цену этих книг."
+    ) is None
+
+
 def test_verbatim_blocks_are_recognised():
     assert is_verbatim("44")
     assert is_verbatim("v3.1")
