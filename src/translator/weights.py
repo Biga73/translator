@@ -106,6 +106,17 @@ def llama_asset(tag: str, variant: str) -> tuple[str, str]:
     return asset, GH_RELEASE.format(tag=tag, asset=asset)
 
 
+def _weight_subdir(source: str) -> str:
+    """Папка источника внутри каталога выгрузки.
+
+    Разные репозитории умеют называть файл одинаково (`model.gguf`): без папки
+    второй закачанный вес перезаписал бы первый, и оба пути в конфиге сошлись
+    бы в один файл. Имя источника переносит эту разницу в путь.
+    """
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", source)
+    return slug.strip("._-") or "weights"
+
+
 def collect(
     cfg: Config,
     *,
@@ -141,14 +152,16 @@ def collect(
             source = profile.get("draft_source" if field == "draft" else "source")
             if not raw or not source:
                 continue
+            file_name = Path(str(raw)).name
+            landed = target_dir / _weight_subdir(str(source)) / file_name
             items.append(
                 WeightItem(
                     name=name,
                     kind="gguf",
-                    url=HF_RESOLVE.format(repo=source, name=Path(str(raw)).name),
+                    url=HF_RESOLVE.format(repo=source, name=file_name),
                     source=str(source),
-                    target=target_dir / Path(str(raw)).name,
-                    artifact=target_dir / Path(str(raw)).name,
+                    target=landed,
+                    artifact=landed,
                     current=resolve_path(raw),
                     section=name,
                     field=field,
@@ -358,34 +371,85 @@ def _adopt_complete_part(
     return item.artifact
 
 
+def _rollback(moved: list[tuple[Path, Path | None]]) -> bool:
+    """Вернуть bin/ к прежнему виду. False — откат не дошёл до конца."""
+    for destination, saved in reversed(moved):
+        try:
+            if saved is None:
+                if destination.is_dir():
+                    shutil.rmtree(destination)
+                else:
+                    destination.unlink(missing_ok=True)
+                continue
+            if destination.is_dir():
+                shutil.rmtree(destination)
+            os.replace(saved, destination)
+        except OSError:
+            return False
+    return True
+
+
 def unpack_binary(item: WeightItem) -> Path:
-    """Разложить архив llama.cpp в bin/ и убрать сам архив."""
+    """Разложить архив llama.cpp в bin/ и убрать сам архив.
+
+    Установка поэтапная: архив распаковывается в соседнюю папку внутри bin/
+    (тот же том — переименования вместо копирования), и только затем файлы
+    переезжают на место, причём прежние предварительно уезжают в бэкап. Сбой на
+    занятом DLL откатывает всё сделанное: bin/ остаётся целиком старым или
+    целиком новым, без смешанного пакета. Архив удаляется только после
+    успешной установки.
+    """
     if not item.artifact.is_file():
         raise WeightsError(f"{item.label}: архив не скачан — {item.artifact}")
     item.target.parent.mkdir(parents=True, exist_ok=True)
+    keep_backup = False
     with zipfile.ZipFile(item.artifact) as bundle:
         members = [m for m in bundle.namelist() if not m.endswith("/")]
         if not members:
             raise WeightsError(f"{item.label}: в архиве пусто")
-        with tempfile.TemporaryDirectory() as scratch:
-            bundle.extractall(scratch)
-            payload = Path(scratch) / Path(members[0]).parts[0]
+        stage = Path(tempfile.mkdtemp(prefix=".install-", dir=item.target.parent))
+        backup = Path(tempfile.mkdtemp(prefix=".backup-", dir=item.target.parent))
+        try:
+            bundle.extractall(stage)
+            payload = stage / Path(members[0]).parts[0]
             if not payload.is_dir():
-                payload = Path(scratch)
+                payload = stage
             exe = payload / "llama-server.exe"
             if not exe.is_file():
                 found = sorted(payload.rglob("llama-server.exe"))
                 if not found:
                     raise WeightsError(f"{item.label}: в архиве нет llama-server.exe")
                 exe = found[0]
+            try:
+                moved: list[tuple[Path, Path | None]] = []
+                for entry in sorted(exe.parent.iterdir()):
+                    destination = item.target.parent / entry.name
+                    saved = None
+                    if destination.exists() or destination.is_symlink():
+                        saved = backup / entry.name
+                        os.replace(destination, saved)
+                    # Запись до рискованного переноса: сорвавшийся шаг обязан
+                    # попасть в откат, иначе прежний файл остаётся в бэкапе.
+                    moved.append((destination, saved))
+                    os.replace(entry, destination)
+            except OSError as exc:
+                if not _rollback(moved):
+                    keep_backup = True
+                    raise WeightsError(
+                        f"{item.label}: установка сорвалась ({exc}), откат не дошёл "
+                        f"до конца — прежние файлы остались в {backup}"
+                    ) from exc
+                raise WeightsError(
+                    f"{item.label}: пакет не заменён ({exc}); закройте llama-server "
+                    f"и повторите команду — архив сохранён"
+                ) from exc
             # У релиза файлы лежат в своей папке, а конфиг ждёт бинарник прямо в bin/.
-            for entry in exe.parent.iterdir():
-                destination = item.target.parent / entry.name
-                if destination.is_dir():
-                    shutil.rmtree(destination, ignore_errors=True)
-                elif destination.exists():
-                    destination.unlink()
-                shutil.move(str(entry), str(destination))
+            if not item.target.is_file():
+                raise WeightsError(f"{item.label}: распаковка не дала llama-server.exe")
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+            if not keep_backup:
+                shutil.rmtree(backup, ignore_errors=True)
     if not item.target.is_file():
         raise WeightsError(f"{item.label}: распаковка не дала llama-server.exe")
     item.artifact.unlink(missing_ok=True)
@@ -437,12 +501,28 @@ def _human(size: int) -> str:
     return f"{size / 1024 ** 2:.0f} МБ"
 
 
+def _yaml_scalar(value: str) -> str:
+    """YAML-скаляр без лишних кавычек: в одинарных, только когда без них нельзя."""
+    if (
+        value
+        and value == value.strip()
+        and "#" not in value
+        and ": " not in value
+        and not value.startswith(("!", "&", "*", "?", "|", ">", "%", "@", "`", "'", '"', "[", "]", "{", "}", ","))
+    ):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
 def rewrite_config(config_path: Path, item: WeightItem) -> str | None:
     """Прописать скачанный путь в конфиг, не трогая комментарии.
 
     Меняется только тогда, когда прежний путь не существует: машина с весами на
     другом диске остаётся нетронутой. Правка построчная, поэтому порядок ключей,
-    отступы, перевода строк и комментарии остаются как были.
+    отступы, переводы строк и комментарии остаются как были — в том числе
+    inline-комментарий переписываемой строки. Запись идёт в соседний временный
+    файл, и готовый результат переименованием подменяет оригинал: обрыв или
+    переполнение диска не оставляют усечённый конфиг.
     """
     if item.current and item.current.is_file():
         return None
@@ -450,9 +530,10 @@ def rewrite_config(config_path: Path, item: WeightItem) -> str | None:
     # newline="": без него universal newlines съел бы CRLF рабочего дерева Windows.
     with config_path.open("r", encoding="utf-8", newline="") as source:
         lines = source.readlines()
-    pattern = re.compile(r"^(\s*)" + re.escape(item.field) + r":\s*([^\s#]+)")
+    pattern = re.compile(r"^(\s*)" + re.escape(item.field) + r":\s*[^\s#]+(\s*#.*)?$")
     depth = -1
     inside = item.section is None
+    replaced = False
     for index, line in enumerate(lines):
         body = line.rstrip("\r\n")
         if item.section is not None:
@@ -467,16 +548,26 @@ def rewrite_config(config_path: Path, item: WeightItem) -> str | None:
             if body.strip() and indent <= depth:
                 inside = False
                 continue
-        match = pattern.match(line)
+        match = pattern.match(body)
         if not match:
             continue
-        indent = match.group(1)
         ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-        lines[index] = f"{indent}{item.field}: {value}{ending}"
+        comment = (match.group(2) or "").rstrip("\r\n")
+        lines[index] = f"{match.group(1)}{item.field}: {_yaml_scalar(value)}{comment}{ending}"
+        replaced = True
+        break
+    if not replaced:
+        raise WeightsError(f"{item.label}: в конфиге не нашлась строка '{item.field}'")
+    tmp = config_path.with_name(config_path.name + ".weights.tmp")
+    try:
         # newline="" — иначе Windows перевёл бы уже готовые переводы строк дважды.
-        config_path.write_text("".join(lines), encoding="utf-8", newline="")
-        return f"{item.field}: {value}"
-    raise WeightsError(f"{item.label}: в конфиге не нашлась строка '{item.field}'")
+        with tmp.open("w", encoding="utf-8", newline="") as sink:
+            sink.write("".join(lines))
+        os.replace(tmp, config_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return f"{item.field}: {value}"
 
 
 def _config_value(target: Path) -> str:

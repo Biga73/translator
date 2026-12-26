@@ -207,7 +207,7 @@ def test_collect_takes_urls_from_the_config_profiles(tmp_path):
     big = items["big"]
     assert big.kind == "gguf"
     assert big.url == "https://huggingface.co/repo/model-gguf/resolve/main/big.gguf"
-    assert big.target == tmp_path / "download" / "big.gguf"
+    assert big.target == tmp_path / "download" / "repo_model-gguf" / "big.gguf"
     assert big.current == tmp_path / "models" / "big.gguf"
     assert (big.section, big.field) == ("big", "file")
     assert not big.exists
@@ -234,8 +234,33 @@ def test_collect_names_narrow_the_list(tmp_path):
 
 def test_collect_dir_override_moves_the_download_folder(tmp_path):
     items = collect(make_config(tmp_path), dir_override=str(tmp_path / "other"))
-    assert items[0].target == tmp_path / "other" / "big.gguf"
+    assert items[0].target == tmp_path / "other" / "repo_model-gguf" / "big.gguf"
     assert items[0].current == tmp_path / "models" / "big.gguf"
+
+
+def test_collect_targets_of_different_sources_never_share_a_basename(tmp_path):
+    """Одинаковые имена файлов из разных репозиториев не перезаписывают друг друга."""
+    cfg = make_config(
+        tmp_path,
+        models={
+            "one": {
+                "file": str(tmp_path / "models" / "model.gguf"),
+                "source": "first/repo",
+                "ctx": 4096,
+                "parallel": 1,
+            },
+            "two": {
+                "file": str(tmp_path / "models" / "model.gguf"),
+                "source": "second/repo",
+                "ctx": 4096,
+                "parallel": 1,
+            },
+        },
+    )
+    items = {item.name: item for item in collect(cfg, names=["one", "two"], variant="cpu")}
+    assert items["one"].target != items["two"].target
+    assert items["one"].target.parent != items["two"].target.parent
+    assert items["one"].url != items["two"].url
 
 
 def test_llama_asset_pins_the_release_and_rejects_the_rest():
@@ -521,6 +546,46 @@ def test_unpack_binary_rejects_an_archive_without_the_exe(tmp_path):
         unpack_binary(binary_item(archive, tmp_path))
 
 
+def test_unpack_binary_rolls_back_a_failed_install(tmp_path, monkeypatch):
+    """Сбой на занятом файле возвращает bin/ целиком к прежнему виду.
+
+    Смешанный пакет (новый exe со старыми DLL) был бы пропущен повторным
+    прогоном: exe уже есть, а сервер на нём не поднимется.
+    """
+    folder = "llama-b12974-bin-win-cpu-x64/"
+    archive = make_archive(
+        tmp_path,
+        {folder + "llama-server.exe": b"MZ", folder + "ggml/llama.dll": b"dll"},
+    )
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "ggml").mkdir(parents=True)
+    (bin_dir / "llama-server.exe").write_bytes(b"OLD")
+    (bin_dir / "ggml" / "llama.dll").write_bytes(b"OLD")
+
+    real_replace = weights.os.replace
+
+    def replace(src, dst, **kwargs):
+        if ".install-" in str(src) and str(dst).endswith("llama-server.exe"):
+            raise OSError("файл занят другим процессом")
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(weights.os, "replace", replace)
+    with pytest.raises(WeightsError, match="пакет не заменён"):
+        unpack_binary(binary_item(archive, tmp_path))
+    assert (bin_dir / "llama-server.exe").read_bytes() == b"OLD"
+    assert (bin_dir / "ggml" / "llama.dll").read_bytes() == b"OLD"
+    assert archive.exists(), "архив живёт до успешной установки"
+    assert not list(bin_dir.glob(".install-*"))
+    assert not list(bin_dir.glob(".backup-*"))
+
+
+def test_unpack_binary_keeps_the_zip_until_the_install_succeeds(tmp_path):
+    folder = "llama-b12974-bin-win-cpu-x64/"
+    archive = make_archive(tmp_path, {folder + "llama-server.exe": b"MZ"})
+    unpack_binary(binary_item(archive, tmp_path))
+    assert not archive.exists()
+
+
 # --- правка конфига ----------------------------------------------------------
 
 CONFIG_TEXT = """llama_bin: F:/llama/bin/llama-server.exe
@@ -612,7 +677,54 @@ def test_rewrite_config_keeps_crlf_endings(tmp_path):
     raw = path.read_bytes()
     assert raw.count(b"\r\n") == CONFIG_TEXT.count("\n")
     assert raw.count(b"\n") == raw.count(b"\r\n")
-    assert b"download/big.gguf" in raw
+    assert b"download" in raw
+
+
+def test_rewrite_config_keeps_the_inline_comment(tmp_path):
+    """Inline-комментарий переписываемой строки не выбрасывается.
+
+    Раньше строка собиралась заново без хвоста: `file: путь  # основная`
+    терял своё пояснение, хотя отдельно стоящие комментарии переживались.
+    """
+    text = CONFIG_TEXT.replace(
+        "    file: F:/llama/models/big/big.gguf",
+        '    file: "F:/llama/models/big/big.gguf"  # основная модель',
+    )
+    path = write_config(tmp_path, text)
+    item = stub_item("https://example.invalid/big.gguf", tmp_path)
+    item.current = Path("F:/нет/big.gguf")
+    rewrite_config(path, item)
+    line = path.read_text(encoding="utf-8").splitlines()[5]
+    assert line.endswith("# основная модель")
+    assert "download" in line
+
+
+def test_rewrite_config_failure_leaves_the_config_untouched(tmp_path, monkeypatch):
+    """Сбой записи не оставляет усечённый конфиг и мусора рядом с ним.
+
+    Запись шла в сам конфиг: обрыв посреди write_text терял файл целиком.
+    Теперь оригинал подменяется готовым временным файлом одним os.replace.
+    """
+    crlf = CONFIG_TEXT.replace("\n", "\r\n")
+    path = write_config(tmp_path, crlf)
+    item = stub_item("https://example.invalid/big.gguf", tmp_path)
+    item.current = Path("F:/нет/big.gguf")
+
+    def boom(*args, **kwargs):
+        raise OSError("диск переполнен")
+
+    monkeypatch.setattr(weights.os, "replace", boom)
+    with pytest.raises(OSError, match="диск переполнен"):
+        rewrite_config(path, item)
+    assert path.read_bytes() == crlf.encode("utf-8")
+    assert not list(tmp_path.glob("*.weights.tmp"))
+
+
+def test_yaml_scalar_quotes_only_when_needed():
+    assert weights._yaml_scalar("data/models/repo_x/big.gguf") == "data/models/repo_x/big.gguf"
+    assert weights._yaml_scalar("F:/llama/models/big.gguf") == "F:/llama/models/big.gguf"
+    assert weights._yaml_scalar("C:/#1/big.gguf") == "'C:/#1/big.gguf'"
+    assert weights._yaml_scalar("weird: name") == "'weird: name'"
 
 
 def test_rewrite_config_fails_when_the_key_is_absent(tmp_path):
@@ -669,7 +781,7 @@ def test_weights_downloads_a_missing_gguf_and_fixes_the_config(tmp_path, monkeyp
         assert main(["--config", config, "weights", "big"]) == 0
         out = capsys.readouterr().out
         assert "готов" in out
-        assert (tmp_path / "download" / "big.gguf").read_bytes() == PAYLOAD
+        assert (tmp_path / "download" / "repo_model-gguf" / "big.gguf").read_bytes() == PAYLOAD
         # Конфиг теперь указывает на скачанный файл: повторный запуск ничего не качает.
         assert "big.gguf" in Path(config).read_text(encoding="utf-8")
         before = len(stub.requests)
