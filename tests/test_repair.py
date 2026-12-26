@@ -46,9 +46,9 @@ class FakeClient:
         self.calls += 1
         markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
         if markers:
-            text = "\n".join(f"[[{number}]] RU:{content}" for number, content in markers)
+            text = "\n".join(f"[[{number}]] РУ:{content}" for number, content in markers)
         else:
-            text = "RU:" + user.strip().splitlines()[-1]
+            text = "РУ:" + user.strip().splitlines()[-1]
         return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
 
 
@@ -173,7 +173,7 @@ def test_fix_retranslates_only_invalidated_block(tmp_path, monkeypatch):
     assert after.errors == []
 
     tm = TranslationMemory(database)
-    assert tm.get(blocks[0], "en", "ru") == "RU:" + blocks[0]
+    assert tm.get(blocks[0], "en", "ru") == "РУ:" + blocks[0]
     assert tm.get(blocks[1], "en", "ru") == second_translation
     tm.close()
 
@@ -195,14 +195,14 @@ def prepare_gapped_book(tmp_path, cached_blocks: int) -> tuple:
     source = tmp_path / "gapped.epub"
     write_book(source, blocks)
     document = EpubDocument(source)
-    document.chapters[0].apply([f"RU:{block}" for block in blocks])
+    document.chapters[0].apply([f"РУ:{block}" for block in blocks])
     output = tmp_path / "gapped.ru.epub"
     document.save(output)
 
     database = tmp_path / "gapped.sqlite3"
     tm = TranslationMemory(database)
     for block in blocks[:cached_blocks]:
-        tm.put(block, f"RU:{block}", "en", "ru")
+        tm.put(block, f"РУ:{block}", "en", "ru")
     tm.commit()
     tm.close()
 
@@ -400,14 +400,14 @@ def test_fix_preserves_blocks_outside_selection(tmp_path, monkeypatch):
     source = tmp_path / "manual.epub"
     write_book(source, blocks)
     document = EpubDocument(source)
-    document.chapters[0].apply([f"RU:{blocks[0]}", "Ручная правка второго абзаца."])
+    document.chapters[0].apply([f"РУ:{blocks[0]}", "Ручная правка второго абзаца."])
     output = tmp_path / "manual.ru.epub"
     document.save(output)
 
     database = tmp_path / "manual.sqlite3"
     tm = TranslationMemory(database)
-    tm.put(blocks[0], f"RU:{blocks[0]}", "en", "ru")
-    tm.put(blocks[1], f"RU:{blocks[1]}", "en", "ru")
+    tm.put(blocks[0], f"РУ:{blocks[0]}", "en", "ru")
+    tm.put(blocks[1], f"РУ:{blocks[1]}", "en", "ru")
     tm.commit()
     tm.close()
 
@@ -436,8 +436,63 @@ def test_fix_preserves_blocks_outside_selection(tmp_path, monkeypatch):
 
     assert code == 0
     texts = EpubDocument(output).chapters[0].texts()
-    assert texts[0] == f"RU:{blocks[0]}"
+    assert texts[0] == f"РУ:{blocks[0]}"
     assert texts[1] == "Ручная правка второго абзаца."
+
+
+def test_fix_never_overwrites_a_translation_with_the_source(tmp_path, monkeypatch):
+    class EchoClient:
+        def chat(self, system: str, user: str) -> ChatResult:
+            markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
+            if markers:
+                text = "\n".join(f"[[{number}]] {content}" for number, content in markers)
+            else:
+                text = user.strip().splitlines()[-1]
+            return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+    block = "The first sentence is long enough to look like prose to the audit checks."
+    previous = "Прежний перевод этого блока, правка по нему не требовалась."
+    source = tmp_path / "regress.epub"
+    write_book(source, [block])
+    document = EpubDocument(source)
+    document.chapters[0].apply([previous])
+    output = tmp_path / "regress.ru.epub"
+    document.save(output)
+
+    database = tmp_path / "regress.sqlite3"
+    tm = TranslationMemory(database)
+    tm.put(block, previous, "en", "ru")
+    tm.commit()
+    tm.close()
+
+    report_json = tmp_path / "regress.audit.json"
+    write_json(
+        report_json,
+        {"findings": [{"chapter": 0, "block": 0, "kind": "числа", "severity": "error"}]},
+    )
+    monkeypatch.setattr("translator.cli._llm_client", lambda *args, **kwargs: EchoClient())
+    _patch_fix_paths(monkeypatch, tmp_path)
+
+    code = main(
+        [
+            "fix",
+            str(source),
+            "--output",
+            str(output),
+            "--db",
+            str(database),
+            "--report",
+            str(report_json),
+        ]
+    )
+
+    assert code == 0
+    # Отклонённый кандидат не превращает предупреждение в ошибку: в книге остаётся
+    # русский текст, а восстановленная строка TM спасает следующий прогон от запроса.
+    assert EpubDocument(output).chapters[0].texts() == [previous]
+    restored = TranslationMemory(database)
+    assert restored.get(block, "en", "ru") == previous
+    restored.close()
 
 
 def test_fix_restores_inline_link_from_source(tmp_path, monkeypatch):
@@ -501,7 +556,7 @@ class DigitDroppingClient:
         drop = self.calls == 1
 
         def render(content: str) -> str:
-            return "RU:" + (re.sub(r"\d+", "", content) if drop else content)
+            return "РУ:" + (re.sub(r"\d+", "", content) if drop else content)
 
         markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
         if markers:
@@ -509,7 +564,7 @@ class DigitDroppingClient:
                 f"[[{number}]] {render(content)}" for number, content in markers
             )
         else:
-            text = "RU:" + user.strip().splitlines()[-1]
+            text = "РУ:" + user.strip().splitlines()[-1]
         return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
 
 

@@ -328,6 +328,94 @@ def test_glossary_matches_inflected_translation(tmp_path):
     assert report.glossary_matched == report.glossary_mentioned == 2
 
 
+def write_raw(path, html: str, identifier: str) -> None:
+    book = epub.EpubBook()
+    book.set_identifier(identifier)
+    book.set_title("Raw Book")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Chapter", file_name="ch1.xhtml", lang="en")
+    chapter.content = html
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
+
+
+def audit_raw(tmp_path, source_html: str, output_html: str):
+    source = tmp_path / "source-raw.epub"
+    target = tmp_path / "target-raw.epub"
+    write_raw(source, source_html, "source-raw")
+    write_raw(target, output_html, "target-raw")
+    return audit_books(source, target)
+
+
+def inline_severity(report) -> str | None:
+    for finding in report.findings:
+        if finding.kind == "inline-разметка":
+            return finding.severity
+    return None
+
+
+def test_lost_link_or_image_is_an_error(tmp_path):
+    # Пропавший узел, который текстом не выразить, правка обязана увидеть как
+    # ошибку: она собирает inline-узлы по шаблону исходника и может вернуть его.
+    source = '<p>See <a href="ch2.xhtml">the map</a> and read the note.</p>'
+    lost = "<p>Посмотрите карту и прочитайте заметку.</p>"
+    report = audit_raw(tmp_path, source, lost)
+    assert inline_severity(report) == "error"
+
+    source_image = '<p>Figure <img src="i.png" alt="pic"/> follows below here.</p>'
+    report = audit_raw(tmp_path, source_image, "<p>Рисунок приведён ниже.</p>")
+    assert inline_severity(report) == "error"
+
+
+def test_lost_emphasis_and_br_are_warnings(tmp_path):
+    source = "<p>He could <em>not</em> go<br/>and stayed home instead.</p>"
+    report = audit_raw(tmp_path, source, "<p>Он не мог пойти и остался дома.</p>")
+    assert inline_severity(report) == "warning"
+    assert report.errors == []
+
+
+def test_renamed_link_target_is_an_error(tmp_path):
+    source = '<p>See <a href="ch2.xhtml">the map</a> and read the note.</p>'
+    report = audit_raw(tmp_path, source, '<p>Смотрите <a href="ch3.xhtml">карту</a>.</p>')
+    assert inline_severity(report) == "error"
+
+
+def test_presentational_wrapper_difference_is_not_reported(tmp_path):
+    # Обёртка ради класса — типографика, а не содержимое абзаца. Из-за таких
+    # различий вкладка «Качество» тонет в сотнях нечинимых строк.
+    source = '<p>Text with <span class="x1">a styled</span> phrase.</p>'
+    report = audit_raw(tmp_path, source, "<p>Текст со стилизованным выражением.</p>")
+    assert inline_severity(report) is None
+    assert report.findings == []
+
+
+def test_lost_emphasis_next_to_a_dropped_span_is_still_reported(tmp_path):
+    source = '<p>Plain <em>word</em> and <span class="x1">style</span> here.</p>'
+    report = audit_raw(tmp_path, source, "<p>Просто <span>слово</span> и стиль тут.</p>")
+    assert inline_severity(report) == "warning"
+    detail = next(f.detail for f in report.findings if f.kind == "inline-разметка")
+    assert "span" not in detail
+
+
+def test_untranslated_text_around_a_nested_block_is_reported(tmp_path):
+    # Смешанный блок: вложенный элемент переведён, собственный текст родителя
+    # извлечение не берёт — случай обязан быть виден аудитом.
+    html = "<ul><li>Intro text<ul><li>Nested item here</li></ul></li></ul>"
+    translated = "<ul><li>Intro text<ul><li>Вложенный пункт</li></ul></li></ul>"
+    report = audit_raw(tmp_path, html, translated)
+    structure = [
+        finding for finding in report.findings if finding.kind == "структура"
+    ]
+    assert len(structure) == 1
+    assert structure[0].severity == "warning"
+    assert "li×1" in structure[0].detail
+    assert report.errors == []
+
+
 def test_repeated_target_is_a_warning(tmp_path):
     long_source_one = "The first long paragraph about the harbour and the ships."
     long_source_two = "A completely different paragraph about the mountain road."

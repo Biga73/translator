@@ -51,11 +51,11 @@ class ThreadSafeFake:
             raise LlamaError("нет ответа по чанку")
         markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
         if markers and not self.garbage:
-            text = "\n".join(f"[[{number}]] RU:{content}" for number, content in markers)
+            text = "\n".join(f"[[{number}]] РУ:{content}" for number, content in markers)
         elif markers:
             text = "Извините, не могу."
         else:
-            text = "RU:" + user.strip().splitlines()[-1]
+            text = "РУ:" + user.strip().splitlines()[-1]
         if self.delay:
             time.sleep(self.delay)
         return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
@@ -105,7 +105,7 @@ def test_parallel_matches_serial(tmp_path):
 def test_parallel_overlaps_requests(tmp_path):
     fake = ThreadSafeFake(delay=0.25)
     _, targets, elapsed = translate(tmp_path, fake, make_config(tmp_path, parallel=5))
-    assert all(text.startswith("RU:") for text in targets)
+    assert all(text.startswith("РУ:") for text in targets)
     # Шесть чанков по 0.25 c сериально — это 1.5 c; параллельно они идут вперемешку.
     assert elapsed < 1.0, f"запросы не перекрывались: {elapsed:.2f} c"
 
@@ -121,7 +121,7 @@ def test_out_of_order_answers_map_by_index(tmp_path):
 
     stats, targets, _ = translate(tmp_path, ReversedFake(), make_config(tmp_path, parallel=3))
     assert stats.translated == len(BLOCKS)
-    assert targets == [f"RU:{text}" for text in BLOCKS]
+    assert targets == [f"РУ:{text}" for text in BLOCKS]
 
 
 def test_tm_writes_stay_on_main_thread(tmp_path):
@@ -141,14 +141,14 @@ def test_chunk_error_does_not_stop_other_chunks(tmp_path):
     assert stats.fallbacks == 10
     assert any("нет ответа по чанку" in issue.message for issue in stats.issues)
     # Упавший чанк добит по одному сегменту, остальные переведены одним запросом.
-    assert targets == [f"RU:{text}" for text in BLOCKS]
+    assert targets == [f"РУ:{text}" for text in BLOCKS]
 
 
 def test_parallel_fallback_after_garbage_answers(tmp_path):
     fake = ThreadSafeFake(garbage=True, delay=0.02)
     stats, targets, _ = translate(tmp_path, fake, make_config(tmp_path, parallel=3))
     assert stats.fallbacks == len(BLOCKS)
-    assert targets == [f"RU:{text}" for text in BLOCKS]
+    assert targets == [f"РУ:{text}" for text in BLOCKS]
     assert fake.calls == len(BLOCKS) // 10 + len(BLOCKS)
 
 

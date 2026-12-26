@@ -256,6 +256,23 @@ def audit_books(
     duplicates: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
 
     for chapter_index, (source_chapter, output_chapter) in enumerate(pairs):
+        hidden = list(getattr(source_chapter, "hidden", ()))
+        if hidden:
+            counts = Counter(hidden)
+            report.findings.append(
+                Finding(
+                    chapter=chapter_index,
+                    block=-1,
+                    kind="структура",
+                    detail=(
+                        "текст вокруг вложенного блока переведён не был: "
+                        + ", ".join(
+                            f"{tag}×{count}" for tag, count in sorted(counts.items())
+                        )
+                    ),
+                    severity="warning",
+                )
+            )
         if len(source_chapter.elements) != len(output_chapter.elements):
             report.findings.append(
                 Finding(
@@ -308,6 +325,31 @@ def audit_books(
     if glossary is not None:
         report.glossary = glossary.stats()
     return report
+
+
+def _lost_content(source: tuple, target: tuple) -> bool:
+    """Пропал узел, который текстом не выразить: картинка, ссылка с адресом,
+    вложенный объект DOCX. Это ошибка, а не косметика: правка собирает inline-узлы
+    по шаблону исходника и способна вернуть объект на место."""
+
+    def content(items: tuple) -> list:
+        kept = []
+        for item in items:
+            if not isinstance(item, tuple):
+                continue
+            name = item[0]
+            href = item[1] if len(item) > 1 else ""
+            if name in ("img", "link", "object") or (name == "a" and href):
+                kept.append(item)
+        return kept
+
+    remaining = content(target)
+    for item in content(source):
+        if item in remaining:
+            remaining.remove(item)
+        else:
+            return True
+    return False
 
 
 def _check_block(
@@ -383,7 +425,7 @@ def _check_block(
         add(
             "inline-разметка",
             f"inline-теги не совпадают: {source_inline} → {target_inline}",
-            "warning",
+            "error" if _lost_content(source_inline, target_inline) else "warning",
         )
 
 

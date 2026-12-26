@@ -237,7 +237,12 @@ def translate_chapters(
                     translation = retried
             else:
                 translation = normalize_tokens(translation)
-            problem = translation_problem(segment.text, translation, keep=keep)
+            problem = translation_problem(
+                segment.text,
+                translation,
+                keep=keep,
+                target_lang=cfg.target_lang,
+            )
             if problem:
                 targets[index] = segment.text
                 stats.failed += 1

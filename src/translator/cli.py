@@ -59,6 +59,7 @@ from .quality.runlog import (
 )
 from . import support, system, weights
 from .tm.store import TranslationMemory
+from .verbatim import same_translation
 
 # Ориентир для предупреждения в `check`: произведение ctx × слотов, которое llama.cpp
 # просит у GPU. На RTX 3090 24 ГБ больше 16k токенов контекста — KV-память начинает
@@ -1178,18 +1179,41 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     # Меняем только блоки из выбранных замечаний: остальные узлы готовой книги
     # могли быть поправлены вручную, и перезапись из TM их бы потеряла.
     selected_blocks = {(target.chapter, target.block) for target in targets}
+    rejected: list[list[int]] = []
     for index, translations in enumerate(chapter_targets):
         source_chapter = document.chapters[index]
         base_chapter = base.chapters[index]
+        source_texts = source_chapter.texts()
         for block, translated in enumerate(translations):
-            if (index, block) in selected_blocks:
-                # Шаблон из исходника: в base разметка уже могла быть потеряна,
-                # и тамошний шаблон её не восстановит.
-                base_chapter.replace_block(
-                    block, translated, source_chapter.templates[block]
-                )
+            if (index, block) not in selected_blocks:
+                continue
+            source_text = source_texts[block]
+            previous = before_texts.get((index, block), "")
+            # Отклонённый кандидат — это не перевод, а исходник (модель
+            # ошиблась или валидатор отверг ответ). Вписать его значит поменять
+            # готовый русский абзац английским: предупреждение превращается в
+            # ошибку. Оставляем прежний текст и возвращаем его же в TM — правка
+            # тогда ничего не теряет и на следующем прогоне не спрашивает модель.
+            if not translated.strip() or (
+                same_translation(source_text, translated)
+                and not same_translation(source_text, previous)
+            ):
+                rejected.append([index, block])
+                if previous.strip() and previous != translated:
+                    tm.put(source_text, previous, cfg.source_lang, cfg.target_lang)
+                continue
+            # Шаблон из исходника: в base разметка уже могла быть потеряна,
+            # и тамошний шаблон её не восстановит.
+            base_chapter.replace_block(
+                block, translated, source_chapter.templates[block]
+            )
+    tm.commit()
     base.save(output)
     _report(stats, output, dry_run=False)
+    if rejected:
+        print(
+            f"Отклонено кандидатов: {len(rejected)} — блоки остались с прежним текстом"
+        )
 
     unchanged_blocks = sorted(
         [chapter, block]
@@ -1217,6 +1241,8 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         "issues": len(stats.issues),
         "changed": len(before_texts) - len(unchanged_blocks),
         "unchanged_blocks": unchanged_blocks,
+        "rejected": len(rejected),
+        "rejected_blocks": sorted(rejected),
     }
     fixes_path = append_jsonl(fixes_log_path(source), record)
     print(f"Журнал правок: {fixes_path}")

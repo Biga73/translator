@@ -24,6 +24,38 @@ def test_extracts_chapters_and_blocks(sample_epub):
     assert len(document.chapters[1].elements) == 3
 
 
+def test_mixed_content_parent_is_recorded_as_hidden(tmp_path):
+    from ebooklib import epub
+
+    path = tmp_path / "nested.epub"
+    book = epub.EpubBook()
+    book.set_identifier("nested-book")
+    book.set_title("Nested Book")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="Chapter", file_name="ch1.xhtml", lang="en")
+    chapter.content = (
+        "<ul><li>Intro text<ul><li>Nested item</li></ul></li></ul>"
+        "<p>Ordinary paragraph.</p>"
+    )
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
+
+    document = EpubDocument(path)
+    # Вложенный пункт извлекается, родитель — нет; его собственный текст остаётся
+    # в книге английским, и правка его не найдёт. Считаем это явно.
+    assert document.chapters[0].hidden == ["li"]
+    assert document.chapters[0].texts() == ["Nested item", "Ordinary paragraph."]
+
+
+def test_plain_list_has_no_hidden_blocks(sample_epub):
+    document = EpubDocument(sample_epub)
+    assert [chapter.hidden for chapter in document.chapters] == [[], []]
+
+
 def test_apply_and_save_roundtrip(sample_epub, tmp_path):
     document = EpubDocument(sample_epub)
     chapter = document.chapters[0]

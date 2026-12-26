@@ -192,3 +192,33 @@ def test_verbatim_echo_is_accepted():
         translation_problem("Hello.", "Hello.")
         == "не переведено (совпадает с исходником)"
     )
+
+
+def test_latin_answer_without_refusal_words_is_not_a_translation():
+    # Ответ без единой кирилличной буквы — не перевод, даже если шаблонной
+    # фразы отказа в начале нет. Прежняя проверка сидела внутри ветки отказа.
+    assert translation_problem("The door opened.", "Go quickly.") == (
+        "в переводе нет кириллицы"
+    )
+    assert translation_problem(
+        "В комнате показывали фильм.", "In the room they showed language films."
+    ) == "в переводе нет кириллицы"
+
+
+def test_latin_answer_is_allowed_for_a_latin_target():
+    assert translation_problem("Привет.", "Hello there.", target_lang="en") is None
+
+
+def test_verbatim_answer_without_cyrillic_is_accepted():
+    # Дословный блок из правила №2: имя из keep остаётся латиницей.
+    assert translation_problem("Bomb Light", "Bomb Lights", keep=["Bomb Light"]) is None
+
+
+def test_token_only_answer_is_an_empty_translation():
+    # ⟦1⟧⟦/1⟧ без текста: видимого содержимого нет, узел соберётся пустым
+    # и на следующем извлечении блок исчезнет вовсе.
+    assert translation_problem("He could <not> go.", "⟦1⟧⟦/1⟧") == "пустой перевод"
+
+
+def test_fraction_in_answer_is_not_a_service_marker():
+    assert translation_problem("Take [2/3] of it.", "Возьмите [2/3] этого.") is None

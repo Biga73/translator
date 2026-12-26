@@ -6,6 +6,7 @@ from bs4 import BeautifulSoup
 from translator.documents.inline import (
     InlineMismatch,
     build_template,
+    normalize_tokens,
     rebuild,
     strip_tokens,
 )
@@ -132,3 +133,24 @@ def test_chunk_marker_in_translation_invalidates_template():
     soup = make_soup("<p>He could <em>not</em> go.</p>")
     template = build_template(soup.p)
     assert not template.is_valid("Он не мог ⟦1⟧не⟦/1⟧ пойти. [[1]]")
+
+
+def test_fraction_in_brackets_is_not_a_marker():
+    # [2/3] — обычная дробь в скобках. Без запрета на цифру перед слэшем
+    # паттерн сломанного закрывающего маркера съедал «/3]», и strip_tokens
+    # оставлял в книге обрубленный «[2».
+    assert normalize_tokens("Взяли [2/3] партии.") == "Взяли [2/3] партии."
+    assert normalize_tokens("См. [1/2] и [[3/4]]") == "См. [1/2] и [[3/4]]"
+    assert strip_tokens("⟦1⟧Взяли [2/3] партии.⟦/1⟧") == "Взяли [2/3] партии."
+
+
+def test_fraction_does_not_invalidate_the_template():
+    soup = make_soup("<p>Take <em>half</em> [2/3].</p>")
+    template = build_template(soup.p)
+    assert template.is_valid("Возьмите ⟦1⟧половину⟦/1⟧ [2/3].")
+
+
+def test_broken_closing_markers_are_still_restored():
+    assert normalize_tokens("текст /1]]") == "текст ⟦/1⟧"
+    assert normalize_tokens("текст [/1]") == "текст ⟦/1⟧"
+    assert normalize_tokens("текст [[/1]]") == "текст ⟦/1⟧"

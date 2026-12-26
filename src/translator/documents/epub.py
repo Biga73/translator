@@ -37,6 +37,16 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
+def _direct_text(element) -> str:
+    """Текст самого элемента, без вложенных блоков."""
+    parts = [
+        str(child)
+        for child in element.children
+        if getattr(child, "name", None) is None and not isinstance(child, Comment)
+    ]
+    return _clean("".join(parts))
+
+
 @dataclass
 class Chapter:
     name: str
@@ -45,6 +55,10 @@ class Chapter:
     elements: list
     item: object
     templates: list[Template] = field(default_factory=list)
+    # Блоки, которые извлечение сознало не берёт: у них внутри свой блочный
+    # элемент, а собственный текст остаётся в книге как есть. Без этого списка
+    # случай тихий — ни аудит, ни правка его не видят.
+    hidden: list[str] = field(default_factory=list)
 
     def texts(self) -> list[str]:
         return [template.text for template in self.templates]
@@ -81,7 +95,13 @@ class EpubDocument:
             if isinstance(item, epub.EpubNav):
                 continue
             soup = BeautifulSoup(item.get_content(), "lxml")
-            elements = [element for element in soup.find_all(BLOCK_TAGS) if not element.find(BLOCK_TAGS)]
+            blocks = soup.find_all(BLOCK_TAGS)
+            hidden = [
+                element.name
+                for element in blocks
+                if element.find(BLOCK_TAGS) and _direct_text(element)
+            ]
+            elements = [element for element in blocks if not element.find(BLOCK_TAGS)]
             # Код и листинги переводить нельзя: модель ломает отступы и символы.
             # Такой абзац целиком пропускаем, чтобы он остался в книге как есть.
             elements = [element for element in elements if not element.find(OPAQUE_TAGS)]
@@ -98,6 +118,7 @@ class EpubDocument:
                     elements=elements,
                     item=item,
                     templates=[build_template(element) for element in elements],
+                    hidden=hidden,
                 )
             )
 

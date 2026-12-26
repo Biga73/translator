@@ -48,8 +48,11 @@ SCAFFOLD_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 # Целевые языки пайплайна кириллические (ru, uk): ответ без единой кирилличной
-# буквы — не перевод, а фраза самой модели («I cannot do that»).
+# буквы — не перевод, а фраза самой модели («I cannot do that») или оставшаяся
+# латиница. Правило стоит отдельно от отказа: шаблонной фразы в начале нет, а
+# непереведённый блок есть — и он уходил в память переводов.
 CYRILLIC_RE = re.compile(r"[а-яёіїєґ]", re.IGNORECASE)
+CYRILLIC_LANGS = {"ru", "uk"}
 
 
 def _normalized(text: str) -> str:
@@ -68,11 +71,14 @@ def _opening(text: str, limit: int = 200) -> str:
 
 
 def translation_problem(
-    source: str, translation: str, keep: Iterable[str] = ()
+    source: str,
+    translation: str,
+    keep: Iterable[str] = (),
+    target_lang: str = "ru",
 ) -> str | None:
     """Причина, по которой ответ модели нельзя считать переводом."""
     text = _normalized(translation)
-    if not text:
+    if not text or not _plain(text):
         return "пустой перевод"
     if CHUNK_MARKER_RE.search(text):
         return "в переводе остались служебные маркеры [[n]]"
@@ -86,6 +92,13 @@ def translation_problem(
         return "не переведено (совпадает с исходником)"
     if _refused(source, text):
         return "модель отказалась переводить"
+    # Дословный блок (числа, URL, аббревиатура, имя из keep) кириллицы не требует.
+    if target_lang in CYRILLIC_LANGS and not CYRILLIC_RE.search(_plain(text)):
+        if not is_verbatim(source, keep):
+            # Шаблонная фраза в начале объясняет, откуда взялась латиница.
+            if REFUSAL_LEAD_RE.match(text):
+                return "модель отказалась переводить"
+            return "в переводе нет кириллицы"
     return None
 
 
@@ -95,8 +108,6 @@ def _refused(source: str, text: str) -> bool:
     if not REFUSAL_LEAD_RE.match(text):
         return False
     plain_source = _plain(source)
-    if not CYRILLIC_RE.search(text) and not CYRILLIC_RE.search(plain_source):
-        return True
     if not REFUSAL_TASK_RE.search(_opening(text)):
         return False
     # Такая же конструкция в исходнике — реплика персонажа, её перевод и есть.

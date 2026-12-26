@@ -8,8 +8,10 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 TOKEN_RE = re.compile(r"⟦(/?)(\d+)⟧")
 # Модели иногда отвечают «похожими» скобками: 〖1〗 или 【1】 вместо ⟦1⟧.
 TOKEN_ALIASES = re.compile(r"[〖【](/?)(\d+)[〗】]")
-# И ломают закрывающий маркер: ⟦/1⟧ → /1]] или /1].
-MALFORMED_CLOSING = re.compile(r"\[{0,2}/(\d+)\]{1,2}")
+# И ломают закрывающий маркер: ⟦/1⟧ → /1]] или [/1]. Цифра перед слэшем — это
+# дробь в скобках ([2/3]), а не сломанный маркер: без этого условия паттерн
+# съедал «/3]» и strip_tokens оставлял в книге обрубленный «[2».
+MALFORMED_CLOSING = re.compile(r"(?<!\d)\[{0,2}/(\d+)\]{1,2}")
 CHUNK_MARKER = re.compile(r"\[\[\d+\]\]")
 TOKEN_BRACKETS = re.compile(r"[⟦⟧〖〗【】]")
 VOID_TAGS = {"br", "img", "hr", "wbr"}

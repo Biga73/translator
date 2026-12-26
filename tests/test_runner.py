@@ -36,11 +36,11 @@ class FakeClient:
         self.calls += 1
         if self.mode == "chunk" and "[[" in user:
             markers = re.findall(r"\[\[(\d+)\]\]\s*(.+)", user)
-            text = "\n".join(f"[[{number}]] RU:{content}" for number, content in markers)
+            text = "\n".join(f"[[{number}]] РУ:{content}" for number, content in markers)
         elif self.mode == "garbage" and "[[" in user:
             text = "Извините, не могу."
         else:
-            text = "RU:" + user.strip().splitlines()[-1]
+            text = "РУ:" + user.strip().splitlines()[-1]
         return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
 
 
@@ -98,7 +98,7 @@ def test_translates_all_segments(sample_epub, tmp_path):
     )
     flat = [text for chapter in targets for text in chapter]
     assert len(flat) == stats.segments
-    assert all(text.startswith("RU:") for text in flat)
+    assert all(text.startswith("РУ:") for text in flat)
     assert stats.cached == 0
     assert tm.count() == stats.segments
     tm.close()
@@ -228,7 +228,7 @@ def test_fallback_when_markers_broken(sample_epub, tmp_path):
     )
     assert stats.fallbacks == stats.segments
     flat = [text for chapter in targets for text in chapter]
-    assert all(text.startswith("RU:") for text in flat)
+    assert all(text.startswith("РУ:") for text in flat)
 
 
 def test_malformed_closing_marker_is_normalized(tmp_path):
@@ -278,7 +278,30 @@ def test_cached_malformed_marker_is_retranslated(tmp_path):
     )
     assert stats.cached == 0
     assert stats.translated == 1
-    assert targets[0][0].startswith("RU:")
+    assert targets[0][0].startswith("РУ:")
+    tm.close()
+
+
+class LatinClient:
+    """Ответ модели — латиницей и без шаблонной фразы отказа."""
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        return ChatResult(text="Go quickly.", seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def test_latin_answer_never_reaches_the_tm(tmp_path):
+    source = "The door opened slowly, and he stepped out into the rain."
+    path = tmp_path / "latin.epub"
+    write_book(path, [source])
+    document = EpubDocument(path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path), client=LatinClient(), tm=tm
+    )
+    assert stats.failed == 1
+    assert tm.get(source, "en", "ru") is None
+    assert targets[0][0] == source
+    assert any(issue.message == "в переводе нет кириллицы" for issue in stats.issues)
     tm.close()
 
 

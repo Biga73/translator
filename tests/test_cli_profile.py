@@ -70,7 +70,7 @@ def harness(monkeypatch):
         seen.payloads.append(payload)
         user = payload["messages"][-1]["content"]
         markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
-        text = "\n".join(f"[[{n}]] RU:{body}" for n, body in markers) or "RU: перевод"
+        text = "\n".join(f"[[{n}]] РУ:{body}" for n, body in markers) or "РУ: перевод"
         return {"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 9, "completion_tokens": 9}}
 
     def fake_connect(spec, manager=None, **kwargs):

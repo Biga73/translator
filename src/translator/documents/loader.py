@@ -84,8 +84,23 @@ def element_text(element) -> str:
     return paragraph_text(element)
 
 
+# Типографика, а не содержимое: retail-EPUB пачками обёртывают текст в span с
+# классом. Модели такие обёртки часто не возвращают, и если считать это
+# замечанием, вкладка «Качество» тонет в сотнях строк на книгу (замер: Paradox 91,
+# Crone 84, Sea of Tranquility 42 различий только по span) — при том что текст
+# абзаца остаётся полным. Теряем в сравнении только обёртку.
+PRESENTATIONAL_TAGS = {"span", "small"}
+
+
 def inline_signature(element) -> tuple:
     if hasattr(element, "find_all"):
-        tags = element.find_all(["em", "strong", "a", "i", "b"])
-        return tuple((tag.name, str(tag.get("href") or "")) for tag in tags)
+        # Все теги, а не только выделение: пустой узел без разметки — косметика,
+        # пропавшая картинка или ссылка — уже потеря содержимого абзаца.
+        tags = element.find_all(
+            lambda tag: tag.name not in ("script", "style")
+            and tag.name not in PRESENTATIONAL_TAGS
+        )
+        return tuple(
+            (tag.name, str(tag.get("href") or "")) for tag in tags
+        )
     return docx_inline_signature(element)
