@@ -316,6 +316,17 @@ def test_chunking_respects_limits():
     assert [index for chunk in chunks for index in chunk] == indices
 
 
+def test_oversized_block_becomes_its_own_chunk():
+    """Блок длиннее max_chars не выбрасывается и не разбивается по элементам:
+    он идёт чанком из одного блока. Элемент книги обязан остаться одним
+    (инвариант 1); не поместившийся в окно слота — режется текстом кусками,
+    но это забота раннера, не чанкера."""
+    giant = Segment(0, 0, "word " * 2500)
+    small = Segment(0, 1, "A short sentence.")
+    chunks = chunk_indices([0, 1], [giant, small], max_chars=3000, max_blocks=24)
+    assert chunks == [[0], [1]]
+
+
 def test_marker_roundtrip():
     segments = [Segment(0, i, text) for i, text in enumerate(["One.", "Two.", "Three."])]
     indices = [0, 1, 2]

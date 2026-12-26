@@ -22,7 +22,13 @@ from translator.config import (
     serving_record,
 )
 from translator.llm import client as client_module
-from translator.llm.client import ChatResult, LlamaClient, connect
+from translator.llm.client import (
+    ChatResult,
+    LlamaClient,
+    completion_budget,
+    connect,
+    estimate_tokens,
+)
 from translator.llm.server import LlamaError, ServerSpec
 
 BASE_URL = "http://127.0.0.1:8081"
@@ -286,6 +292,43 @@ def test_tokens_per_second_survives_a_zero_duration():
     assert ChatResult(text="x", seconds=0.0, eval_tokens=50).tokens_per_second == 0.0
 
 
+# --- бюджет генерации и обрыв -------------------------------------------------
+
+
+def test_chat_sets_a_generation_budget_scaled_to_the_prompt(monkeypatch):
+    # Без max_tokens зациклившаяся модель жгла минуты до конца контекста.
+    client, http = make_client(monkeypatch, {"/v1/chat/completions": [completion()]})
+    client.chat("СИСТЕМНЫЙ ПРОМПТ", "[[1]] Hello")
+
+    expected = completion_budget(
+        estimate_tokens("СИСТЕМНЫЙ ПРОМПТ") + estimate_tokens("[[1]] Hello")
+    )
+    assert http.payload()["max_tokens"] == expected
+    assert expected >= 1024, "нижняя планка — на мелкие запросы и рассуждения"
+
+
+@pytest.mark.parametrize("finish", ["length", "Length", "LENGTH"])
+def test_truncated_answer_is_an_error_not_a_translation(monkeypatch, finish):
+    """Обрыв по лимиту неотличим от законченного ответа по тексту: принятый
+    недоперевод уехал бы в книгу. Ответ «обрезан» — значит ответа нет."""
+    body = completion("[[1]] Привет, м")
+    body["choices"][0]["finish_reason"] = finish
+    client, _ = make_client(monkeypatch, {"/v1/chat/completions": [body]})
+    with pytest.raises(LlamaError) as excinfo:
+        client.chat("s", "u")
+    assert "finish_reason=length" in str(excinfo.value)
+    assert "обрез" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("finish", ["stop", "tool_calls", None])
+def test_finish_reasons_other_than_length_keep_the_answer(monkeypatch, finish):
+    body = completion("[[1]] Привет")
+    if finish is not None:
+        body["choices"][0]["finish_reason"] = finish
+    client, _ = make_client(monkeypatch, {"/v1/chat/completions": [body]})
+    assert client.chat("s", "u").text == "[[1]] Привет"
+
+
 # --- ошибки -------------------------------------------------------------------
 
 
@@ -436,6 +479,9 @@ def test_connect_binds_the_client_to_the_live_handle():
     assert client.temperature == 0.7
     assert client.timeout == 42.0
     assert client.think is False
+    assert client.context_limit == 8192, (
+        "-c — общий контекст сервера, слот получает свою долю: это окно одного запроса"
+    )
 
 
 def test_connect_uses_the_singleton_manager_by_default(monkeypatch):

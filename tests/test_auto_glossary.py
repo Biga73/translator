@@ -218,6 +218,25 @@ def test_invalid_json_is_split_and_reported():
     assert len(client.calls) == 7
 
 
+def test_dead_server_fails_candidates_instead_of_killing_the_run():
+    """LlamaError — тот же «батч не разобран»: батч дробится, одиночки уходят
+    в failed с причиной. Обрыв по лимиту генерации дробится тем же путём."""
+    from translator.llm.server import LlamaError
+
+    class DeadClient:
+        model = "fake-model"
+
+        def chat(self, system: str, user: str, json_format: bool = False) -> ChatResult:
+            raise LlamaError("llama-server недоступен по адресу http://127.0.0.1:8081")
+
+    candidates = [Candidate(f"Name{i}", 2, "word") for i in range(4)]
+    result = build_glossary(candidates, DeadClient(), log=lambda _: None)
+
+    assert len(result.failed) == 4
+    assert all("llama-server недоступен" in message for message in result.failed)
+    assert not result.memory.characters
+
+
 def test_omitted_candidates_are_reported():
     candidates = [Candidate("Owen", 5, "word"), Candidate("Aurora", 3, "word")]
     client = FakeClient(

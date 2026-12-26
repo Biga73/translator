@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,7 +12,7 @@ from ..documents.epub import Chapter
 from ..documents.inline import normalize_tokens, reconcile, strip_tokens, visible
 from ..glossary.loader import Glossary
 from ..llm import prompts
-from ..llm.client import ChatResult, LlamaClient, LlamaError
+from ..llm.client import ChatResult, LlamaClient, LlamaError, completion_budget, estimate_tokens
 from ..memory.book import BookMemory
 from ..quality import qa
 from ..quality.qa import Issue
@@ -118,6 +119,42 @@ def _literals(segment: Segment) -> tuple[str, ...]:
     return segment.template.literals() if segment.template is not None else ()
 
 
+_SENTENCE_BOUND = re.compile(r"(?<=[.!?…])\s+")
+
+
+def split_into_pieces(text: str, limit: int) -> list[str] | None:
+    """Куски по границам предложений, каждый не длиннее limit.
+
+    Граница срезается вместе с промежутком после неё, поэтому склейка кусков
+    восстанавливает исходные промежутки. None означает «не режется»: текст без
+    внутренней границы предложения или с одной фразой длиннее лимита переводится
+    целиком или не переводится вовсе — резать посреди фразы значит получить
+    несобираемый огрызок.
+    """
+    cuts = [0]
+    cuts.extend(match.end() for match in _SENTENCE_BOUND.finditer(text))
+    if cuts[-1] != len(text):
+        cuts.append(len(text))
+    sentences = [text[a:b] for a, b in zip(cuts, cuts[1:]) if text[a:b]]
+    if len(sentences) < 2:
+        return None
+    pieces: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if current and len(current) + len(sentence) > limit:
+            pieces.append(current)
+            current = sentence
+        else:
+            current += sentence
+    if current:
+        pieces.append(current)
+    if len(pieces) < 2 or any(len(piece) > limit for piece in pieces):
+        # Один кусок — это весь текст: добивка повторила бы самый запрос,
+        # который только что упал. Тоже «не режется».
+        return None
+    return pieces
+
+
 def translate_chapters(
     chapters: list[Chapter],
     cfg: Config,
@@ -195,7 +232,51 @@ def translate_chapters(
         return stats, _split_targets(selected, [t or "" for t in targets])
 
     system = prompts.system_prompt(cfg.source_lang, cfg.target_lang)
-    chunks = chunk_indices(pending, segments, cfg.max_chars, cfg.max_blocks)
+
+    def chunk_context(indices: list[int]) -> str:
+        plain = strip_tokens(format_chunk(indices, segments))
+        return "\n\n".join(
+            block
+            for block in (
+                memory.prompt_block(plain) if memory else "",
+                glossary.prompt_block(plain) if glossary else "",
+            )
+            if block
+        )
+
+    # Лимит чанка ограничивает знаки и блоки, но полный запрос — это система,
+    # чанк, память и глоссарий плюс ответ. Сервер знает окно слота (ctx), и по
+    # нему чанк, не помещающийся целиком, режется надвое, пока не поместится.
+    # Одиночный блок не режется никогда: элемент книги обязан остаться одним
+    # (инвариант 1), слишком большой блок уйдёт в добивку и кусками.
+    chunks: list[tuple[list[int], str]] = [
+        (chunk, chunk_context(chunk))
+        for chunk in chunk_indices(pending, segments, cfg.max_chars, cfg.max_blocks)
+    ]
+    limit = getattr(client, "context_limit", None)
+    if limit:
+
+        def fits_window(indices: list[int], context: str) -> bool:
+            user = prompts.chunk_user_prompt(
+                format_chunk(indices, segments), cfg.target_lang, context
+            )
+            tokens = estimate_tokens(system) + estimate_tokens(user)
+            return tokens + completion_budget(tokens) <= limit
+
+        def fit(indices: list[int], context: str) -> list[tuple[list[int], str]]:
+            if len(indices) == 1 or fits_window(indices, context):
+                return [(indices, context)]
+            middle = len(indices) // 2
+            return fit(indices[:middle], chunk_context(indices[:middle])) + fit(
+                indices[middle:], chunk_context(indices[middle:])
+            )
+
+        fitted: list[tuple[list[int], str]] = []
+        for indices, context in chunks:
+            fitted.extend(fit(indices, context))
+        if len(fitted) != len(chunks) and progress:
+            progress(f"  бюджет контекста ({limit} токенов): чанков {len(chunks)} → {len(fitted)}")
+        chunks = fitted
 
     def done_count() -> int:
         # Verbatim-блоки обработаны и лежат в TM: в «готово» они идут наравне
@@ -207,18 +288,9 @@ def translate_chapters(
 
     workers = max(1, cfg.parallel)
 
-    def ask_chunk(indices: list[int]) -> tuple[str, str, ChatResult | LlamaError]:
+    def ask_chunk(indices: list[int], context: str) -> tuple[str, str, ChatResult | LlamaError]:
         """Только запрос к модели: SQLite и статистика живут в главной нити."""
         marked = format_chunk(indices, segments)
-        plain = strip_tokens(marked)
-        context = "\n\n".join(
-            block
-            for block in (
-                memory.prompt_block(plain) if memory else "",
-                glossary.prompt_block(plain) if glossary else "",
-            )
-            if block
-        )
         try:
             return marked, context, client.chat(
                 system, prompts.chunk_user_prompt(marked, cfg.target_lang, context)
@@ -260,6 +332,38 @@ def translate_chapters(
         """Что оставить в блоке, когда перевода нет: прежний текст из TM или исходник."""
         return stale.get(index) or segments[index].text
 
+    def translate_pieces(segment: Segment, context: str) -> str | None:
+        """Длинный блок без разметки по кускам: несколько запросов, один элемент книги.
+
+        Резать можно только текст без inline-разметки — маркеры ⟦n⟧ живут
+        положением внутри целого блока, кусок с половиной пары не соберётся.
+        Любая неудача (Стоп, ошибка модели, пустой ответ) возвращает None:
+        тогда в блоке остаётся прежний текст, ничего промежуточного.
+        """
+        if segment.template.ids():
+            return None
+        pieces = split_into_pieces(segment.text, cfg.max_chars)
+        if pieces is None:
+            return None
+        answers: list[str] = []
+        for piece in pieces:
+            if should_stop is not None and should_stop():
+                return None
+            try:
+                answer = client.chat(
+                    system, prompts.single_user_prompt(piece.strip(), cfg.target_lang, context)
+                )
+            except LlamaError:
+                return None
+            stats.llm_seconds += answer.seconds
+            stats.prompt_tokens += answer.prompt_tokens
+            stats.eval_tokens += answer.eval_tokens
+            text = answer.text.strip()
+            if not text:
+                return None
+            answers.append(text)
+        return " ".join(answers)
+
     def apply_chunk(
         indices: list[int], context: str, outcome: ChatResult | LlamaError, started: float
     ) -> None:
@@ -300,14 +404,20 @@ def translate_chapters(
                     stats.eval_tokens += single.eval_tokens
                     parsed.append(single.text.strip())
                 except LlamaError as exc:
-                    parsed.append(stale_text(index))
-                    fallback_failed.add(index)
-                    stats.failed += 1
-                    _add_issue(
-                        stats,
-                        on_issue,
-                        Issue(segment.chapter, segment.block, f"нет перевода: {exc}"),
-                    )
+                    # Целиком блок не переводится (не влез в окно слота или упёрся
+                    # в лимит генерации): пробуем кусками, иначе прежний текст.
+                    pieces = translate_pieces(segment, context)
+                    if pieces is None:
+                        parsed.append(stale_text(index))
+                        fallback_failed.add(index)
+                        stats.failed += 1
+                        _add_issue(
+                            stats,
+                            on_issue,
+                            Issue(segment.chapter, segment.block, f"нет перевода: {exc}"),
+                        )
+                    else:
+                        parsed.append(pieces)
 
         for index, translation in zip(indices, parsed):
             segment = segments[index]
@@ -392,9 +502,9 @@ def translate_chapters(
                         else "  остановлено: новые чанки не начинались"
                     )
             while not stopping and len(inflight) < workers and cursor < len(chunks):
-                indices = chunks[cursor]
+                indices, context = chunks[cursor]
                 cursor += 1
-                future = pool.submit(ask_chunk, indices)
+                future = pool.submit(ask_chunk, indices, context)
                 origins[future] = (indices, time.perf_counter())
                 inflight.append(future)
                 if should_stop and should_stop():

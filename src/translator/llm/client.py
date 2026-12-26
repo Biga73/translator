@@ -21,6 +21,23 @@ class ChatResult:
         return self.eval_tokens / self.seconds if self.seconds > 0 else 0.0
 
 
+# Замер проекта (комментарий в configs/default.yaml): чанк ~2100 знаков ≈ 620
+# токенов. Оценка занижает число знаков на токен — для предела это безопасная
+# сторона: лишний запас стоит немного, обрезанный ответ стоит добивки.
+CHARS_PER_TOKEN = 3
+
+
+def estimate_tokens(text: str) -> int:
+    """Токены по символам: точный счётчик знает только сервер со своим вокабом."""
+    return max(1, len(text) // CHARS_PER_TOKEN)
+
+
+def completion_budget(prompt_tokens: int) -> int:
+    """Предел генерации одного запроса: перевод не длиннее входа с запасом,
+    нижняя планка — на мелкие запросы и рассуждения думающих моделей."""
+    return max(1024, prompt_tokens * 2 + 256)
+
+
 def _token_count(value: object) -> int:
     """Счётчик токенов — только статистика: битое значение не портит ответ."""
     try:
@@ -39,12 +56,16 @@ class LlamaClient:
         temperature: float = 0.2,
         timeout: float = 900.0,
         think: bool | None = None,
+        context_limit: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
         self.think = think
+        # Окно одного слота: сервер получает ctx × parallel, слот делит его поровну.
+        # Раннер по нему подгоняет размер чанка под полный запрос с ответом.
+        self.context_limit = context_limit
 
     def _request(self, path: str, payload: dict | None = None, timeout: float | None = None) -> dict:
         url = f"{self.base_url}{path}"
@@ -107,11 +128,22 @@ class LlamaClient:
             payload["reasoning_effort"] = "none"
         if json_format:
             payload["response_format"] = {"type": "json_object"}
+        # Предел генерации от размера запроса: без него зациклившаяся модель
+        # жгла бы минуты до конца контекста, а лимит виден в finish_reason.
+        prompt_tokens = estimate_tokens(system) + estimate_tokens(user)
+        payload["max_tokens"] = completion_budget(prompt_tokens)
         started = time.perf_counter()
         data = self._request("/v1/chat/completions", payload)
         elapsed = time.perf_counter() - started
         choices = data.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices else None
+        finish = choice.get("finish_reason") if isinstance(choice, dict) else None
+        if isinstance(finish, str) and finish.casefold() == "length":
+            # Обрезанный ответ неотличим от законченного по самому тексту:
+            # недопереведённый хвост уехал бы в книгу как перевод. Ответа нет.
+            raise LlamaError(
+                "модель обрезала ответ (finish_reason=length): ответ неполный"
+            )
         message = choice.get("message") if isinstance(choice, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
@@ -147,4 +179,5 @@ def connect(
         temperature=temperature,
         timeout=timeout,
         think=think,
+        context_limit=spec.ctx,
     )

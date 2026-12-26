@@ -9,7 +9,7 @@ import pytest
 from translator.config import Config
 from translator.documents.epub import EpubDocument
 from translator.llm.client import ChatResult, LlamaError
-from translator.pipeline.runner import translate_chapters
+from translator.pipeline.runner import split_into_pieces, translate_chapters
 from translator.tm.store import TranslationMemory
 
 from test_runner import write_book
@@ -105,6 +105,93 @@ def test_parallel_matches_serial(tmp_path):
     # Параллельность меняет порядок ответов, а не состав работы: запросов ровно по чанку.
     assert fake.calls == serial_stats.pending // 10 == 6
     assert threading.get_ident() not in set(fake.threads), "запросы идут не в главной нити"
+
+
+class WindowFake(ThreadSafeFake):
+    """Модель с окном слота: запрос длиннее предела — ошибка сервера про контекст.
+
+    Реальный llama-server отвечает HTTP 400 «the request exceeds the available
+    context size»; эффект тот же — чанк не переведён. Кусок отвечает кириллицей:
+    эхо английского оригинала QA не примет, и правильно.
+    """
+
+    def __init__(self, *args, window_chars=3500, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.window_chars = window_chars
+        self.prompt_lens: list[int] = []
+        self.singles = 0
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        self.prompt_lens.append(len(user))
+        if len(user) > self.window_chars:
+            raise LlamaError("запрос не влез в окно слота")
+        if "[[" in user:
+            return super().chat(system, user)
+        self.singles += 1
+        piece = user.strip().splitlines()[-1]
+        filler = "Кусок перевода. "
+        if self.delay:
+            time.sleep(self.delay)
+        return ChatResult(
+            text="РУ:" + filler * max(1, round(len(piece) / len(filler))),
+            seconds=0.1,
+            prompt_tokens=10,
+            eval_tokens=10,
+        )
+
+
+def test_chunks_fit_the_slot_window(tmp_path):
+    """Лимит чанка меряет знаки, а окно слота — токены полного запроса с ответом.
+    Чанк, который по знакам проходил, режется надвое, пока не поместится."""
+    fake = WindowFake()
+    fake.context_limit = 2000
+    cfg = Config(max_chars=10000, max_blocks=60, parallel=3, tm_path=str(tmp_path / "tm.sqlite3"))
+    stats, targets, _ = translate(tmp_path, fake, cfg)
+
+    assert stats.translated == len(BLOCKS)
+    assert fake.calls == 4, "чанк из 60 блоков режется до размеров окна"
+    assert max(fake.prompt_lens) < 2000 * 3, "каждый запрос меньше окна в оценке токенов"
+    assert targets == [f"РУ:{text}" for text in BLOCKS]
+
+
+def test_oversized_block_is_translated_in_pieces_and_stays_one_element(tmp_path):
+    """Блок, не влезающий в окно слота целиком, раньше молча оставался английским:
+    чанк падал, добивка падала, оригинал оставался. Текст без inline-разметки
+    режется по предложениям и собирается обратно в тот же один элемент книги."""
+    giant = "The officer explained the procedure to the group in careful detail. " * 90
+    blocks = [f"Sentence number {index} says something distinct." for index in range(59)]
+    blocks.insert(5, giant)
+    write_book(tmp_path / "book.epub", blocks)
+    document = EpubDocument(tmp_path / "book.epub")
+
+    fake = WindowFake(window_chars=3500)
+    fake.context_limit = 4000
+    cfg = Config(max_chars=3000, max_blocks=24, parallel=3, tm_path=str(tmp_path / "tm.sqlite3"))
+    stats, targets = translate_chapters(document.chapters, cfg, client=fake)
+
+    assert stats.failed == 0
+    assert stats.translated == 60, "гигантский блок переведён кусками, остальные — чанками"
+    assert fake.singles == 3, "5940 знаков по лимиту 3000 — три куска"
+    assert targets[0][5].startswith("РУ:"), "перевод собран в тот же единственный элемент"
+    assert len(targets[0][5]) > 5000, "перевод сопоставим с исходником по длине, а не огрызок"
+
+
+def test_split_into_pieces_reassembles_the_original_text():
+    text = "One. Two. Three. Four. Five."
+    pieces = split_into_pieces(text, 12)
+    assert pieces == ["One. Two. ", "Three. ", "Four. Five."]
+    assert "".join(pieces) == text, "граница срезается вместе с промежутком после неё"
+
+
+def test_split_into_pieces_refuses_unsplittable_text():
+    # Резать посреди фразы нельзя: модель такого куска не соберёт перевод.
+    assert split_into_pieces("Одно предложение без границ внутри", 8) is None
+    assert split_into_pieces("A" * 50 + ". Next sentence.", 10) is None, (
+        "фраза длиннее лимита — текст не режется вовсе"
+    )
+    # Текст целиком помещается — куски не нужны, иначе добивка повторила бы
+    # самый запрос, который только что упал.
+    assert split_into_pieces("First sentence. Second one.", 100) is None
 
 
 def test_parallel_overlaps_requests(tmp_path):

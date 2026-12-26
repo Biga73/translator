@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from ..llm.client import LlamaClient
+from ..llm.client import LlamaClient, LlamaError
 from ..llm.prompts import lang_name
 from .book import BookMemory, Character, Term, string_list
 from .index import Candidate
@@ -188,7 +188,10 @@ def _classify(
         user = _user_prompt(batch, target, title, author)
         raw = client.chat(system, user, json_format=True).text
         return _validate(_parse(raw), batch), []
-    except ValueError as exc:
+    except (ValueError, LlamaError) as exc:
+        # Обрыв ответа по лимиту генерации — тот же «батч не разобран»: дробим.
+        # Ошибка сервера проходит тем же путём, потому умирает как список failed,
+        # а не как весь прогон.
         if not batch:
             return {}, []
         if len(batch) == 1 or depth >= MAX_DEPTH:
