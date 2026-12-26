@@ -245,12 +245,40 @@ def test_reasoning_never_leaks_into_text(monkeypatch):
         {"choices": [{}]},
         {"choices": [{"message": None}]},
         {"choices": [{"message": {"content": None}}]},
+        {"choices": [None]},
+        {"choices": ["текст вместо объекта"]},
+        {"choices": {"0": {"message": {"content": "привет"}}}},
+        {"choices": [{"message": "строкой"}]},
+        {"choices": [{"message": {"content": {"partials": []}}}]},
+        {"choices": [{"message": {"content": ["часть текста"]}}]},
     ],
 )
 def test_broken_answer_yields_empty_text_instead_of_crashing(monkeypatch, body):
     client, _ = make_client(monkeypatch, {"/v1/chat/completions": [body]})
     result = client.chat("s", "u")
     assert result.text == ""
+    assert (result.prompt_tokens, result.eval_tokens) == (0, 0)
+
+
+def test_broken_usage_keeps_the_text_and_drops_the_counters(monkeypatch):
+    """usage списком или со словами вместо чисел — статистика, а не ответ: текст проходит."""
+    client, _ = make_client(
+        monkeypatch,
+        {"/v1/chat/completions": [completion("[[1]] Привет", usage=["мусор"])]},
+    )
+    result = client.chat("s", "u")
+    assert result.text == "[[1]] Привет"
+    assert (result.prompt_tokens, result.eval_tokens) == (0, 0)
+
+
+def test_non_numeric_token_counts_are_zero(monkeypatch):
+    body = completion(
+        "[[1]] Привет",
+        usage={"prompt_tokens": "много", "completion_tokens": None},
+    )
+    client, _ = make_client(monkeypatch, {"/v1/chat/completions": [body]})
+    result = client.chat("s", "u")
+    assert result.text == "[[1]] Привет"
     assert (result.prompt_tokens, result.eval_tokens) == (0, 0)
 
 
@@ -334,6 +362,11 @@ def test_props_and_models_use_the_short_budget(monkeypatch):
 def test_models_skips_entries_without_an_id(monkeypatch):
     client, _ = make_client(monkeypatch, {"/v1/models": [{"data": [{"id": "x"}, None, {"other": 1}]}]})
     assert client.models() == ["x"]
+
+
+def test_models_survives_a_null_data_field(monkeypatch):
+    client, _ = make_client(monkeypatch, {"/v1/models": [{"data": None}]})
+    assert client.models() == []
 
 
 @pytest.mark.parametrize(

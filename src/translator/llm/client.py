@@ -21,6 +21,14 @@ class ChatResult:
         return self.eval_tokens / self.seconds if self.seconds > 0 else 0.0
 
 
+def _token_count(value: object) -> int:
+    """Счётчик токенов — только статистика: битое значение не портит ответ."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 class LlamaClient:
     """Клиент OpenAI-совместимого API llama-server. Потокобезопасен: общего состояния нет."""
 
@@ -67,7 +75,7 @@ class LlamaClient:
 
     def models(self) -> list[str]:
         data = self._request("/v1/models", timeout=15)
-        entries = data.get("data", [])
+        entries = data.get("data") or []
         # Пустой id — запись без имени: в списке моделей она только мешает.
         ids = [str(entry.get("id") or "") for entry in entries if isinstance(entry, dict)]
         return sorted({name for name in ids if name})
@@ -102,14 +110,24 @@ class LlamaClient:
         started = time.perf_counter()
         data = self._request("/v1/chat/completions", payload)
         elapsed = time.perf_counter() - started
-        choice = (data.get("choices") or [{}])[0]
-        content = (choice.get("message") or {}).get("content", "") or ""
-        usage = data.get("usage") or {}
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            # Сломанная форма ответа (choices=[null], message строкой, content
+            # объектом) — это «ответа нет», а не текст: пустая строка уводит чанк
+            # в добивку, как и остальные битые ответы. Словарь, прошедший бы в
+            # text, уронил бы нить раннера на первом .strip().
+            content = ""
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
         return ChatResult(
             text=content,
             seconds=elapsed,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            eval_tokens=int(usage.get("completion_tokens") or 0),
+            prompt_tokens=_token_count(usage.get("prompt_tokens")),
+            eval_tokens=_token_count(usage.get("completion_tokens")),
         )
 
 
