@@ -42,8 +42,14 @@ jobs:
       - name: tsc --noEmit
         run: npx tsc --noEmit
       - name: dist собран из этих же исходников
-        continue-on-error: true
+        # Pathspec относительно cwd (studio): studio/dist отсюда — это studio/studio/dist,
+        # и проверка всегда молчала. git status ловит и правку, и untracked хеш-ассеты,
+        # которых git diff не видит; расхождение блокирует джобу, а не только предупреждает.
         run: |
           npm run build
           git update-index --refresh >/dev/null 2>&1 || true
-          git diff --quiet -- studio/dist || echo "::warning::studio/dist расходится с исходниками — пересобери и закоммить"
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            git status --short -- dist
+            echo "::error::studio/dist расходится с исходниками — пересоберите и закоммитьте dist тем же коммитом"
+            exit 1
+          fi
