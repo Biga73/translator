@@ -679,14 +679,35 @@ def invalidate(identifier: str) -> None:
         _detail_cache.pop(key, None)
 
 
-def import_book(source: str | Path) -> Path:
-    """Copy a user-picked EPUB/DOCX into ``data/input`` so it joins the library."""
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def import_book(source: str | Path) -> tuple[Path, bool]:
+    """Copy a user-picked EPUB/DOCX into ``data/input``: returns (path, already there).
+
+    Дубликат узнаётся по содержимому, а не по имени: вторая загрузка той же книги
+    под другим именем получала файл «(1)», у него свой `book_id` и статус «новая»,
+    потому что перевод ищется по имени исходника. Библиотека при этом молча
+    плодила строку на каждую копию.
+    """
     path = Path(source)
     if not path.is_file() or not is_supported(path):
         raise ValueError("Нужен файл EPUB или DOCX")
     destination = INPUT_DIR / path.name
     if destination.resolve() == path.resolve():
-        return destination
+        return destination, True
+    size = path.stat().st_size
+    digest = _sha256(path)
+    for existing in _iter_sources():
+        if existing.stat().st_size != size:
+            continue
+        if _sha256(existing) == digest:
+            return existing, True
     destination.parent.mkdir(parents=True, exist_ok=True)
     index = 1
     while destination.exists():
@@ -694,7 +715,7 @@ def import_book(source: str | Path) -> Path:
         index += 1
     destination.write_bytes(path.read_bytes())
     reset_index()
-    return destination
+    return destination, False
 
 
 def issues_file(identifier: str) -> str | None:

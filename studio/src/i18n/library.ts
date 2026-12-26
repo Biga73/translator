@@ -10,6 +10,7 @@ export const library = makePack(
       'EPUB, DOCX → любой язык. Локально, без облака: модель, память переводов и отчёты лежат на диске.',
     addBook: 'Добавить книгу',
     bookAdded: (p: Params) => `«${p.title}» добавлена в библиотеку`,
+    bookExists: (p: Params) => `«${p.title}» уже в библиотеке — файл тот же`,
     queuedCount: (p: Params) =>
       `В очереди ${p.n} ${ruPlural(p.n, 'книга', 'книги', 'книг')}` +
       (Number(p.skipped) ? `, пропущено ${p.skipped}` : ''),
@@ -64,6 +65,7 @@ export const library = makePack(
       'EPUB, DOCX → any language. Fully local, no cloud: the model, the translation memory and the reports live on disk.',
     addBook: 'Add a book',
     bookAdded: (p: Params) => `${p.title} added to the library`,
+    bookExists: (p: Params) => `${p.title} is already in the library — same file`,
     queuedCount: (p: Params) =>
       `${p.n} ${enPlural(p.n, 'book', 'books')} queued` +
       (Number(p.skipped) ? `, ${p.skipped} skipped` : ''),

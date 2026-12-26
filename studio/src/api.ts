@@ -337,7 +337,11 @@ export const api = {
   bootstrap: () => get('/api/bootstrap') as Promise<Bootstrap>,
   library: () => get('/api/library') as Promise<{ books: Book[]; counts: Bootstrap['counts'] }>,
   pick: () => send('/api/library/pick', 'POST') as Promise<{ path: string }>,
-  importBook: (path: string) => send('/api/library/import', 'POST', { path }) as Promise<{ book: Book }>,
+  importBook: (path: string) =>
+    send('/api/library/import', 'POST', { path }) as Promise<{
+      book: Book
+      duplicate?: boolean
+    }>,
 
   book: (id: string) => get(bookUrl(id)) as Promise<BookDetail>,
   audit: (id: string) => get(`${bookUrl(id)}/audit`) as Promise<AuditReport>,

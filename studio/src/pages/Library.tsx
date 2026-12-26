@@ -67,7 +67,13 @@ export default function Library({
       const { path } = await api.pick()
       if (!path) return
       const result = await api.importBook(path)
-      notify('ok', t('bookAdded', { title: result.book.title }))
+      // Тот же файл под другим именем не копируется: книга уже в библиотеке.
+      notify(
+        result.duplicate ? 'warn' : 'ok',
+        result.duplicate
+          ? t('bookExists', { title: result.book.title })
+          : t('bookAdded', { title: result.book.title }),
+      )
       await load()
       onChanged()
     } catch (error) {

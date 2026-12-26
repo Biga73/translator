@@ -55,3 +55,28 @@ def test_added_book_outranks_translated_despite_alphabet():
     done = entry(id="done", status="translated", mtime=900, title="А")
     added = entry(id="added", status="new", mtime=100, title="Я")
     assert sorted([done, added], key=sort_key)[0].id == "added"
+
+
+def test_import_book_does_not_duplicate_identical_files(tmp_path, monkeypatch):
+    from translator.studio import library
+
+    shelf = tmp_path / "input"
+    shelf.mkdir()
+    monkeypatch.setattr(library, "INPUT_DIR", shelf)
+
+    picked = tmp_path / "downloads" / "Book.epub"
+    picked.parent.mkdir()
+    picked.write_bytes(b"epub-bytes")
+
+    first, duplicate = library.import_book(picked)
+    assert duplicate is False
+    assert first == shelf / "Book.epub"
+
+    # Тот же файл под другим именем — не новая книга: раньше он получал «(1)»,
+    # отдельный book_id и статус «новая», хотя перевод уже лежал в data/output.
+    renamed = picked.parent / "Book (final).epub"
+    renamed.write_bytes(picked.read_bytes())
+    second, duplicate = library.import_book(renamed)
+    assert duplicate is True
+    assert second == first
+    assert [path.name for path in shelf.iterdir()] == ["Book.epub"]

@@ -262,13 +262,13 @@ def library_import(body: dict = Body(...)):
     if not path:
         raise HTTPException(400, "Не выбран файл")
     try:
-        target = library.import_book(path)
+        target, duplicate = library.import_book(path)
     except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
     entry = library.resolve(library.book_id(target))
     if entry is None:
         raise HTTPException(500, "Файл скопирован, но не виден в библиотеке")
-    return {"book": entry.to_dict()}
+    return {"book": entry.to_dict(), "duplicate": duplicate}
 
 
 @app.post("/api/library/pick")
