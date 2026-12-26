@@ -77,13 +77,18 @@ class RecordingTM(TranslationMemory):
         super().commit()
 
 
-def translate(tmp_path, client, cfg, tm=None, should_stop=None):
+def translate(tmp_path, client, cfg, tm=None, should_stop=None, on_progress=None):
     """Прогон по одному и тому же корпусу: 60 блоков, чанки по 10."""
     write_book(tmp_path / "book.epub", BLOCKS)
     document = EpubDocument(tmp_path / "book.epub")
     started = time.perf_counter()
     stats, targets = translate_chapters(
-        document.chapters, cfg, client=client, tm=tm, should_stop=should_stop
+        document.chapters,
+        cfg,
+        client=client,
+        tm=tm,
+        should_stop=should_stop,
+        on_progress=on_progress,
     )
     return stats, [text for chapter in targets for text in chapter], time.perf_counter() - started
 
@@ -163,6 +168,45 @@ def test_soft_stop_drains_inflight_chunks(tmp_path):
     done = [text for text in targets if text]
     assert len(done) == stats.translated == 30, "чанки в полёте дописываются"
     assert stats.issues == []
+
+
+def test_progress_counts_verbatim_and_reports_the_truthful_chunk(tmp_path):
+    """Отменённый на 3/6 прогон не рапортует «чанк 6/6», а verbatim-блоки
+    считаются обработанными: они переведены и лежат в TM.
+    """
+    stop = threading.Event()
+    calls: list[tuple[int, int, int, int]] = []
+
+    # Книга с дословным блоком: модель возвращает URL как есть, и это норма.
+    # Свой корпус: общий helper перезаписал бы книгу обычными предложениями.
+    blocks = [f"Sentence number {index} says something distinct." for index in range(60)]
+    blocks[5] = "https://example.com/series/book-one"
+    write_book(tmp_path / "book.epub", blocks)
+    document = EpubDocument(tmp_path / "book.epub")
+
+    class EchoingFake(ThreadSafeFake):
+        def chat(self, system: str, user: str) -> ChatResult:
+            result = super().chat(system, user)
+            result.text = result.text.replace(f"РУ:{blocks[5]}", blocks[5])
+            return result
+
+    fake = EchoingFake(delay=0.2, on_call=lambda n: stop.set() if n >= 3 else None)
+    stats, targets = translate_chapters(
+        document.chapters,
+        make_config(tmp_path, parallel=3),
+        client=fake,
+        should_stop=stop.is_set,
+        on_progress=lambda *args: calls.append(args),
+    )
+
+    assert stats.cancelled is True
+    assert stats.verbatim == 1, "ответ, совпавший с исходником дословного блока, — verbatim"
+    assert stats.translated == 29
+    assert calls, "on_progress вызывался"
+    done, total, chunk, chunks = calls[-1]
+    assert chunks == 6
+    assert chunk == 3, "финальный callback показывает обработанные чанки, а не весь план"
+    assert (done, total) == (30, 60), "verbatim засчитан в обработанные наравне с переведёнными"
 
 
 def test_stop_during_last_batch_is_not_missed(tmp_path):

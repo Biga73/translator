@@ -196,8 +196,14 @@ def translate_chapters(
 
     system = prompts.system_prompt(cfg.source_lang, cfg.target_lang)
     chunks = chunk_indices(pending, segments, cfg.max_chars, cfg.max_blocks)
+
+    def done_count() -> int:
+        # Verbatim-блоки обработаны и лежат в TM: в «готово» они идут наравне
+        # с переведёнными, иначе прогресс отстаёт от факта.
+        return stats.cached + stats.translated + stats.verbatim
+
     if on_progress:
-        on_progress(stats.cached, stats.segments, 0, len(chunks))
+        on_progress(done_count(), stats.segments, 0, len(chunks))
 
     workers = max(1, cfg.parallel)
 
@@ -408,7 +414,7 @@ def translate_chapters(
                     f"  чанк {completed}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
                 )
             if on_progress:
-                on_progress(stats.cached + stats.translated, stats.segments, completed, len(chunks))
+                on_progress(done_count(), stats.segments, completed, len(chunks))
 
     stats.seconds = time.perf_counter() - run_started
     # Стоп, пришедший во время последней пачки, цикл уже не проверит: подавать
@@ -420,7 +426,9 @@ def translate_chapters(
         tm.commit()
     final_targets = [target if target is not None else "" for target in targets]
     if on_progress:
-        on_progress(stats.cached + stats.translated, stats.segments, len(chunks), len(chunks))
+        # Финальный рапорт честный: при отмене дописаны только чанки в полёте,
+        # и «чанк N/M» показывает фактически обработанные, а не весь план.
+        on_progress(done_count(), stats.segments, completed, len(chunks))
     # При остановке часть блоков намеренно пустая — QA по ним дал бы сотни
     # ложных замечаний, поэтому проверяем только законченный прогон.
     if not stats.cancelled:
