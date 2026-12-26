@@ -18,6 +18,7 @@ from .inline import (
 )
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 DC = "http://purl.org/dc/elements/1.1/"
 DOCUMENT_XML = "word/document.xml"
@@ -50,25 +51,6 @@ CODE_FONTS = {
     "jetbrains mono",
 }
 TOC_STYLES = ("toc", "оглавлен")
-# Служебные элементы без текста: их переносим как есть, чтобы не терять
-# закладки, комментарии и объекты.
-OPAQUE_LOCAL = {
-    "drawing",
-    "object",
-    "pict",
-    "tab",
-    "br",
-    "cr",
-    "footnoteReference",
-    "endnoteReference",
-    "commentReference",
-    "bookmarkStart",
-    "bookmarkEnd",
-    "commentRangeStart",
-    "commentRangeEnd",
-    "oMath",
-    "oMathPara",
-}
 DROP_LOCAL = {"proofErr", "permStart", "permEnd", "lastRenderedPageBreak"}
 
 
@@ -164,8 +146,62 @@ def _rpr_key(rpr) -> bytes:
     return etree.tostring(rpr)
 
 
-def _has_opaque(run) -> bool:
-    return any(local(child.tag) in OPAQUE_LOCAL for child in run)
+def _service_children(run) -> list:
+    """Дети run, кроме текста и оформления: табуляция, разрыв, объект, закладка.
+
+    Раньше служебным считался список известных имён: два слова вокруг `w:tab`
+    шли в модель вместе, а соседний обычный run переводился — список нельзя
+    было продолжать бесконечно. Теперь служебное — всё, что не `w:t` и не
+    оформление: незнакомый элемент переживает перевод, а соседний текст
+    всё равно переводится.
+    """
+    return [
+        child
+        for child in run
+        if local(child.tag) not in DROP_LOCAL and local(child.tag) not in {"rPr", "t"}
+    ]
+
+
+def _run_entries(run) -> list[tuple[str, object, object]]:
+    """Куски текста и служебные дети run в порядке документа.
+
+    («text», rPr, фрагмент) и («opaque», None, элемент); соседние `w:t`
+    сливаются в один кусок — дробление текста на части смысла не несёт.
+    По этому же списку ходит и шаблон, и сигнатура аудита: и та, и другая
+    видят служебное место между кусками, а не «весь run служебный».
+    """
+    entries: list[tuple[str, object, object]] = []
+    buffer: list[str] = []
+    for child in run:
+        name = local(child.tag)
+        if name in DROP_LOCAL:
+            continue
+        if name == "t":
+            buffer.append(child.text or "")
+            continue
+        if name == "rPr":
+            continue
+        if buffer:
+            entries.append(("text", _rpr(run), "".join(buffer)))
+            buffer = []
+        entries.append(("opaque", None, child))
+    if buffer:
+        entries.append(("text", _rpr(run), "".join(buffer)))
+    return entries
+
+
+def _wrap_run(rpr, element):
+    """Служебный ребёнок run возвращается внутрь run: голый `w:tab` в `w:p` невалиден."""
+    run = etree.Element(qn("w:r"))
+    if rpr is not None:
+        run.append(etree.fromstring(etree.tostring(rpr)))
+    run.append(etree.fromstring(etree.tostring(element)))
+    return run
+
+
+def _link_target(link) -> str:
+    """Цель ссылки по её настоящим пространствам: r:id живёт в R, якорь — в W."""
+    return str(link.get(f"{{{R}}}id") or link.get(qn("w:anchor")) or "")
 
 
 def _format_key(rpr) -> tuple[str, ...]:
@@ -184,18 +220,45 @@ def _format_key(rpr) -> tuple[str, ...]:
 
 
 def inline_signature(paragraph) -> tuple:
-    """Visible formatting roles in order, ignoring plain-run fragmentation."""
-    roles = []
-    for run in paragraph.iter(qn("w:r")):
-        if not _run_text(run):
-            continue
-        role = _format_key(_rpr(run))
-        if role:
+    """Роли форматирования в порядке документа: выделение, объекты, ссылки.
+
+    Ссылка входит адресом цели (r:id из пространства R, якорь — из W): раньше
+    оба искались в W, все ссылки выглядели одинаково, и аудит не отличал
+    потерю адреса одной ссылки от другой. Внутренние роли ссылки идут плоско
+    после неё, а соседние одинаковые записи схлопываются: rebuild режет
+    перевод на run по куску текста, и дробление не должно выглядеть разметкой.
+    """
+    roles: list[tuple] = []
+
+    def add(role: tuple) -> None:
+        if not roles or roles[-1] != role:
             roles.append(role)
-        if _has_opaque(run):
-            roles.append(("object",))
-    for link in paragraph.iter(qn("w:hyperlink")):
-        roles.append(("link", str(link.get(qn("r:id")) or link.get("anchor") or "")))
+
+    def walk(container_element, inside_link: bool) -> None:
+        for child in container_element:
+            name = local(child.tag)
+            if name in DROP_LOCAL:
+                continue
+            if not inside_link and name == "pPr":
+                continue
+            if name == "hyperlink":
+                add(("link", _link_target(child)))
+                walk(child, True)
+                continue
+            if name == "r":
+                for kind, rpr, payload in _run_entries(child):
+                    if kind == "text":
+                        role = _format_key(rpr)
+                        if role:
+                            add(role)
+                    else:
+                        add(("object",))
+                continue
+            if name == "t":
+                continue
+            add(("object",))
+
+    walk(paragraph, False)
     return tuple(roles)
 
 
@@ -433,7 +496,7 @@ def build_docx_template(paragraph) -> DocxTemplate:
     base_rpr = None
 
     for run in paragraph.iter(qn("w:r")):
-        if _run_text(run) and not _has_opaque(run):
+        if _run_text(run) and not _service_children(run):
             base_rpr = _rpr(run)
             break
 
@@ -449,6 +512,29 @@ def build_docx_template(paragraph) -> DocxTemplate:
         parts.append(f"⟦{counter}⟧")
         order.append(("", counter))
 
+    def add_format(rpr, text: str) -> None:
+        nonlocal counter
+        counter += 1
+        nodes[counter] = DocxNode(kind="format", rpr=rpr)
+        parts.append(f"⟦{counter}⟧")
+        order.append(("", counter))
+        append_text(text)
+        parts.append(f"⟦/{counter}⟧")
+        order.append(("/", counter))
+
+    def add_piece(rpr, text: str, scope_key: bytes) -> None:
+        if _rpr_key(rpr) == scope_key:
+            append_text(text)
+        else:
+            add_format(rpr, text)
+
+    def emit_run(run, scope_key: bytes) -> None:
+        for kind, rpr, payload in _run_entries(run):
+            if kind == "text":
+                add_piece(rpr, payload, scope_key)
+            else:
+                add_opaque(_wrap_run(rpr, payload))
+
     for child in paragraph:
         name = local(child.tag)
         if name == "pPr" or name in DROP_LOCAL:
@@ -457,42 +543,44 @@ def build_docx_template(paragraph) -> DocxTemplate:
             if not _segment_text(child):
                 add_opaque(child)
                 continue
+            # Ссылка с несколькими rPr не сплющивается в первый: каждый кусок
+            # текста получает свой форматный узел, иначе жирно-курсивная ссылка
+            # перезаписывается одним run с первым rPr.
+            link_rpr = _hyperlink_rpr(child)
+            link_key = _rpr_key(link_rpr)
             counter += 1
-            nodes[counter] = DocxNode(
-                kind="link",
-                rpr=_hyperlink_rpr(child),
-                hyperlink=child,
-            )
-            parts.append(f"⟦{counter}⟧")
-            order.append(("", counter))
-            append_text(_segment_text(child))
-            parts.append(f"⟦/{counter}⟧")
-            order.append(("/", counter))
+            link_id = counter
+            nodes[link_id] = DocxNode(kind="link", rpr=link_rpr, hyperlink=child)
+            parts.append(f"⟦{link_id}⟧")
+            order.append(("", link_id))
+            for grand in child:
+                grand_name = local(grand.tag)
+                if grand_name in DROP_LOCAL:
+                    continue
+                if grand_name == "r":
+                    emit_run(grand, link_key)
+                else:
+                    # Закладка внутри ссылки — ребёнок hyperlink, а не run:
+                    # возвращается в контейнер ссылки как есть.
+                    add_opaque(grand)
+            parts.append(f"⟦/{link_id}⟧")
+            order.append(("/", link_id))
             continue
         if name == "r":
-            text = _run_text(child)
-            if not text or _has_opaque(child):
+            entries = _run_entries(child)
+            if not entries:
+                continue
+            if not any(kind == "text" for kind, _, _ in entries):
+                # Run без текста — только служебное: переносится целиком, как есть.
                 add_opaque(child)
                 continue
-            rpr = _rpr(child)
-            if _rpr_key(rpr) == base_key:
-                append_text(text)
-                continue
-            counter += 1
-            nodes[counter] = DocxNode(kind="format", rpr=rpr)
-            parts.append(f"⟦{counter}⟧")
-            order.append(("", counter))
-            append_text(text)
-            parts.append(f"⟦/{counter}⟧")
-            order.append(("/", counter))
+            for kind, rpr, payload in entries:
+                if kind == "text":
+                    add_piece(rpr, payload, base_key)
+                else:
+                    add_opaque(_wrap_run(rpr, payload))
             continue
-        if name in {"bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd"}:
-            add_opaque(child)
-            continue
-        if name in {"sdt", "smartTag", "ins", "del", "moveFrom", "moveTo"}:
-            add_opaque(child)
-            continue
-        # Формулы, объекты и прочие неизвестные элементы переносим целиком.
+        # Закладки, формулы, объекты и прочие неизвестные элементы переносим целиком.
         add_opaque(child)
 
     text = "".join(parts).strip()
@@ -515,11 +603,11 @@ def _make_run(rpr, text: str):
     return run
 
 
-def _make_hyperlink(template_link, rpr, text: str):
+def _make_hyperlink(template_link):
+    """Пустая ссылка с теми же атрибутами: run в неё добавляет emit по мере ответа."""
     link = etree.Element(qn("w:hyperlink"), nsmap=template_link.nsmap)
     for key, value in template_link.attrib.items():
         link.set(key, value)
-    link.append(_make_run(rpr, text))
     return link
 
 
@@ -544,42 +632,61 @@ def rebuild_paragraph(
 
     from .inline import TOKEN_RE
 
-    context: DocxNode | None = None
-    container = None
-    position = 0
+    # Скоупы в порядке открытия: контейнер берётся от внутренней ссылки,
+    # rPr текста — от внутреннего формата, а ссылка отвечает за формат,
+    # только когда форматного узла сверху нет. Модель обязана вернуть
+    # последовательность маркеров шаблона (`is_valid`), поэтому стек
+    # сбалансирован и пары «открыл-закрыл» совпадают.
+    scopes: list[DocxNode] = []
+    boxes: list = []
     emitted = False
 
+    def place() -> tuple:
+        box = None
+        rpr = None
+        for node, element in zip(reversed(scopes), reversed(boxes)):
+            if node.kind == "format" and rpr is None and node.rpr is not None:
+                rpr = node.rpr
+            if node.kind == "link" and box is None:
+                box = element
+                if rpr is None and node.rpr is not None:
+                    rpr = node.rpr
+        return box, rpr
+
     def emit(text: str) -> None:
-        nonlocal emitted, container
+        nonlocal emitted
         if not text:
             return
-        if context is not None and context.kind == "link":
-            if container is None:
-                container = _make_hyperlink(context.hyperlink, context.rpr, text)
-                paragraph.append(container)
-            else:
-                container.append(_make_run(context.rpr, text))
-        else:
-            rpr = context.rpr if context is not None and context.kind == "format" else template.base_rpr
-            paragraph.append(_make_run(rpr, text))
+        box, rpr = place()
+        (box if box is not None else paragraph).append(
+            _make_run(rpr if rpr is not None else template.base_rpr, text)
+        )
         emitted = True
 
+    position = 0
     for match in TOKEN_RE.finditer(translated):
-        closing, node_id = match.group(1), int(match.group(2))
-        node = template.docx_nodes.get(node_id)
+        node = template.docx_nodes.get(int(match.group(2)))
         if node is None:
-            # Маркероподобный кусок текста, а не узел шаблона: остаётся текстом.
+            # Маркероподобный кусок текста, а не узел шаблона: остаётся текстом —
+            # position не двигается, огрызок доедет с следующим куском.
             continue
         emit(translated[position : match.start()])
         if node.kind == "opaque":
-            paragraph.append(etree.fromstring(etree.tostring(node.element)))
+            box, _ = place()
+            (box if box is not None else paragraph).append(
+                etree.fromstring(etree.tostring(node.element))
+            )
             emitted = True
-        elif closing:
-            context = None
-            container = None
+        elif match.group(1):
+            if scopes:
+                scopes.pop()
+                boxes.pop()
         else:
-            context = node
-            container = None
+            box = _make_hyperlink(node.hyperlink) if node.kind == "link" else None
+            scopes.append(node)
+            boxes.append(box)
+            if box is not None:
+                paragraph.append(box)
         position = match.end()
     emit(translated[position:])
     if not emitted:
