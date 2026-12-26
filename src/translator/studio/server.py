@@ -20,7 +20,6 @@ from .. import support
 from ..config import Config, PROJECT_ROOT, load_config, resolve_path, server_spec
 from ..llm.client import LlamaClient
 from ..llm.prompts import LANG_NAMES
-from ..memory.analyzer import memory_file
 from ..tm.store import TranslationMemory
 from . import jobs, library
 from .jobs import MANAGER, Busy
@@ -415,7 +414,13 @@ def book_open(book_id: str, body: dict = Body(default={})):
     elif target == "folder":
         path = Path(entry.path).parent
     elif target == "memory":
-        path = memory_file(entry.path, entry.target_lang)
+        path = library.memory_file_for(entry)
+        if path is None:
+            # Ключ книги с форматом — своя память; старое имя без формата общее
+            # для одноимённых файлов, и его владелец подтверждает поле `source`.
+            # Чужой файл не открывается на правку: правки уехали бы в память
+            # другой книги.
+            raise HTTPException(404, "Память этой книги ещё не собрана")
     else:
         raise HTTPException(400, "Неизвестная цель")
     if not path.exists():

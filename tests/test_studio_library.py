@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from translator.studio.library import BookEntry, sort_key, status_of
+from translator.studio.library import BookEntry, memory_file_for, sort_key, status_of
 
 
 def entry(**overrides) -> BookEntry:
@@ -173,3 +173,40 @@ def test_import_keeps_a_different_book_with_the_same_name(tmp_path, monkeypatch)
     assert duplicate is False
     assert target == shelf / "Book (1).epub"
     assert (shelf / "Book.epub").read_bytes() == b"a completely different book"
+
+
+def test_memory_file_for_rejects_a_foreign_legacy_file(tmp_path, monkeypatch):
+    """Старое имя памяти общее для одноимённых книг: чужой файл не отдаётся на правку.
+
+    Ключ книги (`<имя>.<формат>.<язык>.yaml`) — свой по построению; у старого
+    имени владельца подтверждает поле `source`, как при подмешивании памяти.
+    Битый YAML открывается — его как раз чинят руками.
+    """
+    monkeypatch.setattr("translator.memory.analyzer.PROJECT_ROOT", tmp_path)
+    memory_dir = tmp_path / "data" / "memory"
+    memory_dir.mkdir(parents=True)
+    shelf = tmp_path / "in"
+    shelf.mkdir()
+    epub = shelf / "Alpha.epub"
+    docx = shelf / "Alpha.docx"
+    epub.write_bytes(b"epub")
+    docx.write_bytes(b"docx")
+    epub_entry = entry(path=str(epub))
+    docx_entry = entry(path=str(docx))
+
+    # своего файла ещё нет — отдавать нечего
+    assert memory_file_for(epub_entry) is None
+
+    keyed = memory_dir / "Alpha.epub.ru.yaml"
+    keyed.write_text("source: Alpha.epub\n", encoding="utf-8")
+    assert memory_file_for(epub_entry) == keyed
+
+    keyed.unlink()
+    legacy = memory_dir / "Alpha.ru.yaml"
+    legacy.write_text("source: Alpha.epub\n", encoding="utf-8")
+    assert memory_file_for(epub_entry) == legacy
+    # у Alpha.docx тот же stem, но владелец файла — Alpha.epub
+    assert memory_file_for(docx_entry) is None
+
+    legacy.write_text("{не yaml: [", encoding="utf-8")
+    assert memory_file_for(epub_entry) == legacy

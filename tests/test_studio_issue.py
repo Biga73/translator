@@ -79,6 +79,43 @@ def test_issue_endpoint_without_error_text_still_returns_a_url(monkeypatch):
     assert query["title"] == ["Задача завершилась без текста ошибки — см. журнал."]
 
 
+def test_book_open_memory_requires_a_file_that_belongs_to_the_book(tmp_path, monkeypatch):
+    """Кнопка «открыть память» отдаёт только файл, чей владелец подтверждён.
+
+    Старое имя без формата общее для одноимённых книг разных форматов: пока
+    поле `source` не подтверждает книгу, открытие отвечает 404 — иначе правки
+    улетели бы в память чужой книги.
+    """
+    monkeypatch.setattr("translator.memory.analyzer.PROJECT_ROOT", tmp_path)
+    memory_dir = tmp_path / "data" / "memory"
+    memory_dir.mkdir(parents=True)
+    shelf = tmp_path / "in"
+    shelf.mkdir()
+    book = shelf / "Alpha.epub"
+    book.write_bytes(b"epub")
+    entry = BookEntry(
+        id="alpha", path=str(book), title="Alpha", author="", size=4, target_lang="ru"
+    )
+    monkeypatch.setattr(server.library, "resolve", lambda book_id: entry)
+
+    with pytest.raises(HTTPException) as not_built:
+        server.book_open("alpha", {"target": "memory"})
+    assert not_built.value.status_code == 404
+
+    legacy = memory_dir / "Alpha.ru.yaml"
+    legacy.write_text("source: Alpha.docx\n", encoding="utf-8")
+    with pytest.raises(HTTPException) as foreign:
+        server.book_open("alpha", {"target": "memory"})
+    assert foreign.value.status_code == 404
+
+    opened: list[object] = []
+    monkeypatch.setattr(server.os, "startfile", lambda path: opened.append(path), raising=False)
+    legacy.write_text("source: Alpha.epub\n", encoding="utf-8")
+    result = server.book_open("alpha", {"target": "memory"})
+    assert opened == [legacy]
+    assert result == {"opened": str(legacy)}
+
+
 def test_unknown_job_is_rejected():
     with pytest.raises(HTTPException) as err:
         server.job_issue("нет-такой")

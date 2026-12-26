@@ -582,6 +582,28 @@ def last_fix(identifier: str) -> dict[str, Any] | None:
     return _json(last_fix_path(entry)) or None
 
 
+def memory_file_for(entry: BookEntry) -> Path | None:
+    """Файл памяти, который можно открывать на правку, или None, если это чужой.
+
+    Файл под ключом книги (`<имя>.<формат>.<язык>.yaml`) — свой по построению.
+    Старые имена без формата (`<имя>.<язык>.yaml`, `<имя>.yaml`) общие для
+    одноимённых книг разных форматов: владелец подтверждается полем `source`,
+    как это делает `load_book_memory` при подмешивании. Битый YAML открывается —
+    его как раз чинят руками.
+    """
+    path = memory_file(entry.path, entry.target_lang)
+    if not path.exists():
+        return None
+    if path.name == f"{artifact_key(entry.path, entry.target_lang)}.yaml":
+        return path
+    data = _yaml(path)
+    if data is None:
+        return path
+    if not source_matches(str(data.get("source") or ""), entry.path):
+        return None
+    return path
+
+
 def memory_data(identifier: str) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
