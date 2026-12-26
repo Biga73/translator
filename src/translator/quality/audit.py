@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..documents.inline import leftover_markers, literal_markers, visible
 from ..documents.loader import element_name, element_text, inline_signature, load_document
 from ..memory.book import BookMemory
-from ..verbatim import is_verbatim
+from ..verbatim import (
+    REASON_ABBREVIATION,
+    is_ambiguous_word,
+    is_verbatim,
+    verbatim_reason,
+)
 from .runlog import file_sha256
 
 MIN_RATIO = 0.4
@@ -17,8 +23,18 @@ MIN_LENGTH_FOR_RATIO = 40
 MIN_LENGTH_FOR_UNTRANSLATED = 60
 MIN_LATIN_RATIO = 0.4
 MIN_LETTERS_FOR_LATIN = 20
+# Ниже этой длины метрика «латиница» блок не видит: ей нужны и доля, и три
+# служебных слова, а «Go quickly.» остаётся незамеченным. Для короткого блока
+# вопрос решается прямо — есть ли в нём буквы целевого языка.
+SHORT_BLOCK_CHARS = 20
 MIN_LENGTH_FOR_DUPLICATE = 80
 GLOSSARY_ROOT = 4
+# Аудит смотрит книгу с кириллическим целевым языком — на том же предположении
+# стоит метрика «латиница». Оба правила совпадают с проверкой валидатора
+# (`CYRILLIC_RE`, `LATIN_RE` в pipeline/validate.py): валидатор действует на
+# каждой выдаче, аудит — на уже собранной книге, и разойтись они не должны.
+CYRILLIC_RE = re.compile(r"[а-яёіїєґ]", re.IGNORECASE)
+LATIN_RE = re.compile(r"[a-z]", re.IGNORECASE)
 
 ENGLISH_WORDS = {
     "the", "and", "of", "to", "was", "were", "that", "this", "he", "she",
@@ -228,7 +244,13 @@ def audit_books(
     output_path: str | Path,
     memory: BookMemory | None = None,
     chapter_limit: int | None = None,
+    keep: Iterable[str] = (),
 ) -> AuditReport:
+    """Замечания к готовой книге.
+
+    `keep` — имена из глоссария того же прогона: дословный класс блока решается
+    по нему, и без него аудит расходится с переводом (см. `keep_names`).
+    """
     source = load_document(source_path)
     output = load_document(output_path)
     report = AuditReport(
@@ -320,6 +342,7 @@ def audit_books(
                 target_text,
                 source_element,
                 output_element,
+                keep,
             )
             if glossary is not None and target_text:
                 glossary.check(chapter_index, block_index, source_text, target_text, report)
@@ -367,6 +390,7 @@ def _check_block(
     target: str,
     source_element,
     output_element,
+    keep: Iterable[str] = (),
 ) -> None:
     def add(kind: str, detail: str, severity: str = "error") -> None:
         report.findings.append(
@@ -385,10 +409,33 @@ def _check_block(
         # «Перевод» из одних маркеров (`⟦1⟧⟦/1⟧` вместо `<em>…</em>`) — пустой блок:
         # как строка он непустой, и без этой правки узел исчезал из главы молча.
         # Скобки, написанные в самом исходнике, блок держат: они его текст.
+        if not source:
+            return  # пустая вёрстка (отбивка, `<p></p>`): переводить было нечего
         add("пустой перевод", "блок пуст")
         return
+    if (
+        not WORD_RE.search(target)
+        and WORD_RE.search(source)
+        and not is_verbatim(source, keep)
+    ):
+        # Из блока пропали все буквы: «“ YOUUUU BIIIIITCH !”» → ««»». Как строка он
+        # непустой, точки не считаются текстом, и без этого замечания перевод
+        # терялся молча.
+        add("пустой перевод", "в блоке не осталось букв")
+        return
     if source.casefold() == target.casefold():
-        if is_verbatim(source):
+        reason = verbatim_reason(source, keep)
+        if reason is not None:
+            if reason == REASON_ABBREVIATION and is_ambiguous_word(source):
+                # «PM» и «NO» выглядят как сокращение и читаются как английское
+                # слово. Правило не решает, что из них в этом блоке, поэтому
+                # замечание остаётся — только предупреждением, а не ошибкой:
+                # `fix` не гоняет его к модели, а человек видит причину.
+                add(
+                    "не переведено",
+                    f"блок оставлен дословно как {reason}, но это и английское слово",
+                    "warning",
+                )
             return
         if len(source) < MIN_LENGTH_FOR_UNTRANSLATED:
             add(
@@ -401,6 +448,18 @@ def _check_block(
         return
     if leftover_markers(source, target):
         add("маркеры", "в тексте остались служебные маркеры ⟦…⟧ / [[n]]")
+    if (
+        len(target) < SHORT_BLOCK_CHARS
+        and LATIN_RE.search(target)
+        and not CYRILLIC_RE.search(target)
+    ):
+        # Короткий блок целиком латиницей метрика «латиница» не ловит: ей нужны
+        # ≥20 букв и три служебных слова, а «Go quickly.» — десять. Валидатор
+        # такой ответ отвергает, и аудит обязан видеть то же: иначе непереведённый
+        # блок уходит в книгу без единого замечания. Текст третьего письма (арабская
+        # вывеска) не трогаем — в нём латиницы нет.
+        if not is_verbatim(source, keep):
+            add("латиница", "короткий блок оставлен латиницей — не переведён")
 
     if PROMPT_LEAK_RE.search(target):
         add(

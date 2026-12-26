@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from translator.pipeline.validate import translation_problem
-from translator.verbatim import is_verbatim
+from translator.verbatim import (
+    REASON_ABBREVIATION,
+    is_ambiguous_word,
+    is_verbatim,
+    verbatim_reason,
+)
 
 
 def test_inline_markup_does_not_hide_echo():
@@ -239,3 +244,101 @@ def test_extra_marker_without_a_source_bracket_is_rejected():
     assert translation_problem("Sources: [[1]].", "Источники: [[1]] и [[2]].") == (
         "в переводе остались служебные маркеры"
     )
+
+
+def test_prose_about_artificial_intelligence_is_translated():
+    """Фраза об ИИ в ответе про ИИ — перевод, а не слова модели о себе."""
+    assert (
+        translation_problem(
+            "The exhibit explained artificial intelligence.",
+            "Экспозиция объясняла искусственный интеллект.",
+        )
+        is None
+    )
+    assert (
+        translation_problem(
+            "The AI woke up in the dark.",
+            "Искусственный интеллект проснулся в темноте.",
+        )
+        is None
+    )
+    assert (
+        translation_problem("Her name was Ai.", "Её звали Ай.") is None
+    )
+
+
+def test_ai_identity_refusal_is_positional():
+    assert (
+        translation_problem(
+            "Translate the passage.",
+            "As an AI language model, I cannot translate this text.",
+        )
+        == "модель отказалась переводить"
+    )
+    assert (
+        translation_problem(
+            "Переведи абзац.", "Как языковая модель, я не могу это перевести."
+        )
+        == "модель отказалась переводить"
+    )
+    # Хвост ответа — тоже край блока: перевод кончился, началась модель.
+    assert (
+        translation_problem(
+            "The door opened.",
+            "Дверь открылась. As an AI, I cannot continue.",
+        )
+        == "модель отказалась переводить"
+    )
+
+
+def test_service_phrase_around_the_translation_is_rejected():
+    assert (
+        translation_problem(
+            "The door opened.", "Here is the translation: Дверь открылась."
+        )
+        == "модель добавила служебную фразу"
+    )
+    assert (
+        translation_problem(
+            "The door opened.",
+            "Дверь открылась. Tell me if you need anything else.",
+        )
+        == "модель добавила служебную фразу"
+    )
+    # Одиночное «Sure!» и цитата латиницей — текст книги, а не надставка модели.
+    assert translation_problem("Sure! I am coming.", "Sure! Я сейчас подойду.") is None
+    assert (
+        translation_problem(
+            'He said "Never give up!" and left.',
+            'Он сказал «Never give up!» и вышел.',
+        )
+        is None
+    )
+
+
+def test_target_script_is_the_alphabet_of_the_target_language():
+    assert translation_problem("! تدخل لا – محظورة", "! لا تدخل – محظورة") is None
+    assert (
+        translation_problem("Привет.", "Здравствуй!", target_lang="en")
+        == "в переводе нет латиницы"
+    )
+
+
+def test_verbatim_reason_names_the_class():
+    assert verbatim_reason("44") == "только цифры и знаки"
+    assert verbatim_reason("www.randomhouse.ca") == "адрес или почта"
+    assert verbatim_reason("v3.1") == "номер версии"
+    assert verbatim_reason("Bomb Light", keep=["Bomb Light"]) == "имя из глоссария"
+    assert verbatim_reason("Copyright © 2013 Apress Inc.") == "копирайт"
+    assert verbatim_reason("ISBN 0-14-044926-X") == "номер ISBN"
+    assert verbatim_reason("CRUSH: 1011.") == "метка с номером"
+    assert verbatim_reason("E3-20230718-JV-NF-ORI") == "служебный идентификатор"
+    assert verbatim_reason("FSS") == REASON_ABBREVIATION
+    assert verbatim_reason("Termination Shock") is None
+
+
+def test_ambiguous_abbreviation_is_distinguished_from_a_code():
+    assert is_ambiguous_word("NO")
+    assert is_ambiguous_word("IT")
+    assert not is_ambiguous_word("FSS")
+    assert not is_ambiguous_word("ISBN 978-1-4767-6571-6")

@@ -6,6 +6,7 @@ from ebooklib import epub
 
 from translator.config import Config
 from translator.documents.epub import EpubDocument
+from translator.glossary.loader import Glossary
 from translator.llm import prompts
 from translator.llm.client import ChatResult, LlamaError
 from translator.quality.qa import Issue
@@ -642,4 +643,110 @@ def test_source_markers_do_not_block_the_translation(tmp_path):
     tm = TranslationMemory(tmp_path / "tm.sqlite3")
     stats, _ = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
     assert stats.cached == 2
+    tm.close()
+
+
+class ArtificialIntelligenceClient:
+    """Ответ по-русски про ИИ: лексика совпадает с темой блока SF-прозы."""
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
+        text = "\n".join(
+            f"[[{number}]] Искусственный интеллект проснулся." for number, _ in markers
+        )
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+class ServicePhraseClient:
+    """Перевод есть, но вокруг него служебная фраза модели."""
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
+        text = "\n".join(
+            f"[[{number}]] Here is the translation: Дверь открылась."
+            for number, _ in markers
+        )
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def test_ai_prose_block_is_translated_and_cached(tmp_path):
+    """Валидный текст про искусственный интеллект не считается отказом."""
+    path = tmp_path / "ai.epub"
+    write_book(
+        path,
+        ["The AI woke up in the dark.", "Artificial intelligence closed the exhibit."],
+    )
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=ArtificialIntelligenceClient(), tm=tm
+    )
+
+    assert stats.failed == 0
+    assert stats.translated == 2
+    assert targets[0][0] == "Искусственный интеллект проснулся."
+    assert tm.get("The AI woke up in the dark.", "en", "ru") == (
+        "Искусственный интеллект проснулся."
+    )
+    tm.close()
+
+    # Инвариант 2: повторный прогон не спрашивает модель ни про один блок.
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(
+        document.chapters, cfg, client=ExplodingClient(), tm=tm
+    )
+    assert stats.cached == 2
+    tm.close()
+
+
+def test_service_phrase_does_not_reach_the_memory(tmp_path):
+    """Надставка «Here is the translation:» — не перевод и не запись в TM."""
+    path = tmp_path / "phrase.epub"
+    write_book(path, ["The door opened.", "She waited outside."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+
+    stats, _ = translate_chapters(
+        document.chapters, cfg, client=ServicePhraseClient(), tm=tm
+    )
+
+    assert stats.translated == 0
+    assert stats.failed == 2
+    assert tm.count() == 0
+    messages = [issue.message for issue in stats.issues]
+    assert messages.count("модель добавила служебную фразу") == 2
+    tm.close()
+
+
+def test_glossary_keep_reaches_the_validator(tmp_path):
+    """Runner, QA и аудит судят дословные блоки одним списком имён."""
+    path = tmp_path / "keep.epub"
+    write_book(path, ["Bomb Light", "The rest of the paragraph."])
+    cfg = make_config(tmp_path)
+
+    tm = TranslationMemory(tmp_path / "kept.sqlite3")
+    document = EpubDocument(path)
+    stats, targets = translate_chapters(
+        document.chapters,
+        cfg,
+        client=EchoClient(),
+        tm=tm,
+        glossary=Glossary(keep=["Bomb Light"]),
+    )
+    assert stats.verbatim == 1
+    assert stats.failed == 1  # второй блок — проза, её эхом не перевести
+    assert targets[0][0] == "Bomb Light"
+    assert tm.get("Bomb Light", "en", "ru") == "Bomb Light"
+    tm.close()
+
+    # Без того же списка имя отвергается, и блок не кэшируется никогда.
+    tm = TranslationMemory(tmp_path / "bare.sqlite3")
+    document = EpubDocument(path)
+    stats, _ = translate_chapters(document.chapters, cfg, client=EchoClient(), tm=tm)
+    assert stats.verbatim == 0
+    assert stats.failed == 2
+    assert tm.count() == 0
     tm.close()

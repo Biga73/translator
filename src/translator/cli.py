@@ -28,7 +28,7 @@ from .config import (
 from .documents.loader import element_text, load_document, output_path
 from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
-from .glossary.loader import default_glossary_path, load_glossary
+from .glossary.loader import default_glossary_path, keep_names, load_glossary
 from .llm.client import LlamaClient, LlamaError, connect
 from .llm.server import get_manager
 from .llm.prompts import ensure_lang
@@ -211,6 +211,7 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument(
         "--strict", action="store_true", help="предупреждения тоже считать ошибкой"
     )
+    audit.add_argument("--glossary", help="путь к YAML-глоссарию")
     audit.add_argument("--no-glossary", action="store_true", help="не проверять глоссарий")
     audit.add_argument(
         "--semantic",
@@ -448,14 +449,21 @@ def _auto_fix_after_translate(
     memory,
     cfg: Config,
     args: argparse.Namespace,
+    keep: tuple[str, ...] = (),
 ) -> None:
     """Аудит свежего перевода и одна точечная правка ошибок.
 
     Предупреждения остаются на ручной разбор: половина из них — легитимный
     текст (имена, URL), и автоматический проход только тратил бы модель.
+    `keep` — имена глоссария, по которым перевод принял блок дословно; аудит
+    судит той же мерой, иначе имя всплывает замечанием и правка просит модель.
     """
     report = audit_books(
-        document.path, output, memory=memory, chapter_limit=args.limit_chapters
+        document.path,
+        output,
+        memory=memory,
+        chapter_limit=args.limit_chapters,
+        keep=keep,
     )
     report_path = audit_report_path(document.path, cfg.target_lang)
     write_json(report_path, report.to_dict())
@@ -486,6 +494,10 @@ def _auto_fix_after_translate(
         argv += ["--ctx", str(args.num_ctx)]
     if args.limit_chapters:
         argv += ["--chapters", str(args.limit_chapters)]
+    # Глоссарий перевода обязан дойти до правки: без него `fix` сверял бы дословные
+    # блоки по общему файлу пары, а не по тому списку имён, что принял прогон.
+    if args.glossary:
+        argv += ["--glossary", str(args.glossary)]
     if args.config:
         argv = ["--config", str(args.config), *argv]
     print()
@@ -502,7 +514,11 @@ def _auto_fix_after_translate(
         )
         return
     after = audit_books(
-        document.path, output, memory=memory, chapter_limit=args.limit_chapters
+        document.path,
+        output,
+        memory=memory,
+        chapter_limit=args.limit_chapters,
+        keep=keep,
     )
     write_json(report_path, after.to_dict())
     print(
@@ -643,7 +659,14 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     if not tm:
         print("Автоисправление пропущено: память переводов отключена (--no-tm)")
         return 0
-    _auto_fix_after_translate(document, output, memory, cfg, args)
+    _auto_fix_after_translate(
+        document,
+        output,
+        memory,
+        cfg,
+        args,
+        keep=tuple(glossary.keep) if glossary else (),
+    )
     return 0
 
 
@@ -942,9 +965,13 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config) if args.config else None)
     memory = None
+    # Журнал прогона даёт и язык цели, и глоссарий: аудит сверяет дословные блоки
+    # с теми же именами, по которым перевод их принял.
+    run = read_run_log(args.source, cfg.target_lang)
+    keep = ()
     if not args.no_glossary:
-        run = read_run_log(args.source, cfg.target_lang)
         target_lang = run.get("target_lang") or cfg.target_lang
+        keep = keep_names(cfg.source_lang, target_lang, args.glossary or run.get("glossary"))
         memory_path = (
             Path(args.memory)
             if args.memory
@@ -966,6 +993,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         args.output,
         memory=memory,
         chapter_limit=args.chapters,
+        keep=keep,
     )
     if args.semantic:
         client = _llm_client(
@@ -1111,7 +1139,13 @@ def _cmd_fix(args: argparse.Namespace) -> int:
                 )
                 return 1
     else:
-        audit = audit_books(source, output, memory=memory, chapter_limit=args.chapters)
+        audit = audit_books(
+            source,
+            output,
+            memory=memory,
+            chapter_limit=args.chapters,
+            keep=tuple(glossary.keep) if glossary else (),
+        )
         findings = [asdict(finding) for finding in audit.findings]
         report_path = (
             Path(args.audit_json) if args.audit_json else audit_report_path(source, cfg.target_lang)

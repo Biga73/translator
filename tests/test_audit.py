@@ -21,12 +21,12 @@ def write_book(path, blocks: list[str]) -> None:
     epub.write_epub(str(path), book)
 
 
-def audit(tmp_path, source_blocks, target_blocks, memory=None):
+def audit(tmp_path, source_blocks, target_blocks, memory=None, keep=()):
     source = tmp_path / "source.epub"
     target = tmp_path / "target.epub"
     write_book(source, source_blocks)
     write_book(target, target_blocks)
-    return audit_books(source, target, memory=memory)
+    return audit_books(source, target, memory=memory, keep=keep)
 
 
 def kinds(report) -> list[str]:
@@ -471,3 +471,57 @@ def test_repeated_target_is_a_warning(tmp_path):
     report = audit(tmp_path, [long_source_one, long_source_two], [long_target, long_target])
     assert "повтор" in kinds(report)
     assert report.errors == []
+
+
+def test_keep_names_are_judged_as_the_run_judged_them(tmp_path):
+    """Имя из глоссария прогона не всплывает замечанием: перевод его принял.
+
+    Без `keep` аудит расходился с пайплайном: блок принят по глоссарию, а
+    замечание уводило его в `fix` — и модель переводила имя заново.
+    """
+    report = audit(tmp_path, ["Bomb Light"], ["Bomb Light"])
+    assert [f.kind for f in report.findings] == ["не переведено"]
+    assert report.findings[0].severity == "warning"
+
+    kept = audit(tmp_path, ["Bomb Light"], ["Bomb Light"], keep=["Bomb Light"])
+    assert kept.findings == []
+
+
+def test_ambiguous_abbreviation_stays_a_warning_with_reason(tmp_path):
+    report = audit(tmp_path, ["NO"], ["NO"])
+    assert len(report.findings) == 1
+    finding = report.findings[0]
+    assert finding.kind == "не переведено"
+    assert finding.severity == "warning"
+    assert "аббревиатур" in finding.detail
+    assert report.errors == []
+
+
+def test_isbn_with_check_digit_x_is_not_untranslated(tmp_path):
+    report = audit(tmp_path, ["ISBN 0-14-044926-X"], ["ISBN 0-14-044926-X"])
+    assert report.findings == []
+
+
+def test_short_latin_block_is_reported(tmp_path):
+    # Метрика «латиница» требует ≥20 букв и трёх служебных слов; такой блок короче.
+    report = audit(tmp_path, ["The door opened slowly."], ["Go quickly."])
+    assert "латиница" in kinds(report)
+
+
+def test_block_left_in_another_script_is_not_reported(tmp_path):
+    # Арабская вывеска в переводной книге — не латиница и не непереведённый блок.
+    report = audit(tmp_path, ["! تدخل لا – محظورة"], ["! لا تدخل – محظورة"])
+    assert "латиница" not in kinds(report)
+
+
+def test_block_without_letters_is_an_empty_translation(tmp_path):
+    report = audit(tmp_path, ['"Wait there!" she called.'], ["«»"])
+    details = [f.detail for f in report.findings]
+    assert "в блоке не осталось букв" in details
+    assert report.errors
+
+
+def test_empty_block_on_both_sides_is_not_reported(tmp_path):
+    report = audit(tmp_path, ["", "Hello world."], ["", "Привет, мир."])
+    assert report.errors == []
+    assert [f.kind for f in report.findings if f.kind != "структура"] == []

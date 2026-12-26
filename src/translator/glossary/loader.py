@@ -48,3 +48,22 @@ def load_glossary(path: str | Path | None) -> Glossary | None:
     if not terms and not keep:
         return None
     return Glossary(terms=terms, keep=keep)
+
+
+def keep_names(
+    source_lang: str, target_lang: str, path: str | Path | None = None
+) -> tuple[str, ...]:
+    """Имена, которые перевод обязан оставить дословно, или пустой список.
+
+    Нужен и аудиту, и правке: перевод блок принял по глоссарию, а проверка без
+    того же списка помечает имя «не переведено», и `fix` отправляет его модели
+    снова. Путь — явный флаг или журнал прогона; своего файла у книги нет, если
+    на паре языков глоссария не заведено.
+    """
+    if path and not Path(path).exists():
+        # Явный флаг командной строки: молча проверить книгу без имён значило бы
+        # вернуть замечания, которых в прогоне не было.
+        raise ValueError(f"Глоссарий не найден: {path}")
+    resolved = Path(path) if path else default_glossary_path(source_lang, target_lang)
+    glossary = load_glossary(resolved)
+    return tuple(glossary.keep) if glossary else ()
