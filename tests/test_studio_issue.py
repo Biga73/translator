@@ -34,7 +34,13 @@ def _error_job(monkeypatch) -> object:
         )
     job.status = "error"
     job.error = "llama-server не поднялся\nпроверьте VRAM"
-    job.meta = {"model": "gemma4-31b", "chapters": 2, "think": False, "build_memory": False}
+    job.meta = {
+        "model": "gemma4-31b",
+        "chapters": 2,
+        "think": False,
+        "build_memory": False,
+        "memory_missing": True,
+    }
     job.emit("чанк 3 не отвечал")
     return job
 
@@ -177,19 +183,85 @@ def test_unknown_job_is_rejected():
     assert err.value.status_code == 404
 
 
+def _entry(output: str | None = None) -> BookEntry:
+    return BookEntry(
+        id="book",
+        path="D:/in/Book.epub",
+        title="Book",
+        author="",
+        size=1,
+        target_lang="ru",
+        output=output,
+    )
+
+
 def test_issue_command_mirrors_the_buttons_settings():
-    assert server._issue_command({"kind": "audit"}, {}, "Book.epub") == 'translator audit "Book.epub"'
+    assert server._issue_command({"kind": "audit"}, {}, _entry(), "Book.epub") == (
+        'translator audit "Book.epub"'
+    )
+    assert server._issue_command(
+        {"kind": "audit"}, {}, _entry("D:/out/Book.ru.epub"), "Book.epub"
+    ) == 'translator audit "Book.epub" "Book.ru.epub"', "аудит без второго пути не повторить"
     meta = {
         "target_lang": "ru",
         "model": "gemma4-31b",
         "chapters": 3,
         "think": False,
         "build_memory": False,
+        "memory_missing": True,
     }
-    assert server._issue_command({"kind": "translate"}, meta, "Book.epub") == (
+    assert server._issue_command({"kind": "translate"}, meta, None, "Book.epub") == (
         'translator translate "Book.epub" --to ru --model gemma4-31b --limit-chapters 3 '
         "--no-think --no-memory"
     )
+
+
+def test_issue_command_for_fix_collects_the_resolved_meta():
+    """Репорт правки собирается из разрешённых фактов meta, а не сырых опций карточки.
+
+    Раннер `fix` пишет в meta модель, think, dry-run и путь репорта до запуска
+    дочернего CLI — команда в issue совпадает с той, что реально была запущена.
+    """
+    meta = {
+        "model": "translategemma-27b",
+        "think": True,
+        "dry_run": True,
+        "report": "data/studio/book.ru.selected.json",
+    }
+    assert server._issue_command({"kind": "fix"}, meta, _entry("D:/out/Book.ru.epub"), "Book.epub") == (
+        'translator fix "Book.epub" --output "Book.ru.epub" '
+        '--report "data/studio/book.ru.selected.json" '
+        "--model translategemma-27b --think --dry-run"
+    )
+
+
+def test_issue_command_for_memory_names_the_glossary_command():
+    """Память строит дочерний `translator glossary` — репорт должен звать его же."""
+    meta = {
+        "model": "gemma4-31b",
+        "source_lang": "en",
+        "target_lang": "uk",
+        "fresh": True,
+        "think": True,
+    }
+    assert server._issue_command({"kind": "memory"}, meta, None, "Book.epub") == (
+        'translator glossary "Book.epub" --model gemma4-31b --from en --to uk --fresh --think'
+    )
+
+
+def test_issue_command_keeps_no_memory_only_when_memory_was_missing():
+    """build_memory=False не отключает подмешивание существующей памяти.
+
+    Раннер перевода подмешивает готовую память независимо от флага сборки:
+    --no-memory в репорте при существующей памяти предлагал бы прогон,
+    теряющий имена персонажей.
+    """
+    meta = {"target_lang": "ru", "build_memory": False}
+    assert "--no-memory" not in server._issue_command(
+        {"kind": "translate"}, meta, None, "Book.epub"
+    )
+    meta["memory_missing"] = True
+    assert "--no-memory" in server._issue_command({"kind": "translate"}, meta, None, "Book.epub")
 
 
 # --- замечания аудита -> форма «Качество перевода» -----------------------

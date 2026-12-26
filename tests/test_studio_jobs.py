@@ -432,6 +432,32 @@ def test_memory_build_serves_the_same_pair_as_the_translation(monkeypatch):
     assert args[args.index("--from") + 1] == "en"
     assert args[args.index("--to") + 1] == "uk", "память строится под пару перевода"
     assert summaries == ["uk"], "итог сборки читается из файла той же пары"
+    cfg = jobs.load_config()
+    assert job.meta == {
+        "model": (cfg.glossary_model or cfg.model).strip(),
+        "source_lang": "en",
+        "target_lang": "uk",
+        "fresh": False,
+        "think": False,
+    }, "факты сборки памяти попадают в meta до запуска дочернего CLI"
+
+
+def test_memory_stage_leaves_the_translate_meta_alone(tmp_path, monkeypatch):
+    """Этап памяти перевода не пишет свою модель в meta задачи перевода.
+
+    Память строит вспомогательный глоссарий-аналитик: перезапиши он meta,
+    баг-репорт перевода советовал бы `--model gemma4-31b` вместо модели перевода.
+    """
+    monkeypatch.setattr(jobs, "_run_cli", lambda job, args: 0)
+    monkeypatch.setattr(
+        jobs.library, "memory_summary", lambda book_id, target_lang=None: None
+    )
+    job = jobs.Job(id="j-meta", kind="translate", book_id="book", book_title="Book")
+    job.meta["model"] = "translategemma-27b"
+
+    assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml")
+    assert job.meta["model"] == "translategemma-27b"
+    assert "think" not in job.meta and "fresh" not in job.meta
 
 
 def test_memory_stage_rebuilds_when_the_source_changed_without_the_card(tmp_path, monkeypatch):
@@ -504,6 +530,38 @@ def test_start_client_records_the_serving_mode_it_launched(tmp_path, monkeypatch
         "extra_args": [],
     }
     assert "F:" not in str(job.meta["serving"]) and ":\\" not in str(job.meta["serving"])
+    assert job.meta["think"] is None, "профиль без think не навязывает рассуждения"
+
+
+def test_start_client_takes_think_from_the_profile_when_flag_is_unset(tmp_path, monkeypatch):
+    """think=None у прямого вызова API не означал «как в профиле».
+
+    Профиль выключенного think (инвариант 9: рассуждения дороже впятеро) должен
+    доходить до клиента так же, как в CLI, и падать в meta — иначе баг-репорт
+    собирал команду без флага, а прогон шёл с ним.
+    """
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    kwargs: list[dict] = []
+    monkeypatch.setattr(jobs, "server_status", lambda: {"running": False})
+    monkeypatch.setattr(jobs, "llama_manager", lambda: object())
+    monkeypatch.setattr(
+        jobs, "connect", lambda spec, manager=None, **kw: kwargs.append(kw) or object()
+    )
+    cfg = Config(
+        models={"m": {"file": str(gguf), "ctx": 4096, "parallel": 1, "think": False}},
+        num_ctx=4096,
+        parallel=1,
+    )
+    job = jobs.Job(id="j-think", kind="translate", book_id="m", book_title="M")
+
+    jobs.start_client(job, cfg, "m", think=None)
+    assert kwargs[0]["think"] is False, "профиль выключенного think важнее дефолта"
+    assert job.meta["think"] is False
+
+    jobs.start_client(job, cfg, "m", think=True)
+    assert kwargs[1]["think"] is True, "явный флаг важнее профиля"
+    assert job.meta["think"] is True
 
 
 def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
@@ -527,6 +585,7 @@ def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
         lambda *args, **kwargs: {"path": str(tmp_path / "audit.json"), "summary": {}},
     )
     monkeypatch.setattr(jobs, "STUDIO_DIR", tmp_path)
+    monkeypatch.setattr(jobs, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(
         jobs, "log_file", lambda path, lang, kind, owner=None: tmp_path / "fixes.jsonl"
     )
@@ -534,12 +593,18 @@ def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "_run_cli", lambda job, args: calls.append(args) or 0)
 
     job = jobs.Job(id="j", kind="fix", book_id="b", book_title="t")
-    jobs.fix(job, entry, {"severity": "error"})
+    jobs.fix(job, entry, {"severity": "error", "model": "gemma4-31b", "think": False})
 
     selected = json.loads(next(tmp_path.glob("*.selected.json")).read_text(encoding="utf-8"))
     assert selected["source_sha256"] == "a" * 64
     assert selected["output_sha256"] == "b" * 64
     assert "--trust-addressing" not in calls[0]
+    assert job.meta["model"] == "gemma4-31b"
+    assert job.meta["think"] is False
+    assert job.meta["dry_run"] is False
+    report = job.meta["report"]
+    assert report.endswith(".selected.json") and "\\" not in report
+    assert not os.path.isabs(report), "репорт правки живёт в репозитории — путь относительный"
 
 
 def test_auto_fix_reuses_the_warm_client_instead_of_a_child(tmp_path, monkeypatch):

@@ -473,6 +473,7 @@ def _job_meta(entry: library.BookEntry, options: dict[str, Any]) -> dict[str, An
     return {
         "model": options.get("model"),
         "chapters": options.get("chapters"),
+        "think": options.get("think"),
         "build_memory": bool(options.get("build_memory", True)),
         "memory_missing": not entry.memory,
         "auto_audit": bool(options.get("auto_audit", True)),
@@ -627,19 +628,68 @@ def job_stop(job_id: str):
     return {"stopped": MANAGER.stop(job_id)}
 
 
-def _issue_command(snap: dict[str, Any], meta: dict[str, Any], name: str) -> str:
-    """Команда, равная нажатию кнопки в интерфейсе, — чтобы её можно было повторить."""
+def _issue_command(
+    snap: dict[str, Any],
+    meta: dict[str, Any],
+    entry: library.BookEntry | None,
+    name: str,
+) -> str:
+    """Команда, равная нажатию кнопки в интерфейсе, — чтобы её можно было повторить.
+
+    Пути в issue сокращаются до имён файлов (репорт правки живёт внутри
+    репозитория и идёт относительным путём). Строится только из meta: раннеры
+    пишут туда разрешённые факты (`model`, `think`, пары языков), а не сырые
+    опции карточки — иначе репорт советует то, чего прогон не делал.
+    """
     kind = str(snap.get("kind") or "translate")
-    parts = ["translator", kind, f'"{name}"']
+    if kind == "audit":
+        parts = ["translator", "audit", f'"{name}"']
+        if entry is not None and entry.output:
+            parts.append(f'"{Path(entry.output).name}"')
+        if meta.get("chapters"):
+            parts += ["--chapters", str(meta["chapters"])]
+        return " ".join(parts)
+    if kind == "fix":
+        parts = ["translator", "fix", f'"{name}"']
+        if entry is not None and entry.output:
+            parts += ["--output", f'"{Path(entry.output).name}"']
+        if meta.get("report"):
+            parts += ["--report", f'"{meta["report"]}"']
+        if meta.get("model"):
+            parts += ["--model", str(meta["model"])]
+        if meta.get("think") is True:
+            parts.append("--think")
+        elif meta.get("think") is False:
+            parts.append("--no-think")
+        if meta.get("dry_run"):
+            parts.append("--dry-run")
+        return " ".join(parts)
+    if kind == "memory":
+        # память строит дочерний `translator glossary` — команда та же
+        parts = ["translator", "glossary", f'"{name}"']
+        if meta.get("model"):
+            parts += ["--model", str(meta["model"])]
+        if meta.get("source_lang"):
+            parts += ["--from", str(meta["source_lang"])]
+        if meta.get("target_lang"):
+            parts += ["--to", str(meta["target_lang"])]
+        if meta.get("fresh"):
+            parts.append("--fresh")
+        if meta.get("think"):
+            parts.append("--think")
+        return " ".join(parts)
+    parts = ["translator", "translate", f'"{name}"']
     if meta.get("target_lang"):
         parts += ["--to", str(meta["target_lang"])]
     if meta.get("model"):
         parts += ["--model", str(meta["model"])]
-    if kind == "translate" and meta.get("chapters"):
+    if meta.get("chapters"):
         parts += ["--limit-chapters", str(meta["chapters"])]
-    if kind == "translate" and meta.get("think") is False:
+    if meta.get("think") is False:
         parts.append("--no-think")
-    if kind == "translate" and not meta.get("build_memory", True):
+    if not meta.get("build_memory", True) and meta.get("memory_missing"):
+        # --no-memory честен, только когда памяти не было вовсе: иначе студия
+        # всё равно подмешала бы существующую, а репорт предлагал бы её игнорировать
         parts.append("--no-memory")
     return " ".join(parts)
 
@@ -657,7 +707,7 @@ def job_issue(job_id: str, open_browser: bool = True):
     cfg = load_config()
     error = str(snap.get("error") or "").strip() or "Задача завершилась без текста ошибки — см. журнал."
     body = support.issue_body(
-        command=_issue_command(snap, meta, name),
+        command=_issue_command(snap, meta, entry, name),
         error=error,
         detail=support.last_log_lines(snap.get("lines") or []),
         env=support.environment(cfg, model=str(meta.get("model") or cfg.model)),

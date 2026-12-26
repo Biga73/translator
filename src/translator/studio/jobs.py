@@ -429,6 +429,13 @@ def start_client(job: Job, cfg: Config, model: str, *, think: bool | None) -> Ll
     менеджер ждёт до 10 минут, поэтому в журнал пишем отдельную строку заранее:
     иначе кажется, что задача зависла.
     """
+    if think is None:
+        # Как в CLI (_llm_client): явный флаг важнее профиля, профиль важнее
+        # дефолта. Прямой вызов API с think=None не должен включать рассуждения
+        # у модели, чей профиль их выключил (инвариант 9: gemma4-31b дороже впятеро).
+        think = model_profile(cfg, model).get("think")
+    # Разрешённый think — в meta: баг-репорт собирает команду только из meta.
+    job.meta["think"] = think
     status = server_status()
     if status.get("running"):
         job.emit(f"llama-server уже работает: модель «{status.get('alias') or model}»")
@@ -1072,6 +1079,15 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     if options.get("dry_run"):
         args.append("--dry-run")
 
+    # Разрешённые факты — в meta: баг-репорт собирает команду только из meta,
+    # и она обязана совпасть с той, что реально пойдёт в дочерний CLI.
+    job.meta.update(
+        model=model,
+        think=think,
+        dry_run=bool(options.get("dry_run")),
+        report=selected_path.relative_to(PROJECT_ROOT).as_posix(),
+    )
+
     job.emit(f"Точечная правка моделью {model}")
     _run_cli(job, args)
     if job.cancel.is_set():
@@ -1133,6 +1149,17 @@ def _build_book_memory(
         args.append("--fresh")
     if options.get("think"):
         args.append("--think")
+    if job.kind == "memory":
+        # Память строит дочерний `translator glossary`: разрешённые факты — в meta,
+        # баг-репорт собирает команду только из meta. На этапе памяти перевода meta
+        # не трогаем — там уже лежат факты самого перевода, а не вспомогательной модели.
+        job.meta.update(
+            model=model,
+            source_lang=source,
+            target_lang=target,
+            fresh=bool(options.get("fresh")),
+            think=bool(options.get("think")),
+        )
     job.emit(f"Построение памяти книги моделью {model}")
     job.emit("Это долгий этап: индексатор + батчи по 40 кандидатов")
     _run_cli(job, args)
