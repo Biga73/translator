@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from translator.config import Config
 from translator.studio import jobs
 from translator.studio.jobs import Busy, JobManager
 from translator.studio.library import BookEntry
@@ -318,3 +319,54 @@ def test_memory_stage_honours_stop_before_translate(tmp_path, monkeypatch):
 
     assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml") is False
     assert "перевод не начинался" in _log(job)
+
+
+def test_start_client_records_the_serving_mode_it_launched(tmp_path, monkeypatch):
+    """Сервинг пишется в мета задачи в момент старта, а не пересчитывается в конце.
+
+    Правка идёт отдельным процессом и позже; если пересчитывать профиль при записи
+    журнала, профиль, поправленный между этапами, припишет прогону чужую команду.
+    """
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    draft = tmp_path / "draft.gguf"
+    draft.write_bytes(b"gguf")
+    specs: list = []
+    monkeypatch.setattr(jobs, "server_status", lambda: {"running": False})
+    monkeypatch.setattr(jobs, "llama_manager", lambda: object())
+    monkeypatch.setattr(
+        jobs, "connect", lambda spec, manager=None, **kwargs: specs.append(spec) or object()
+    )
+    cfg = Config(
+        models={
+            "m": {
+                "file": str(gguf),
+                "draft": str(draft),
+                "ctx": 8192,
+                "parallel": 1,
+                "draft_n_max": 5,
+                "kv_type": "f16",
+            }
+        },
+        num_ctx=4096,
+        parallel=3,
+    )
+    job = jobs.Job(id="j4", kind="translate", book_id="m", book_title="M")
+
+    jobs.start_client(job, cfg, "m", think=None)
+
+    assert (specs[0].ctx, specs[0].parallel) == (8192, 1), "сервер поднимается по профилю"
+    assert cfg.parallel == 1, "нитей раннера столько же, сколько слотов (инвариант 16)"
+    assert job.meta["serving"] == {
+        "ctx": 8192,
+        "parallel": 1,
+        "kv_type": "f16",
+        "flash_attn": "on",
+        "gpu_layers": "all",
+        "load_mode": "mlock",
+        "draft": "draft.gguf",
+        "draft_n_max": 5,
+        "template": None,
+        "extra_args": [],
+    }
+    assert "F:" not in str(job.meta["serving"]) and ":\\" not in str(job.meta["serving"])

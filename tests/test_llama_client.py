@@ -13,7 +13,14 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from translator.config import Config, load_config, model_profile, server_spec
+from translator.config import (
+    Config,
+    load_config,
+    model_profile,
+    resolve_profile,
+    server_spec,
+    serving_record,
+)
 from translator.llm import client as client_module
 from translator.llm.client import ChatResult, LlamaClient, connect
 from translator.llm.server import LlamaError, ServerSpec
@@ -552,3 +559,172 @@ def test_load_config_reads_known_keys(tmp_path):
     assert cfg.llama_url == "http://127.0.0.1:9999"
     assert cfg.model == "translategemma-27b", "не указанные поля берут дефолты"
     assert server_spec(cfg, "m").ctx == 2048
+
+
+# --- схема профиля (A-30) ------------------------------------------------------
+#
+# Реестр правят руками, и профиль — единственное место, где настраивают сервинг.
+# Молча проигнорированный ключ превращает замер в иллюзию: chrF снимают с новой
+# глубиной спекуляции в YAML, а сервер стартует со старой.
+
+
+def test_profile_rejects_an_unknown_key():
+    with pytest.raises(ValueError) as excinfo:
+        resolve_profile("tuned", {"file": "models/t.gguf", "greedy_sampling": True})
+    message = str(excinfo.value)
+    assert "models.tuned" in message and "greedy_sampling" in message, message
+    assert "ctx" in message, "сообщение обязано перечислять поддерживаемые ключи"
+
+
+def test_profile_rejects_a_spelling_of_a_supported_key():
+    # num_ctx — имя поля конфига, а не профиля: принять его значит перевести с
+    # молча сброшенным контекстом.
+    with pytest.raises(ValueError, match="num_ctx"):
+        resolve_profile("tuned", {"num_ctx": 8192})
+
+
+@pytest.mark.parametrize("key", ["ctx", "parallel", "draft_n_max"])
+@pytest.mark.parametrize("value", [0, -8192, 1.5, "много", True, None])
+def test_profile_rejects_a_non_positive_counter(key, value):
+    with pytest.raises(ValueError) as excinfo:
+        resolve_profile("tuned", {key: value})
+    assert key in str(excinfo.value), "в сообщении обязан быть имя ключа"
+
+
+def test_profile_reads_a_number_written_as_a_string():
+    assert resolve_profile("tuned", {"ctx": "8192", "parallel": "2"}) == {"ctx": 8192, "parallel": 2}
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("load_mode", "magic"),
+        ("load_mode", "MMap"),
+        ("flash_attn", "yes"),
+        ("gpu_layers", "sometimes"),
+        ("gpu_layers", -1),
+        ("think", "no"),
+        ("extra_args", "--mlock"),
+        ("extra_args", ["--no-mmap", 5]),
+        ("vram", "много"),
+        ("vram", -22.1),
+        ("file", ""),
+        ("kv_type", 8),
+    ],
+)
+def test_profile_rejects_a_value_llama_server_would_not_take(key, value):
+    with pytest.raises(ValueError) as excinfo:
+        resolve_profile("tuned", {key: value})
+    assert key in str(excinfo.value)
+
+
+def test_profile_lists_the_allowed_values_for_an_enum():
+    with pytest.raises(ValueError) as excinfo:
+        resolve_profile("tuned", {"load_mode": "map"})
+    message = str(excinfo.value)
+    for option in ("auto", "mmap", "mlock", "dio"):
+        assert option in message, "опечатку чинят по списку допустимых значений"
+
+
+def test_profile_accepts_the_llama_value_domains():
+    profile = resolve_profile(
+        "tuned",
+        {
+            "load_mode": "mmap+mlock",
+            "flash_attn": "auto",
+            "gpu_layers": "all",
+            "kv_type": "q8_0",
+            "extra_args": ["--no-mmap", "--threads", "16"],
+            "think": False,
+            "vram": 22.1,
+        },
+    )
+    assert profile["extra_args"] == ["--no-mmap", "--threads", "16"]
+    assert profile["gpu_layers"] == "all"
+
+
+def test_load_config_validates_every_profile_of_the_registry(tmp_path):
+    # Запасной профиль с опечаткой живёт молча и всплывает в тот день, когда его
+    # выберет doctor — поэтому проверка на загрузке, а не на выборе.
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "model: work\nglossary_model: work\n"
+        "models:\n  work:\n    file: models/work.gguf\n  spare:\n    file: models/spare.gguf\n    top_k: 5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        load_config(path)
+    message = str(excinfo.value)
+    assert "models.spare" in message and "top_k" in message, message
+
+
+def test_server_spec_reads_the_tuned_keys_out_of_the_profile():
+    cfg = Config(
+        models={
+            "tuned": {
+                "file": "models/tuned.gguf",
+                "draft": "models/draft.gguf",
+                "ctx": 8192,
+                "parallel": 1,
+                "draft_n_max": 6,
+                "kv_type": "f16",
+                "flash_attn": "off",
+                "gpu_layers": "12",
+                "load_mode": "mmap",
+                "extra_args": ["--no-mmap"],
+            }
+        },
+        num_ctx=1024,
+        parallel=2,
+    )
+    spec = server_spec(cfg, "tuned")
+    assert (spec.ctx, spec.parallel) == (8192, 1)
+    assert spec.draft_n_max == 6, "глубина спекуляции из YAML обязана дойти до сервера"
+    assert spec.kv_type == "f16"
+    assert spec.flash_attn == "off"
+    assert spec.gpu_layers == "12"
+    assert spec.load_mode == "mmap"
+    assert spec.extra_args == ["--no-mmap"]
+
+
+def test_server_spec_without_tuned_keys_keeps_the_previous_launch():
+    """Профиль только с ctx/parallel сервится ровно как до схемы ключей."""
+    defaults = ServerSpec(binary="b", file="f", alias="b")
+    cfg = Config(
+        models={"plain": {"file": "models/plain.gguf", "ctx": 4096, "parallel": 3}},
+        num_ctx=1024,
+        parallel=2,
+    )
+    spec = server_spec(cfg, "plain")
+    for field_name in ("draft_n_max", "kv_type", "flash_attn", "gpu_layers", "load_mode"):
+        assert getattr(spec, field_name) == getattr(defaults, field_name), field_name
+    assert spec.extra_args == []
+
+
+def test_serving_record_names_files_instead_of_paths():
+    """Журналы и отчёты уходят в публичный репозиторий: пути этой машины — лишние."""
+    cfg = Config(
+        models={
+            "tuned": {
+                "file": "F:/llama/models/tuned.gguf",
+                "draft": "F:/llama/models/draft.gguf",
+                "template": "F:/llama/templates/tuned.jinja",
+                "ctx": 8192,
+                "parallel": 1,
+                "draft_n_max": 4,
+            }
+        },
+    )
+    record = serving_record(server_spec(cfg, "tuned"))
+    assert record["draft"] == "draft.gguf"
+    assert record["template"] == "tuned.jinja"
+    assert record["draft_n_max"] == 4
+    assert (record["ctx"], record["parallel"]) == (8192, 1)
+    assert not [v for v in record.values() if isinstance(v, str) and ":" in v], record
+
+
+def test_serving_record_of_a_profile_without_a_draft(tmp_path):
+    record = serving_record(server_spec(Config(models={"bare": {"file": "models/bare.gguf"}}), "bare"))
+    assert record["draft"] is None
+    assert record["draft_n_max"] is None, "глубина без черновика — ложная деталь замера"
+    assert record["template"] is None

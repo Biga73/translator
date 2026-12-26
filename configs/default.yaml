@@ -8,6 +8,13 @@ glossary_model: gemma4-31b
 
 # Реестр профилей: имя → GGUF и режим сервинга. Имя попадает в --alias, поэтому
 # его же передают как model в запросах. Файлы вне репозитория, пути машинные.
+# Поддерживаемые ключи: file, source, template, draft, draft_source, ctx, parallel,
+# vram, think, а для экспериментов с сервингом — draft_n_max (глубина спекуляции,
+# по умолчанию 3), kv_type ("q8_0"), flash_attn ("on"), gpu_layers ("all"),
+# load_mode ("mlock"), extra_args (список строк в конец команды). Неизвестный ключ
+# или значение вне домена llama.cpp — ошибка загрузки, а не молчаливый пропуск:
+# иначе замер меняется не тем, чем кажется. Применённый профиль виден в
+# `translator models` / `check` и в журнале прогона (`data/reports/<имя>.run.json`).
 models:
   translategemma-27b:
     file: F:/llama/models/translategemma-27b/translategemma-27b-it-Q4_K_M.gguf

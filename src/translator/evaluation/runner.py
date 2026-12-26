@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import statistics
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
-from ..config import Config
+from ..config import Config, server_spec, serving_record
 from ..documents.epub import EpubDocument
 from ..documents.inline import strip_tokens
 from ..llm.client import LlamaClient
@@ -65,6 +65,9 @@ class EvalReport:
     length_ratio_median: float
     untranslated: int
     seconds: float
+    # Режим сервинга рядом с метрикой: chrF без слотов, ctx и глубины спекуляции —
+    # цифра без условия замера, сравнить такие прогоны нельзя.
+    serving: dict = field(default_factory=dict)
 
 
 def evaluate_case(case: TestCase, cfg: Config, client: LlamaClient, progress=print) -> TestResult:
@@ -178,7 +181,27 @@ def run_eval(cases: list[TestCase], cfg: Config, client: LlamaClient, progress=p
         length_ratio_median=statistics.median(ratios) if ratios else 0.0,
         untranslated=sum(test.untranslated for test in tests),
         seconds=sum(test.seconds for test in tests),
+        # Тот же резолвер и тот же оверрайд, что у клиента: eval принудительно
+        # сериален (cfg.parallel = 1), и записывать ему слоты профиля — врать о замере.
+        serving=serving_record(server_spec(cfg, cfg.model, parallel=cfg.parallel)),
     )
+
+
+def _serving_line(serving: dict) -> str:
+    """Режим сервинга одной строкой — та же, что у команды запуска llama-server."""
+    if not serving:
+        return ""
+    bits = [
+        f"ctx {serving.get('ctx')}×{serving.get('parallel')}",
+        f"KV {serving.get('kv_type')}",
+        f"FA {serving.get('flash_attn')}",
+        f"слои {serving.get('gpu_layers')}",
+    ]
+    if serving.get("draft"):
+        bits.append(f"черновик {serving['draft']} n={serving.get('draft_n_max')}")
+    if serving.get("extra_args"):
+        bits.append(" ".join(serving["extra_args"]))
+    return "Сервер: " + ", ".join(bits)
 
 
 def _percent(value: float | None) -> str:
@@ -190,8 +213,11 @@ def _dialogue(ok: int, total: int) -> str:
 
 
 def format_report(report: EvalReport) -> str:
-    lines = [
-        f"Модель: {report.model}",
+    lines = [f"Модель: {report.model}"]
+    serving = _serving_line(report.serving)
+    if serving:
+        lines.append(serving)
+    lines += [
         "",
         f"{'Тест':<5}{'Произведение':<26}{'chrF':>6}{'BLEU':>7}{'длина':>7}"
         f"{'латиница':>10}{'числа':>7}{'реплики':>9}{'заимств.':>10}{'без пер.':>9}",
@@ -217,10 +243,15 @@ def format_report(report: EvalReport) -> str:
 
 
 def markdown_report(report: EvalReport) -> str:
+    serving = _serving_line(report.serving)
     lines = [
         f"# Оценка перевода: {report.model}",
         "",
         f"Дата: {report.created_at}",
+    ]
+    if serving:
+        lines += ["", serving]
+    lines += [
         "",
         "Эталон — опубликованные переводы: литературный ориентир, а не буквальный. "
         "chrF — основная метрика, BLEU на перефразирующих переводах занижен. "

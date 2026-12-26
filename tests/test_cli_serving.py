@@ -18,18 +18,20 @@ import yaml
 import translator.cli as cli
 from translator.cli import main
 from translator.config import Config, load_config, server_spec
+from translator.pipeline.runner import Stats
 
 from test_repair import FakeClient, prepare_book, write_book
 
 BIG = "one-slot"     # профиль с жёстким потолком: один слот по 8192
 FAST = "many-slots"  # профиль просит больше слотов, чем стоит в глобальном конфиге
 BARE = "no-keys"     # профиль без ctx/parallel — наследует глобальные значения
+TUNED = "knobs"      # профиль с подкрученным сервингом: KV, attention, спекуляция
 
 
 def make_config(tmp_path, **overrides) -> str:
     """Конфиг с существующими «GGUF» и профилями, заведомо отличающимися от глобалей."""
     models = {}
-    for name, ctx, parallel in ((BIG, 8192, 1), (FAST, 2048, 4), (BARE, None, None)):
+    for name, ctx, parallel in ((BIG, 8192, 1), (FAST, 2048, 4), (BARE, None, None), (TUNED, 4096, 2)):
         gguf = tmp_path / "models" / f"{name}.gguf"
         gguf.parent.mkdir(parents=True, exist_ok=True)
         gguf.write_bytes(b"gguf")
@@ -39,6 +41,19 @@ def make_config(tmp_path, **overrides) -> str:
         if parallel:
             profile["parallel"] = parallel
         models[name] = profile
+    draft = tmp_path / "models" / "knobs-draft.gguf"
+    draft.write_bytes(b"gguf")
+    models[TUNED].update(
+        {
+            "draft": str(draft),
+            "draft_n_max": 6,
+            "kv_type": "f16",
+            "flash_attn": "off",
+            "gpu_layers": "12",
+            "load_mode": "mmap",
+            "extra_args": ["--no-mmap"],
+        }
+    )
     data = {
         "llama_bin": str(__file__),
         "llama_port": 9099,
@@ -331,3 +346,108 @@ def test_server_spec_remains_the_single_resolver(tmp_path):
     assert server_spec(cfg, BIG).parallel == 1
     assert server_spec(cfg, BIG, parallel=3).parallel == 3
     assert server_spec(cfg, BARE).parallel == cfg.parallel == 2
+
+
+def test_run_log_records_the_serving_mode_of_the_run(tmp_path, logs, serving):
+    """Журнал без ctx, слотов и глубины черновика — метрика без условия замера."""
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path),
+            "translate",
+            str(book),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--model",
+            TUNED,
+            "--no-tm",
+        ]
+    )
+
+    assert code == 0
+    record = json.loads((logs / "book.run.json").read_text(encoding="utf-8"))
+    assert record["model"] == TUNED
+    assert record["serving"] == {
+        "ctx": 4096,
+        "parallel": 2,
+        "kv_type": "f16",
+        "flash_attn": "off",
+        "gpu_layers": "12",
+        "load_mode": "mmap",
+        "draft": "knobs-draft.gguf",
+        "draft_n_max": 6,
+        "template": None,
+        "extra_args": ["--no-mmap"],
+    }
+    # Статистика — тот же формат, что публикует раннер: своя копия у CLI разъехалась
+    # бы со студией, и по журналам нельзя было бы сравнить прогоны.
+    assert set(record["stats"]) == set(Stats().as_dict())
+
+
+def test_flags_beat_the_profile_in_the_run_log_too(tmp_path, logs, serving):
+    book = tmp_path / "book.epub"
+    write_book(book, ["The one sentence is long enough to look like prose to the checks."])
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path),
+            "translate",
+            str(book),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--model",
+            TUNED,
+            "--ctx",
+            "6000",
+            "--parallel",
+            "1",
+            "--no-tm",
+        ]
+    )
+
+    assert code == 0
+    record = json.loads((logs / "book.run.json").read_text(encoding="utf-8"))
+    assert (record["serving"]["ctx"], record["serving"]["parallel"]) == (6000, 1)
+    assert record["serving"]["kv_type"] == "f16", "флаг не сбрасывает остальной профиль"
+
+
+def test_check_and_models_show_the_tuned_keys(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_live_server", lambda cfg: {"state": "down", "alias": "", "file": ""})
+    config = make_config(tmp_path, model=TUNED, glossary_model=TUNED)
+
+    assert main(["--config", config, "models"]) == 0
+    printed = capsys.readouterr().out
+    tuned_line = next(line for line in printed.splitlines() if TUNED in line)
+    assert "draft_n_max: 6" in tuned_line, tuned_line
+    assert "kv_type: f16" in tuned_line and "flash_attn: off" in tuned_line, tuned_line
+    assert "load_mode: mmap" in tuned_line and "extra_args: --no-mmap" in tuned_line, tuned_line
+    # Дефолты на каждом профиле — шум: молча применённый ключ и есть причина
+    # «я поменял конфиг, а прогоны не изменились».
+    quiet_line = next(line for line in printed.splitlines() if BIG in line)
+    assert "kv_type" not in quiet_line and "сервер —" not in quiet_line, quiet_line
+
+    assert main(["--config", config, "check"]) == 0
+    checked = capsys.readouterr().out
+    assert "draft_n_max: 6" in checked, checked
+
+
+def test_check_fails_loudly_on_an_unsupported_profile_key(tmp_path, monkeypatch, capsys):
+    # Профиль читают руками; молча проигнорированный ключ означает прогон со
+    # старыми аргументами, поэтому ошибка — до поднятия сервера.
+    path = tmp_path / "config.yaml"
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    path.write_text(
+        f"model: m\nglossary_model: m\nmodels:\n  m:\n    file: {gguf.as_posix()}\n    top_k: 5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "_live_server", lambda cfg: {"state": "down", "alias": "", "file": ""})
+
+    assert main(["--config", str(path), "check"]) == 1
+    err = capsys.readouterr().err
+    assert "models.m" in err and "top_k" in err, err
+    assert "Traceback" not in err, "неверный конфиг — сообщение, а не падение"

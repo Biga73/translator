@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from translator.config import Config, server_spec
 from translator.llm import server as srv
 from translator.llm.server import (
     LlamaError,
@@ -322,6 +323,55 @@ def test_no_jinja_without_a_template(tmp_path):
 def test_extra_args_go_last(tmp_path):
     args = make_spec(tmp_path, extra_args=["--no-mmap", "--threads", "16"]).command()
     assert args[-3:] == ["--no-mmap", "--threads", "16"]
+
+
+def test_a_tuned_profile_key_reaches_the_command_line(tmp_path):
+    """Ключ YAML → аргумент llama-server одним сквозным прогодом.
+
+    На этом разъезде ServerSpec уже умел флаги, а резолвер профиля их не читал:
+    «померить глубину спекуляции» давало прежнюю команду и прежний chrF.
+    """
+    paths = engine_paths(tmp_path)
+    cfg = Config(
+        llama_bin=paths["binary"],
+        models={
+            "tuned": {
+                "file": paths["file"],
+                "draft": paths["draft"],
+                "template": paths["template"],
+                "ctx": 8192,
+                "parallel": 1,
+                "draft_n_max": 6,
+                "kv_type": "f16",
+                "flash_attn": "off",
+                "gpu_layers": "12",
+                "load_mode": "mmap",
+                "extra_args": ["--no-mmap"],
+            }
+        },
+    )
+    args = server_spec(cfg, "tuned").command()
+
+    assert value_after(args, "--spec-draft-n-max") == "6"
+    assert value_after(args, "--cache-type-k") == "f16"
+    assert value_after(args, "--flash-attn") == "off"
+    assert value_after(args, "--n-gpu-layers") == "12"
+    assert value_after(args, "--load-mode") == "mmap"
+    assert value_after(args, "--ctx-size") == "8192"
+    assert args[-1] == "--no-mmap", "ручные аргументы идут после движковых флагов"
+
+
+def test_a_profile_without_tuning_launches_the_untouched_command(tmp_path):
+    """Обратная сторона: пока ключей нет, команда не меняется — старые замеры в силе."""
+    paths = engine_paths(tmp_path)
+    cfg = Config(
+        llama_bin=paths["binary"],
+        models={"plain": {"file": paths["file"], "ctx": 4096, "parallel": 3}},
+    )
+    tuned = server_spec(cfg, "plain")
+    assert tuned.command() == make_spec(
+        tmp_path, binary=paths["binary"], file=paths["file"], alias="plain", ctx=4096, parallel=3
+    ).command()
 
 
 def test_missing_binary_names_path_and_config_key(tmp_path):

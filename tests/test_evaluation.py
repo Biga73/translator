@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
 import pytest
 from ebooklib import epub
 
 from translator.config import Config
 from translator.evaluation.corpus import load_testbooks
-from translator.evaluation.runner import evaluate_case, format_report, markdown_report, run_eval
+from translator.evaluation.runner import (
+    evaluate_case,
+    format_report,
+    markdown_report,
+    report_dict,
+    run_eval,
+)
 from translator.llm.client import ChatResult
 
 EN_BLOCKS = ["First source.", "Second source.", "Third source.", "Fourth source."]
@@ -128,3 +135,25 @@ def test_run_eval_builds_report(testbooks, tmp_path):
     assert 0 < report.chrf < 100
     assert "chrF" in format_report(report)
     assert "| T01 |" in markdown_report(report)
+
+
+def test_eval_report_records_the_serving_mode(testbooks, tmp_path):
+    """chrF без ctx, слотов и глубины черновика — цифра без условия замера."""
+    cfg = make_config(tmp_path)
+    report = run_eval(load_testbooks(testbooks), cfg, MappingClient())
+
+    assert report.serving["ctx"] == cfg.num_ctx
+    assert report.serving["parallel"] == cfg.parallel, "в журнал уходит то, с чем реально сервили"
+    assert report.serving["draft"] is None
+    assert "Сервер:" in format_report(report)
+    assert "Сервер:" in markdown_report(report)
+    assert report_dict(report)["serving"]["ctx"] == cfg.num_ctx
+
+
+def test_eval_report_of_an_older_run_prints_no_empty_server_line(testbooks, tmp_path):
+    # Отчёты лежат на диске и до этой поля: пустой `serving` не должен превращаться
+    # в строку «Сервер: ctx None×None».
+    report = run_eval(load_testbooks(testbooks), make_config(tmp_path), MappingClient())
+    quiet = replace(report, serving={})
+    assert "Сервер" not in format_report(quiet)
+    assert "Сервер" not in markdown_report(quiet)

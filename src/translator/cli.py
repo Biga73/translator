@@ -16,11 +16,13 @@ from ebooklib.exceptions import EpubException
 from .config import (
     DEFAULT_CONFIG,
     PROJECT_ROOT,
+    SERVED_KEYS,
     Config,
     load_config,
     model_profile,
     resolve_path,
     server_spec,
+    serving_record,
     used_models,
 )
 from .documents.loader import load_document, output_path
@@ -367,22 +369,16 @@ def _same_file(first: Path, second: Path) -> bool:
         return False
 
 
-def _stats_dict(stats: Stats) -> dict:
-    return {
-        "chapters": stats.chapters,
-        "segments": stats.segments,
-        "cached": stats.cached,
-        "translated": stats.translated,
-        "verbatim": stats.verbatim,
-        "fallbacks": stats.fallbacks,
-        "inline_retried": stats.inline_retried,
-        "inline_kept": stats.inline_kept,
-        "failed": stats.failed,
-        "seconds": round(stats.seconds, 1),
-        "prompt_tokens": stats.prompt_tokens,
-        "eval_tokens": stats.eval_tokens,
-        "issues": len(stats.issues),
-    }
+def _serving_of(cfg: Config, model: str, *, num_ctx=None, parallel=None) -> dict:
+    """Режим сервинга для журнала прогона.
+
+    Пустой профиль или кривой ключ не должны ронять запись перевода, который уже
+    сохранён: журнал — это наблюдение, а не условие успеха прогона.
+    """
+    try:
+        return serving_record(server_spec(cfg, model, num_ctx=num_ctx, parallel=parallel))
+    except ValueError:
+        return {}
 
 
 def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
@@ -608,7 +604,10 @@ def _cmd_translate(args: argparse.Namespace) -> int:
             "limit_chapters": args.limit_chapters,
             "started": started,
             "finished": now_iso(),
-            "stats": _stats_dict(stats),
+            # Профиль сервинга рядом со статистикой: без него прогон неотличим от
+            # прогона с другими слотами, ctx или глубиной спекуляции.
+            "serving": _serving_of(cfg, cfg.model, num_ctx=args.num_ctx, parallel=args.parallel),
+            "stats": stats.as_dict(),
             "issues_file": str(issue_log.path),
         },
     )
@@ -1315,9 +1314,18 @@ def _profile_report(cfg: Config, name: str, *, required: bool = True) -> tuple[s
         # llama-server: профиль важнее общих num_ctx/parallel (инвариант 16).
         spec = server_spec(cfg, name)
         bits.append(f"ctx {spec.ctx}×{spec.parallel}")
-    except (TypeError, ValueError):
-        bits.append("ctx/parallel не число")
-        problems.append(f"models.{name}.ctx/parallel — значения должны быть числами")
+    except (TypeError, ValueError) as exc:
+        bits.append("ctx/parallel неверные")
+        # Сообщение уже с префиксом models.<имя>.<ключ>: резолвер профилей называет
+        # место ошибки, дублировать его незачем.
+        problems.append(str(exc))
+    # Показываем только то, что профиль задал сам: дефолты на каждом профиле — шум,
+    # а молча применённый ключ и есть причина «я поменял, а прогоны не изменились».
+    tuned = [f"{key}: {profile[key]}" for key in SERVED_KEYS if key in profile]
+    if profile.get("extra_args"):
+        tuned.append("extra_args: " + " ".join(profile["extra_args"]))
+    if tuned:
+        bits.append("сервер — " + ", ".join(tuned))
     return f"{name} — " + ", ".join(bits), problems
 
 

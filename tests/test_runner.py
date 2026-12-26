@@ -8,7 +8,8 @@ from translator.config import Config
 from translator.documents.epub import EpubDocument
 from translator.llm import prompts
 from translator.llm.client import ChatResult, LlamaError
-from translator.pipeline.runner import translate_chapters
+from translator.quality.qa import Issue
+from translator.pipeline.runner import Stats, translate_chapters
 from translator.tm.store import TranslationMemory
 
 
@@ -397,3 +398,33 @@ def test_single_prompt_reminds_about_markers_only_when_present():
 
     assert "⟦1⟧" in with_markers.split("He could")[0]
     assert "⟦1⟧" not in plain
+
+
+def test_stats_journal_shape_is_published_by_the_runner_itself():
+    """Один формат журнала на CLI и студию: две копии разъезжаются молча.
+
+    Наборе полей тут проверяется не порядок, а состав: по журналу нужно суметь
+    сказать, чем один ночной прогон отличался от другого.
+    """
+    stats = Stats(
+        chapters=2, segments=30, cached=4, translated=24, verbatim=2, pending=6,
+        fallbacks=1, inline_retried=3, inline_kept=2, failed=1,
+        seconds=10.0, llm_seconds=30.0, prompt_tokens=1200, eval_tokens=600,
+    )
+    stats.issues.append(Issue(0, 0, "нет перевода"))
+    record = stats.as_dict()
+
+    assert record == {
+        "chapters": 2, "segments": 30, "cached": 4, "translated": 24, "verbatim": 2,
+        "pending": 6, "fallbacks": 1, "inline_retried": 3, "inline_kept": 2, "failed": 1,
+        "seconds": 10.0, "llm_seconds": 30.0, "tokens_per_second": 60.0,
+        "prompt_tokens": 1200, "eval_tokens": 600, "issues": 1, "cancelled": False,
+    }
+    # Wall time и сумма запросов — разные числа при parallel > 1; без второго поля
+    # нельзя сказать, упор был в GPU или в нитях.
+    assert record["llm_seconds"] == 3 * record["seconds"]
+
+
+def test_stats_journal_of_an_empty_run_still_has_every_key():
+    assert set(Stats().as_dict()) == set(Stats(seconds=1.0).as_dict())
+    assert Stats().as_dict()["tokens_per_second"] == 0.0, "нулевой прогон не делит на ноль"

@@ -48,6 +48,31 @@ class Stats:
     def tokens_per_second(self) -> float:
         return self.eval_tokens / self.seconds if self.seconds > 0 else 0.0
 
+    def as_dict(self) -> dict:
+        """Формат журнала прогона. Один на CLI и студию: две копии разъезжаются
+        молча, и по журналу нельзя сказать, чем отличались прогоны."""
+        return {
+            "chapters": self.chapters,
+            "segments": self.segments,
+            "cached": self.cached,
+            "translated": self.translated,
+            "verbatim": self.verbatim,
+            "pending": self.pending,
+            "fallbacks": self.fallbacks,
+            "inline_retried": self.inline_retried,
+            "inline_kept": self.inline_kept,
+            "failed": self.failed,
+            "seconds": round(self.seconds, 1),
+            # Wall time и сумма запросов расходятся ровно во число слотов; без
+            # второго поля нельзя сказать, был ли упор в GPU или в нити.
+            "llm_seconds": round(self.llm_seconds, 1),
+            "tokens_per_second": round(self.tokens_per_second, 1),
+            "prompt_tokens": self.prompt_tokens,
+            "eval_tokens": self.eval_tokens,
+            "issues": len(self.issues),
+            "cancelled": self.cancelled,
+        }
+
 
 def _split_targets(chapters: list[Chapter], targets: list[str]) -> list[list[str]]:
     result: list[list[str]] = []

@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec
+from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec, serving_record
 from ..documents.loader import load_document, output_suffix
 from ..glossary.loader import default_glossary_path, load_glossary
 from ..llm.client import LlamaClient, connect
@@ -30,7 +30,7 @@ from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
 from ..memory.analyzer import default_memory_path, file_sha256
 from ..memory.book import load_memory
-from ..pipeline.runner import Stats, translate_chapters
+from ..pipeline.runner import translate_chapters
 from ..quality.audit import audit_books
 from ..quality.runlog import (
     IssueLog,
@@ -70,26 +70,6 @@ def _tone(text: str) -> str:
     if any(marker in low for marker in ("готово", "файл:", "проверка завершена", "ok")):
         return "ok"
     return "info"
-
-
-def _stats_dict(stats: Stats) -> dict[str, Any]:
-    return {
-        "chapters": stats.chapters,
-        "segments": stats.segments,
-        "cached": stats.cached,
-        "translated": stats.translated,
-        "verbatim": stats.verbatim,
-        "pending": stats.pending,
-        "fallbacks": stats.fallbacks,
-        "inline_retried": stats.inline_retried,
-        "inline_kept": stats.inline_kept,
-        "failed": stats.failed,
-        "seconds": round(stats.seconds, 1),
-        "prompt_tokens": stats.prompt_tokens,
-        "eval_tokens": stats.eval_tokens,
-        "issues": len(stats.issues),
-        "cancelled": stats.cancelled,
-    }
 
 
 @dataclass
@@ -421,6 +401,9 @@ def start_client(job: Job, cfg: Config, model: str, *, think: bool | None) -> Ll
     else:
         job.emit(f"Запускаю llama-server под модель «{model}»: GGUF грузится с диска")
     spec = server_spec(cfg, model)
+    # Записываем именно тот режим, под который сервер поднят, а не пересчитываем
+    # потом: иначе журнал правки и прогона расходятся при любой оверрайд-ветке.
+    job.meta["serving"] = serving_record(spec)
     # Чанков в полёте — ровно столько, сколько слотов у сервера (инвариант 16):
     # лишние клиенты просто ждали бы освобождения слота, а меньше слотов, чем нитей,
     # быть не может вовсе. Значение берёт профиль модели, как и в CLI.
@@ -796,7 +779,8 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         "glossary": str(glossary_path) if glossary else None,
         "limit_chapters": chapters,
         "started": started,
-        "stats": _stats_dict(stats),
+        "serving": job.meta.get("serving") or {},
+        "stats": stats.as_dict(),
         "issues_file": str(issue_log.path),
         "cancelled": stats.cancelled,
     }
@@ -805,7 +789,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         write_json(run_log_path(entry.path), {**run_record, "finished": now_iso()})
         job.result = {
             "cancelled": True,
-            "stats": _stats_dict(stats),
+            "stats": stats.as_dict(),
             "note": "Перевод остановлен, готовые блоки сохранены в памяти переводов",
         }
         job.emit(
@@ -863,7 +847,7 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
 
     job.result = {
         "output": str(output),
-        "stats": _stats_dict(stats),
+        "stats": stats.as_dict(),
         "failed": stats.failed,
         "warning": (
             f"{stats.failed} блоков не переведены — в книге остался исходный текст"
