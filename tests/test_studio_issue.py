@@ -315,12 +315,15 @@ def test_quality_issue_lists_findings_without_book_text(monkeypatch):
     assert query["template"] == ["translation-quality.yml"]
     assert query["labels"] == ["translation-quality"]
     assert query["model"] == ["gemma4-31b"]
-    assert "гл. 8, абзац 7 · числа: пропали числа: 1945" in query["audit"][0]
     assert "длина ×1, числа ×2" in query["stage"][0]
     assert "главы 8, 13" in query["stage"][0]
     assert "покрытие глоссария 90%" in query["stage"][0]
     assert "Book Memory не собрана" in query["stage"][0]
     assert query["title"] == ["Качество перевода: Deep Work.epub"]
+    assert "пропали числа: 1945" not in query["audit"][0], (
+        "формулировка замечания повторяет фрагмент книги"
+    )
+    assert query["audit"][0].startswith("гл. 8, абзац 7 · числа\n")
     for secret in ("In 1945 he left", "навсегда уехал", "Три дня спустя", "D:/books"):
         assert secret not in result["url"]
 
@@ -329,7 +332,7 @@ def test_quality_issue_follows_the_selection(monkeypatch):
     result = _quality(monkeypatch, keys=["12:2"])
     query = _query(result["url"])
     assert result["count"] == 1
-    assert query["audit"][0] == "гл. 13, абзац 3 · числа: пропали числа: 3"
+    assert query["audit"][0] == "гл. 13, абзац 3 · числа"
     assert "числа ×1" in query["stage"][0]
 
 

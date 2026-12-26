@@ -171,20 +171,29 @@ def _tail(lines: list[str], limit: int = DETAIL_LINES) -> str:
 
 # Буква диска не должна быть последней буквой слова: иначе «http://» выглядит как путь.
 _DRIVE = re.compile(r"(?<![A-Za-z0-9\\/:.])[A-Za-z]:[\\/]")
+# Сетевые пути без буквы диска: \\NAS\books\… — в сообщениях об ошибках бывают.
+_UNC = re.compile(r"\\\\[^\\/\s\"'<>|]+(?:\\[^\\/\s\"'<>|]+)+")
 _WINDOWS_PATH = re.compile(_DRIVE.pattern + r"[^\s\"'<>|]*")
 # Путь с расширением: здесь пробелы законны («Chris Carter - I Am Death.epub»),
 # матчинг до первого разделителя их бы потерял и оставил имя папки в тексте.
+_EXTS = (
+    r"(?:epub|docx|doc|odt|htm|html|xhtml|xml|json|jsonl|yaml|yml|sqlite|sqlite3|db|txt|md"
+    r"|png|jpg|jpeg|gguf|exe|log|part|bin|dll|cmd|bat|safetensors|zip|7z)"
+)
 _PATH_WITH_EXT = re.compile(
-    _DRIVE.pattern
-    + r"[^\n\"'<>|:]*?\."
-    + r"(?:epub|docx|doc|odt|htm|html|xhtml|xml|json|jsonl|yaml|yml|sqlite|sqlite3|db|txt|md|png|jpg|jpeg)",
+    _DRIVE.pattern + r"[^\n\"'<>|:]*?\." + _EXTS,
+    re.IGNORECASE,
+)
+_UNC_PATH_WITH_EXT = re.compile(
+    r"\\\\[^\n\"'<>|:]*?\." + _EXTS,
     re.IGNORECASE,
 )
 
 
 def scrub_paths(text: str) -> str:
     """Из абсолютных путей оставляем только имя файла: в публичный issue не должен
-    попасть диск, профиль пользователя и структура его папок."""
+    попасть диск, профиль пользователя и структура его папок. UNC и машинные
+    расширения (.gguf, .exe) обрабатываются наравне с книгами."""
     if not text:
         return text
 
@@ -193,7 +202,10 @@ def scrub_paths(text: str) -> str:
         tail = re.split(r"[\\/]", raw)[-1]
         return tail or raw
 
-    return _WINDOWS_PATH.sub(replace, _PATH_WITH_EXT.sub(replace, text))
+    text = _PATH_WITH_EXT.sub(replace, text)
+    text = _UNC_PATH_WITH_EXT.sub(replace, text)
+    text = _WINDOWS_PATH.sub(replace, text)
+    return _UNC.sub(replace, text)
 
 
 def issue_body(
@@ -225,8 +237,13 @@ def issue_body(
 def issue_url(*, title: str, body: str, labels: str = "bug") -> str:
     def build(body_text: str) -> str:
         query = urllib.parse.urlencode(
-            {"labels": labels, "title": title.strip()[:100] or "Ошибка в translator",
-             "body": body_text},
+            {
+                "labels": labels,
+                # Заголовок — из текста ошибки, где бывают пути: вычистить до
+                # урезания, иначе разрезанный пополам путь не опознается.
+                "title": scrub_paths(title.strip())[:100] or "Ошибка в translator",
+                "body": body_text,
+            },
         )
         return f"{ISSUE_URL}?{query}"
 
@@ -258,13 +275,25 @@ def open_in_browser(url: str) -> bool:
 QUALITY_TEMPLATE = "translation-quality.yml"
 QUALITY_LABELS = "translation-quality"
 LOCATION_LINES = 25
-DETAIL_CHARS = 160
+
+# Строки журнала, которые несут фрагменты книги, в публичный отчёт не идут.
+_LOG_BOOK_LINES = (
+    # Примеры аудит-отчёта: «      исходник: …», «      перевод: …» — абзацы целиком.
+    re.compile(r"^\s{4,}(?:исходник|перевод):\s"),
+    # Замечания («  ! гл. 8, абзац 7: пропали числа: 1945»): формулировка
+    # повторяет фрагмент книги — числа, пару термина, адрес ссылки.
+    re.compile(r"^\s*[!~]?\s*гл\. \d+"),
+    # Худшие совпадения глоссария: «термин → «перевод»: 1/2».
+    re.compile(r"→\s*«[^»]+»:\s*\d+/\d+\s*$"),
+)
 
 
 def findings_list(findings: list[dict], limit: int = LOCATION_LINES) -> str:
-    """Замечания аудита списком «гл. N, абзац M · тип: формулировка».
+    """Замечания аудита списком «гл. N, абзац M · тип».
 
-    Поля `source`/`target` — это абзацы книги, в отчёт они не берутся.
+    `detail` в ссылку не идёт: в формулировках живут фрагменты книги —
+    пропавшие числа, пары «оригинал → перевод» терминов и адреса ссылок.
+    Конкретику человек добавляет в форме сам, глядя на вкладку «Качество».
     """
     rows: list[str] = []
     for item in findings[:limit]:
@@ -275,9 +304,7 @@ def findings_list(findings: list[dict], limit: int = LOCATION_LINES) -> str:
             continue
         where = f"гл. {chapter}" if block < 0 else f"гл. {chapter}, абзац {block + 1}"
         kind = str(item.get("kind") or "").strip()
-        detail = " ".join(str(item.get("detail") or "").split())[:DETAIL_CHARS]
-        head = f"{where} · {kind}" if kind else where
-        rows.append(f"{head}: {detail}" if detail else head)
+        rows.append(f"{where} · {kind}" if kind else where)
     if len(findings) > limit:
         rows.append(f"… и ещё {len(findings) - limit}")
     return "\n".join(rows)
@@ -289,7 +316,7 @@ def quality_url(*, book: str, model: str, stage: str, findings: str, title: str 
     params = {
         "template": QUALITY_TEMPLATE,
         "labels": QUALITY_LABELS,
-        "title": (title or f"Качество перевода: {Path(book).name}")[:100],
+        "title": scrub_paths(title or f"Качество перевода: {Path(book).name}")[:100],
         "model": model,
         "stage": stage,
         "audit": findings,
@@ -314,7 +341,19 @@ def report_command(text: str) -> str:
 
 
 def last_log_lines(job_lines: list[dict]) -> str:
-    return _tail([str(item.get("t", "")) for item in job_lines])
+    """Хвост журнала для публичного отчёта: строки с фрагментами книги вырезаются.
+
+    Замечания, примеры аудит-отчёта и совпадения глоссария печатались для
+    локального экрана; в issue они не идут — конкретику человек добавляет сам
+    после просмотра ссылки. Операционные строки (сервер, модель, этапы) остаются.
+    """
+    kept: list[str] = []
+    for item in job_lines:
+        line = str(item.get("t", ""))
+        if any(pattern.search(line) for pattern in _LOG_BOOK_LINES):
+            continue
+        kept.append(line)
+    return _tail(kept)
 
 
 def python_line() -> str:

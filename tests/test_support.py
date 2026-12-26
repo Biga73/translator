@@ -47,6 +47,21 @@ def test_scrub_paths_leaves_urls_alone():
     assert support.scrub_paths(text) == text
 
 
+def test_scrub_paths_strips_unc_and_machine_files():
+    """Сетевые пути и машинные файлы с пробелами в имени — тоже пути.
+
+    Расширение было только у книг: путь к GGUF с пробелом обрезался по
+    первому слову и оставлял в тексте половину имени.
+    """
+    text = "нет модели F:\\llama\\models\\My Model.gguf и нет \\\\NAS\\books\\In Death.epub"
+    out = support.scrub_paths(text)
+    assert out == "нет модели My Model.gguf и нет In Death.epub"
+    assert "F:" not in out and "NAS" not in out
+    assert support.scrub_paths("C:\\Program Files\\llama\\llama-server.exe --version") == (
+        "llama-server.exe --version"
+    )
+
+
 # --- тело и ссылка issue -------------------------------------------------
 
 
@@ -93,6 +108,14 @@ def test_empty_title_falls_back_to_a_placeholder():
     url = support.issue_url(title="   ", body="тело")
     query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     assert query["title"] == ["Ошибка в translator"]
+
+
+def test_issue_url_scrubs_the_title():
+    """Заголовок собирается из текста ошибки, где бывают машинные пути."""
+    url = support.issue_url(title="Ошибка: F:\\llama\\models\\My Model.gguf не найден", body="body")
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert query["title"] == ["Ошибка: My Model.gguf не найден"]
+    assert "F:" not in urllib.parse.unquote(url)
 
 
 # --- окружение -----------------------------------------------------------
@@ -162,6 +185,31 @@ def test_last_log_lines_keeps_only_the_tail():
     assert kept == [f"чанк {i} готов" for i in range(40 - support.DETAIL_LINES, 40)]
 
 
+def test_last_log_lines_drops_lines_with_book_fragments():
+    """Хвост журнала для issue без абзацев книги.
+
+    Замечания с формулировками («пропали числа: 1945»), примеры аудит-отчёта
+    и худшие совпадения глоссария печатались для локального экрана; в issue
+    идут операционные строки, конкретику человек добавляет сам.
+    """
+    lines = [
+        {"t": "Запускаю llama-server под модель «m»"},
+        {"t": "  ! гл. 8, абзац 7: пропали числа: 1945"},
+        {"t": "  гл. 9, абзац 1: числа — лишние числа: 3"},
+        {"t": "      исходник: SECRET PARAGRAPH"},
+        {"t": "      перевод: СЕКРЕТНЫЙ АБЗАЦ"},
+        {"t": "  deep work → «глубокая работа»: 1/2"},
+        {"t": "Глоссарий, худшие совпадения:"},
+        {"t": "Аудит: ошибок 2"},
+    ]
+    tail = support.last_log_lines(lines)
+    assert "1945" not in tail and "SECRET" not in tail and "СЕКРЕТНЫЙ" not in tail
+    assert "глубокая работа" not in tail
+    assert "Запускаю llama-server" in tail
+    assert "Аудит: ошибок 2" in tail
+    assert "худшие совпадения" in tail
+
+
 # --- журнал прогона ------------------------------------------------------
 
 
@@ -211,7 +259,12 @@ def test_run_note_skips_fields_the_log_does_not_have():
 # --- качество перевода ---------------------------------------------------
 
 
-def test_findings_list_drops_paragraph_text():
+def test_findings_list_keeps_only_location_and_kind():
+    """Формулировка замечания — это фрагмент книги: числа, пара термина, ссылка.
+
+    В публичную форму идут адрес и вид замечания; конкретику человек
+    добавляет сам, глядя на локальную вкладку «Качество».
+    """
     findings = [
         {"chapter": 7, "block": 6, "kind": "числа", "detail": "пропали числа: 1945",
          "source": "In 1945 he left.", "target": "В 1945 он уехал."},
@@ -219,10 +272,12 @@ def test_findings_list_drops_paragraph_text():
         {"chapter": 9, "block": 1, "kind": "длина", "detail": "x" * 400},
     ]
     out = support.findings_list(findings)
-    assert out.splitlines()[0] == "гл. 8, абзац 7 · числа: пропали числа: 1945"
-    assert out.splitlines()[1] == "гл. 4 · структура: блоков стало меньше"
-    assert len(out.splitlines()[2]) <= support.DETAIL_CHARS + 30
-    assert "In 1945" not in out and "он уехал" not in out
+    assert out.splitlines() == [
+        "гл. 8, абзац 7 · числа",
+        "гл. 4 · структура",
+        "гл. 10, абзац 2 · длина",
+    ]
+    assert "1945" not in out and "In 1945" not in out and "блоков стало меньше" not in out
 
 
 def test_findings_list_caps_the_report_and_counts_the_rest():
