@@ -539,3 +539,107 @@ def test_stats_journal_shape_is_published_by_the_runner_itself():
 def test_stats_journal_of_an_empty_run_still_has_every_key():
     assert set(Stats().as_dict()) == set(Stats(seconds=1.0).as_dict())
     assert Stats().as_dict()["tokens_per_second"] == 0.0, "нулевой прогон не делит на ноль"
+
+
+class MarkerOnlyClient:
+    """Ответ из одной разметки: маркеры на месте, перевода нет."""
+
+    def __init__(self, stub: str = "⟦1⟧⟦/1⟧") -> None:
+        self.stub = stub
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]", user, re.MULTILINE)
+        if markers:
+            text = "\n".join(f"[[{number}]] {self.stub}" for number in markers)
+        else:
+            text = self.stub
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+class RussianChunkClient:
+    """Ответ чанка с переводом: `[[n]]` ищется только в начале строки, как в протоколе.
+
+    Строка инструкции («…in order: [[1]], [[2]]») содержит те же маркеры серединой
+    строки, и свободный поиск выдал бы их за ответы блоков.
+    """
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        markers = re.findall(r"^\[\[(\d+)\]\]\s*(.+)$", user, re.MULTILINE)
+        text = "\n".join(f"[[{number}]] РУ:{content}" for number, content in markers)
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def test_marker_only_answer_is_not_a_translation(tmp_path):
+    """Фикстура аудита: `<p><em>Sample</em></p>` и ответ только `⟦1⟧⟦/1⟧`."""
+    path = tmp_path / "stub.epub"
+    write_book(path, ["<em>Sample</em>", "Second paragraph of the book."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=MarkerOnlyClient(), tm=tm
+    )
+
+    assert stats.translated == 0
+    assert stats.failed == 2
+    assert tm.count() == 0
+    messages = [issue.message for issue in stats.issues]
+    assert messages.count("пустой перевод") == 2
+    tm.close()
+
+    # Блок не обнуляется: число блочных элементов и их номера остаются прежними.
+    document.chapters[0].apply(targets[0])
+    reloaded = EpubDocument(document.save(tmp_path / "out.epub"))
+    assert len(reloaded.chapters[0].elements) == len(document.chapters[0].elements)
+    assert reloaded.chapters[0].texts() == ["⟦1⟧Sample⟦/1⟧", "Second paragraph of the book."]
+
+
+def test_tm_row_without_visible_text_is_not_served(tmp_path):
+    """Старая запись может держать ответ из одних маркеров — в книге это пустой блок."""
+    path = tmp_path / "stub.epub"
+    write_book(path, ["<em>Sample</em>"])
+    document = EpubDocument(path)
+    source = document.chapters[0].texts()[0]
+    cfg = make_config(tmp_path)
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put(source, "⟦1⟧⟦/1⟧", "en", "ru")
+    tm.commit()
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=RussianChunkClient(), tm=tm
+    )
+    assert stats.cached == 0
+    assert stats.translated == 1
+    assert targets[0][0].startswith("РУ:")
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 1
+    tm.close()
+
+
+def test_source_markers_do_not_block_the_translation(tmp_path):
+    """Блок с библиографической ссылкой переводится и кэшируется, а не спрашивается вечно."""
+    path = tmp_path / "citations.epub"
+    write_book(path, ["Sources: [[1]] and [[2]].", "A plain paragraph."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+
+    stats, targets = translate_chapters(
+        document.chapters, cfg, client=RussianChunkClient(), tm=tm
+    )
+
+    assert stats.fallbacks == 0
+    assert stats.inline_retried == 0
+    assert stats.translated == 2
+    assert targets[0][0] == "РУ:Sources: [[1]] and [[2]]."
+    assert tm.get("Sources: [[1]] and [[2]].", "en", "ru") == "РУ:Sources: [[1]] and [[2]]."
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, _ = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 2
+    tm.close()

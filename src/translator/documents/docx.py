@@ -9,7 +9,13 @@ from pathlib import Path
 
 from lxml import etree
 
-from .inline import InlineMismatch, Template, normalize_tokens, strip_tokens
+from .inline import (
+    InlineMismatch,
+    Template,
+    normalize_tokens,
+    strip_tokens,
+    visible,
+)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -93,6 +99,10 @@ class DocxTemplate(Template):
     base_rpr: object = None
     docx_nodes: dict[int, DocxNode] = field(default_factory=dict)
 
+    def ids(self):
+        # У DOCX узлы живут в своём словаре: `nodes` унаследован, но пуст.
+        return self.docx_nodes
+
 
 @dataclass
 class DocxChapter:
@@ -108,10 +118,19 @@ class DocxChapter:
         self, index: int, translated: str, template: DocxTemplate | None = None
     ) -> None:
         template = template or self.templates[index]
+        if not visible(translated, template.literals()):
+            # Абзац без видимого текста выпадает из следующего извлечения, и
+            # номера остальных абзацев съезжают — см. Chapter.replace_block.
+            return
         try:
             rebuild_paragraph(self.elements[index], translated, template)
         except InlineMismatch:
-            rebuild_paragraph(self.elements[index], strip_tokens(translated), template, plain=True)
+            rebuild_paragraph(
+                self.elements[index],
+                strip_tokens(translated, template.literals()),
+                template,
+                plain=True,
+            )
 
     def apply(self, translations: list[str]) -> None:
         if len(translations) != len(self.elements):
@@ -510,7 +529,7 @@ def rebuild_paragraph(
     template: DocxTemplate,
     plain: bool = False,
 ) -> None:
-    translated = normalize_tokens(translated)
+    translated = template.canonical(translated)
     if not plain and not template.is_valid(translated):
         raise InlineMismatch("маркеры inline-разметки потеряны или переставлены")
 
@@ -546,12 +565,12 @@ def rebuild_paragraph(
         emitted = True
 
     for match in TOKEN_RE.finditer(translated):
-        emit(translated[position : match.start()])
         closing, node_id = match.group(1), int(match.group(2))
         node = template.docx_nodes.get(node_id)
         if node is None:
-            position = match.end()
+            # Маркероподобный кусок текста, а не узел шаблона: остаётся текстом.
             continue
+        emit(translated[position : match.start()])
         if node.kind == "opaque":
             paragraph.append(etree.fromstring(etree.tostring(node.element)))
             emitted = True

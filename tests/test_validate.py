@@ -222,3 +222,20 @@ def test_token_only_answer_is_an_empty_translation():
 
 def test_fraction_in_answer_is_not_a_service_marker():
     assert translation_problem("Take [2/3] of it.", "Возьмите [2/3] этого.") is None
+
+
+def test_source_citation_survives_validation():
+    """«[[1]]» в исходнике — номер сноски: перевод обязан сохранить его, а не потерять."""
+    assert translation_problem(
+        "Sources: [[1]] and [[2]].", "Источники: [[1]] и [[2]]."
+    ) is None
+    assert translation_problem("See ⟦2⟧ note about him.", "См. ⟦2⟧ note о нём.") is None
+
+
+def test_extra_marker_without_a_source_bracket_is_rejected():
+    assert translation_problem("One plain line.", "Перевод [[1]].") == (
+        "в переводе остались служебные маркеры"
+    )
+    assert translation_problem("Sources: [[1]].", "Источники: [[1]] и [[2]].") == (
+        "в переводе остались служебные маркеры"
+    )

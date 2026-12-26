@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from ..config import Config
 from ..documents.chunker import Segment, chunk_indices, format_chunk, parse_marked
 from ..documents.epub import Chapter
-from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, reconcile, strip_tokens
+from ..documents.inline import normalize_tokens, reconcile, strip_tokens, visible
 from ..glossary.loader import Glossary
 from ..llm import prompts
 from ..llm.client import ChatResult, LlamaClient, LlamaError
@@ -106,9 +106,16 @@ def _add_issue(
 
 def _settle(text: str, template) -> tuple[str, bool, bool]:
     """Ответ модели против шаблона блока: (текст, годен ли, восстановлены ли маркеры)."""
-    normalized = normalize_tokens(text)
-    settled, valid = reconcile(normalized, template)
-    return settled, valid, valid and settled != normalized
+    settled, valid = reconcile(text, template)
+    # Сверяем с тем же ответом, но без вставки маркеров: `reconcile` нормализует
+    # скобки сам, и предварительная нормализация съела бы литералы исходника.
+    plain = template.canonical(text) if template is not None else normalize_tokens(text)
+    return settled, valid, valid and settled != plain
+
+
+def _literals(segment: Segment) -> tuple[str, ...]:
+    """Маркероподобные куски исходника блока: они переводу не поддаются и не удаляются."""
+    return segment.template.literals() if segment.template is not None else ()
 
 
 def translate_chapters(
@@ -151,11 +158,17 @@ def translate_chapters(
         settled, valid, restored = _settle(cached, segment.template)
         if restored:
             stats.inline_restored += 1
+        if not visible(settled, _literals(segment)):
+            # Одни маркеры вместо текста: валидатор считает видимый текст не
+            # всегда (older TM), а в книге такой блок — пустой узел, и номер
+            # следующего блока съезжает. Запись не перевод, спрашиваем заново.
+            pending.append(index)
+            continue
         if not valid and not flagged:
             # Разметку восстановить нечем и запись не помечена как неполная —
             # блок идёт на переспрос, а прежний перевод держится запасным
             # ответом. Битый маркер (`/1]]`) тем более: огрызок остался бы в книге.
-            stale[index] = strip_tokens(cached)
+            stale[index] = visible(cached, _literals(segment))
             pending.append(index)
             continue
         if flagged:
@@ -304,7 +317,7 @@ def translate_chapters(
                         on_issue,
                         Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
                     )
-                    settled = strip_tokens(settled)
+                    settled = visible(settled, _literals(segment))
                     degraded = True
                 else:
                     settled = retried

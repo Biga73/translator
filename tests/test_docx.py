@@ -128,6 +128,40 @@ def test_docx_audit_does_not_report_formatting_or_structure(tmp_path):
     assert "маркеры" not in kinds
 
 
+def test_docx_literal_markers_survive_and_empty_answer_is_refused(tmp_path):
+    """«【1】» в абзаце — текст документа, а пустой ответ не должен обнулять абзац."""
+    document = f"""<w:document {NS}><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter</w:t></w:r></w:p>
+<w:p><w:r><w:t>See 【1】 about </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>x</w:t></w:r></w:p>
+<w:p><w:r><w:t>Sources: [[1]] and [[2]].</w:t></w:r></w:p>
+<w:sectPr/></w:body></w:document>"""
+    source = write_docx(tmp_path / "citations.docx", document)
+    book = DocxDocument(source)
+    chapter = book.chapters[0]
+    assert chapter.texts() == [
+        "Chapter",
+        "See 【1】 about ⟦1⟧x⟦/1⟧",
+        "Sources: [[1]] and [[2]].",
+    ]
+
+    chapter.replace_block(1, "См. 【1】 про ⟦1⟧икс⟦/1⟧")
+    chapter.replace_block(1, "⟦1⟧⟦/1⟧")
+    chapter.replace_block(2, "Источники: [[1]] и [[2]].")
+    output = tmp_path / "citations.ru.docx"
+    book.save(output)
+
+    reloaded = load_document(output)
+    # Второй абзац остался переводным: пустой перевод не убрал узел из главы.
+    assert reloaded.chapters[0].texts() == [
+        "Chapter",
+        "См. 【1】 про ⟦1⟧икс⟦/1⟧",
+        "Источники: [[1]] и [[2]].",
+    ]
+    with zipfile.ZipFile(output) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8")
+    assert "<w:b/>" in xml
+
+
 def test_docx_output_path_keeps_format(tmp_path):
     assert output_path(tmp_path / "manual.docx", "uk").name == "manual.uk.docx"
     assert output_path(tmp_path / "book.epub", "ru").name == "book.ru.epub"

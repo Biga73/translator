@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..documents.chunker import Segment
+from ..documents.inline import visible
 from ..verbatim import is_verbatim
 
 MIN_RATIO = 0.4
@@ -31,14 +32,22 @@ def check(
     max_ratio: float = MAX_RATIO,
     keep: tuple[str, ...] = (),
 ) -> list[Issue]:
+    """Замечания по переводу смотрят на видимый текст, а не на строку с маркерами.
+
+    Ответ из одних маркеров (`⟦1⟧⟦/1⟧` вместо `<em>…</em>`) непустой, отличается от
+    исходника и по длине меньше его ровно на длину маркеров: на коротком блоке
+    отношение не проверяется, и блок проходил как перевод. После сборки из главы
+    исчезает узел без текста — а вместе с ним и номер блока для аудита и правки.
+    """
     issues: list[Issue] = []
     for segment, target in zip(segments, targets):
-        if target is None or not target.strip():
+        protect = segment.template.literals() if segment.template is not None else ()
+        source_text = _normalized(visible(segment.text, protect))
+        target_text = _normalized(visible(target or "", protect))
+        if not target_text:
             issues.append(Issue(segment.chapter, segment.block, "пустой перевод"))
             continue
-        source_text = _normalized(segment.text)
-        target_text = _normalized(target)
-        if source_text.lower() == target_text.lower():
+        if source_text.casefold() == target_text.casefold():
             if is_verbatim(source_text, keep):
                 continue
             issues.append(Issue(segment.chapter, segment.block, "не переведено (совпадает с исходником)"))

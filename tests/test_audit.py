@@ -226,6 +226,36 @@ def test_malformed_closing_marker_leakage_is_an_error(tmp_path):
     assert report.errors
 
 
+def test_marker_only_block_is_reported_empty(tmp_path):
+    """Блок из одних маркеров собрался пустым — числа блоков это не замечают."""
+    report = audit(
+        tmp_path,
+        ["<em>Sample</em>", "Second paragraph of the book."],
+        ["⟦1⟧⟦/1⟧", "Второй абзац книги."],
+    )
+    assert "пустой перевод" in kinds(report)
+
+
+def test_source_citation_is_not_marker_leakage(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Sources: [[1]] and [[2]]."],
+        ["Источники: [[1]] и [[2]]."],
+    )
+    assert "маркеры" not in kinds(report)
+    assert "пустой перевод" not in kinds(report)
+    assert report.errors == []
+
+
+def test_extra_bracket_in_answer_is_marker_leakage(tmp_path):
+    report = audit(
+        tmp_path,
+        ["Sources: [[1]]."],
+        ["Источники: [[1]] и [[2]]."],
+    )
+    assert "маркеры" in kinds(report)
+
+
 def test_prompt_leakage_is_an_error(tmp_path):
     report = audit(
         tmp_path,

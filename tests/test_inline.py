@@ -6,10 +6,13 @@ from bs4 import BeautifulSoup
 from translator.documents.inline import (
     InlineMismatch,
     build_template,
+    leftover_markers,
+    literal_markers,
     normalize_tokens,
     reconcile,
     rebuild,
     strip_tokens,
+    visible,
 )
 
 
@@ -216,3 +219,64 @@ def test_reconcile_distinguishes_fixed_from_broken():
     assert text == "Раз ⟦1⟧⟦2⟧два⟦/2⟧"
     assert reconcile("Раз два", template) == ("Раз два", False)
     assert reconcile("Раз два", None) == ("Раз два", True)
+
+
+def test_source_literals_are_not_transport():
+    """«⟦2⟧» и «【1】» в самом блоке — текст книги, а не наши маркеры."""
+    soup = make_soup("<p>See ⟦2⟧ note and 【1】 about <em>x</em>.</p>")
+    template = build_template(soup.p)
+    assert template.order == [("", 1), ("/", 1)]
+    assert template.literals() == ("⟦2⟧", "【1】")
+    assert template.is_valid("См. ⟦2⟧ note и 【1】 про ⟦1⟧икс⟦/1⟧.")
+
+
+def test_undeclared_marker_is_still_invalid():
+    soup = make_soup("<p>See ⟦2⟧ note about <em>x</em>.</p>")
+    template = build_template(soup.p)
+    assert template.literals() == ("⟦2⟧",)
+    assert not template.is_valid("См. ⟦2⟧ note про ⟦1⟧икс⟦/3⟧.")
+
+
+def test_literal_chunk_marker_costs_no_retry():
+    soup = make_soup("<p>Sources: [[1]] and [[2]].</p>")
+    template = build_template(soup.p)
+    assert template.literals() == ("[[1]]", "[[2]]")
+    assert template.is_valid("Источники: [[1]] и [[2]].")
+    assert reconcile("Источники: [[1]] и [[2]].", template) == (
+        "Источники: [[1]] и [[2]].",
+        True,
+    )
+
+
+def test_rebuild_keeps_literals_as_text():
+    soup = make_soup("<p>See ⟦2⟧ note and 【1】 about <em>x</em>.</p>")
+    template = build_template(soup.p)
+    paragraph = as_paragraph(
+        rebuild("См. ⟦2⟧ note и 【1】 про ⟦1⟧икс⟦/1⟧.", template, soup), soup
+    )
+    assert paragraph.find("em").get_text() == "икс"
+    assert paragraph.get_text() == "См. ⟦2⟧ note и 【1】 про икс."
+
+
+def test_strip_tokens_protects_literals_of_the_block():
+    soup = make_soup("<p>Sources: [[1]] about <em>x</em>.</p>")
+    template = build_template(soup.p)
+    answer = "Источники: [[1]] про ⟦1⟧икс⟦/1⟧"
+    assert strip_tokens(answer, template.literals()) == "Источники: [[1]] про икс"
+    assert strip_tokens(answer) == "Источники: про икс"
+    assert visible(answer, template.literals()) == "Источники: [[1]] про икс"
+
+
+def test_leftover_markers_compares_shapes_with_the_source():
+    assert leftover_markers("Sources: [[1]].", "Источники: [[1]].") is False
+    assert leftover_markers("Sources: [[1]].", "Источники: [[1]] и [[2]].") is True
+    assert leftover_markers("Plain line.", "Перевод [[1]].") is True
+    assert leftover_markers("See ⟦2⟧ here.", "См. ⟦2⟧ тут.") is False
+    assert leftover_markers("Plain line.", "Перевод ⟦1⟧⟦/1⟧.") is True
+
+
+def test_visible_keeps_the_book_and_drops_the_protocol():
+    assert visible("Текст ⟦1⟧икс⟦/1⟧", ()) == "Текст икс"
+    assert visible("Текст ⟦2⟧", ("⟦2⟧",)) == "Текст ⟦2⟧"
+    assert literal_markers("Текст ⟦2⟧", (1,)) == ("⟦2⟧",)
+    assert literal_markers("Текст ⟦1⟧", (1,)) == ()

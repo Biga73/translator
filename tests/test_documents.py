@@ -195,6 +195,54 @@ def test_parse_marked_rejects_incomplete():
     assert parse_marked("[[1]] Один.\n[[1]] Два.", 2) is None
 
 
+def test_literal_markers_midline_stay_in_the_answer():
+    """«[[1]]» серединой строки — номер сноски в тексте книги, а не маркер чанка."""
+    segments = [
+        Segment(0, 0, "Sources: [[1]] and [[2]]."),
+        Segment(0, 1, "A plain paragraph."),
+    ]
+    marked = format_chunk([0, 1], segments)
+    assert marked == "[[1]] Sources: [[1]] and [[2]].\n[[2]] A plain paragraph."
+    assert parse_marked("[[1]] Источники: [[1]] и [[2]].\n[[2]] Обычный абзац.", 2) == [
+        "Источники: [[1]] и [[2]].",
+        "Обычный абзац.",
+    ]
+
+
+def test_parse_marked_is_anchored_to_line_starts():
+    # Свободный поиск разложил бы переводы чужих блоков по нашим: однострочный
+    # ответ не разбирается и уходит на перевод по одному блоку.
+    assert parse_marked("[[1]] Раз. [[2]] Два.", 2) is None
+    assert parse_marked("[[1]] Раз.\n[[2]] Два. И ещё [[2]] ссылка.", 2) == [
+        "Раз.",
+        "Два. И ещё [[2]] ссылка.",
+    ]
+
+
+def test_parse_marked_tolerates_a_short_preamble():
+    assert parse_marked("Вот перевод:\n[[1]] Раз.\n[[2]] Два.", 2) == ["Раз.", "Два."]
+
+
+def test_parse_marked_rejects_text_before_the_markers():
+    # Целая фраза до первого маркера — модель сдвинула нумерацию: такой ответ
+    # разложил бы переводы по чужим блокам, поэтому он уходит на фолбэк.
+    lead = "Это перевод первого блока, а вот второй блок целиком переведён."
+    assert parse_marked(f"{lead}\n[[1]] Раз.\n[[2]] Два.", 2) is None
+
+
+def test_empty_translation_keeps_the_block_and_the_numbers(sample_epub, tmp_path):
+    """Блок без видимого текста не выпадает из следующего извлечения (инвариант 1)."""
+    document = EpubDocument(sample_epub)
+    chapter = document.chapters[0]
+    chapter.replace_block(1, "⟦1⟧⟦/1⟧")
+    assert chapter.elements[1].get_text() == "Hello world."
+
+    output = document.save(tmp_path / "out.epub")
+    reloaded = EpubDocument(output)
+    assert len(reloaded.chapters[0].elements) == len(chapter.elements)
+    assert reloaded.chapters[0].texts()[1] == "Hello ⟦1⟧world⟦/1⟧."
+
+
 def test_blocks_with_code_are_left_untouched(tmp_path):
     from ebooklib import epub
 

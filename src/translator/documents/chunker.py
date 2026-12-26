@@ -7,7 +7,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .inline import Template
 
-_MARKER = re.compile(r"\[\[(\d+)\]\]")
+_MARKER = re.compile(r"(?m)^[ \t]*\[\[(\d+)\]\][ \t]*")
+# Транспортный маркер стоит в начале строки: так его печатает `format_chunk` и
+# так же его просят сохранить в `chunk_user_prompt`. Литерал «[[1]]» серединой
+# строки — номер сноски или индекс, а не протокол: без привязки к началу строки
+# блок с такой ссылкой нельзя было перевести в принципе (ответ не разбирался,
+# фолбэк переводил блок, а валидатор отвергал перевод за маркер внутри).
+# Ответ одной строкой теперь тоже не разбирается и уходит на фолбэк по одному
+# блоку: медленнее, но свободный поиск разложил бы переводы чужих блоков по
+# нашим, если в тексте встретился бы такой же литерал.
+MAX_LEAD_CHARS = 60
+# Преамбула («Вот перевод:») короткая и кончается на маркере. Если до первого
+# маркера целая фраза, модель сдвинула нумерацию: брать такой ответ значит
+# развести переводы по чужим блокам, поэтому он уходит на фолбэк.
 
 
 @dataclass(frozen=True)
@@ -47,8 +59,14 @@ def format_chunk(indices: list[int], segments: list[Segment]) -> str:
 
 
 def parse_marked(text: str, expected: int) -> list[str] | None:
+    """Разобрать ответ чанка по маркерам в начале строк.
+
+    None означает «чанк не разобран» — тогда каждый блок спрашивают отдельно.
+    """
     matches = list(_MARKER.finditer(text))
     if not matches:
+        return None
+    if len(text[: matches[0].start()].strip()) > MAX_LEAD_CHARS:
         return None
     result: dict[int, str] = {}
     for position, match in enumerate(matches):

@@ -103,7 +103,15 @@ class Chapter:
         try:
             nodes = rebuild(translated, template, self.soup)
         except InlineMismatch:
-            nodes = [strip_tokens(translated)]
+            nodes = [strip_tokens(translated, template.literals())]
+        if not "".join(
+            node if isinstance(node, str) else node.get_text() for node in nodes
+        ).strip():
+            # Блок без видимого текста выпадает из следующего извлечения
+            # (`elements` берёт непустые), и номера остальных блоков съезжают:
+            # аудит и правка стали бы искать не те абзацы. Лучше уж оставить
+            # то, что было — перевод приходит на следующий прогон.
+            return
         element = self.elements[index]
         element.clear()
         for node in nodes:

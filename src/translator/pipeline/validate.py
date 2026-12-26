@@ -3,11 +3,9 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from ..documents.inline import MALFORMED_CLOSING
+from ..documents.inline import leftover_markers, visible
 from ..verbatim import is_verbatim, same_translation
 
-CHUNK_MARKER_RE = re.compile(r"\[\[\d+\]\]")
-INLINE_TOKEN_RE = re.compile(r"⟦/?\d+⟧")
 # Настоящий отказ — это мета-текст про сам перевод: шаблонная фраза стоит в
 # начале ответа и в той же фразе называет задачу («translate», «перевести»,
 # «текст»). В прозе «К сожалению, я не могу…» обычна («Unfortunately, I can’t—»),
@@ -60,7 +58,8 @@ def _normalized(text: str) -> str:
 
 
 def _plain(text: str) -> str:
-    return _normalized(INLINE_TOKEN_RE.sub("", text))
+    """Видимая часть ответа: маркеры — не перевод и не знаки различия."""
+    return _normalized(visible(text))
 
 
 def _opening(text: str, limit: int = 200) -> str:
@@ -80,9 +79,11 @@ def translation_problem(
     text = _normalized(translation)
     if not text or not _plain(text):
         return "пустой перевод"
-    if CHUNK_MARKER_RE.search(text):
-        return "в переводе остались служебные маркеры [[n]]"
-    if MALFORMED_CLOSING.search(text):
+    if leftover_markers(source, text):
+        # Сверка с исходником: «[[1]]» в сноске — текст книги, а огрызок
+        # протокола — то, чего в блоке не было. Без сравнения валидатор отвергал
+        # перевод любого блока с библиографической ссылкой, и он не переводился
+        # никогда: в TM такая запись не лежала, и прогон спрашивал блок снова.
         return "в переводе остались служебные маркеры"
     if SCAFFOLD_ARROW in text and SCAFFOLD_HEADER_RE.search(text):
         return "в переводе подсказка вместо перевода"

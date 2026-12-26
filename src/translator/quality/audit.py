@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..documents.inline import MALFORMED_CLOSING
+from ..documents.inline import leftover_markers, literal_markers, visible
 from ..documents.loader import element_name, element_text, inline_signature, load_document
 from ..memory.book import BookMemory
 from ..verbatim import is_verbatim
@@ -27,7 +27,6 @@ ENGLISH_WORDS = {
 }
 
 WORD_RE = re.compile(r"[^\W\d_]+(?:[-’'][^\W\d_]+)*", re.UNICODE)
-MARKER_RE = re.compile(r"⟦|⟧|[〖〗【】]|\[\[\d+\]\]")
 PROMPT_LEAK_RE = re.compile(
     r"памят[ьи]\s+(?:о\s+книге|книги|переводов)"
     r"|book\s+memory"
@@ -382,7 +381,10 @@ def _check_block(
             )
         )
 
-    if not target:
+    if not visible(target, literal_markers(source, ())):
+        # «Перевод» из одних маркеров (`⟦1⟧⟦/1⟧` вместо `<em>…</em>`) — пустой блок:
+        # как строка он непустой, и без этой правки узел исчезал из главы молча.
+        # Скобки, написанные в самом исходнике, блок держат: они его текст.
         add("пустой перевод", "блок пуст")
         return
     if source.casefold() == target.casefold():
@@ -397,7 +399,7 @@ def _check_block(
         else:
             add("не переведено", "совпадает с исходником")
         return
-    if MARKER_RE.search(target) or MALFORMED_CLOSING.search(target):
+    if leftover_markers(source, target):
         add("маркеры", "в тексте остались служебные маркеры ⟦…⟧ / [[n]]")
 
     if PROMPT_LEAK_RE.search(target):
