@@ -266,19 +266,17 @@ def audit_books(
     duplicates: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
 
     for chapter_index, (source_chapter, output_chapter) in enumerate(pairs):
-        hidden = list(getattr(source_chapter, "hidden", ()))
-        if hidden:
-            counts = Counter(hidden)
+        uncovered = list(getattr(source_chapter, "uncovered", ()))
+        if uncovered:
+            lost = sum(chars for _, chars in uncovered)
             report.findings.append(
                 Finding(
                     chapter=chapter_index,
                     block=-1,
                     kind="структура",
                     detail=(
-                        "текст вокруг вложенного блока переведён не был: "
-                        + ", ".join(
-                            f"{tag}×{count}" for tag, count in sorted(counts.items())
-                        )
+                        f"текст вне переведённых блоков остался исходником — {lost} зн.: "
+                        + ", ".join(f"{tag} — {chars} зн." for tag, chars in uncovered)
                     ),
                     severity="warning",
                 )

@@ -24,36 +24,78 @@ def test_extracts_chapters_and_blocks(sample_epub):
     assert len(document.chapters[1].elements) == 3
 
 
-def test_mixed_content_parent_is_recorded_as_hidden(tmp_path):
+def test_mixed_content_parent_is_recorded_as_uncovered(tmp_path):
+    path = write_xhtml_book(
+        tmp_path / "nested.epub",
+        "<ul><li>Intro text<ul><li>Nested item</li></ul></li></ul>"
+        "<p>Ordinary paragraph.</p>",
+    )
+
+    document = EpubDocument(path)
+    # Вложенный пункт извлекается, родитель — нет; его собственный текст остаётся
+    # в книге английским, и правка его не найдёт. Считаем это явно.
+    assert document.chapters[0].texts() == ["Nested item", "Ordinary paragraph."]
+    assert document.chapters[0].uncovered == [("li", len("Intro text"))]
+
+
+def test_plain_list_has_no_uncovered_text(sample_epub):
+    document = EpubDocument(sample_epub)
+    assert [chapter.uncovered for chapter in document.chapters] == [[], []]
+
+
+def write_xhtml_book(path, html: str):
     from ebooklib import epub
 
-    path = tmp_path / "nested.epub"
     book = epub.EpubBook()
-    book.set_identifier("nested-book")
-    book.set_title("Nested Book")
+    book.set_identifier("coverage-book")
+    book.set_title("Coverage Book")
     book.set_language("en")
     chapter = epub.EpubHtml(title="Chapter", file_name="ch1.xhtml", lang="en")
-    chapter.content = (
-        "<ul><li>Intro text<ul><li>Nested item</li></ul></li></ul>"
-        "<p>Ordinary paragraph.</p>"
-    )
+    chapter.content = html
     book.add_item(chapter)
     book.toc = (chapter,)
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
     book.spine = ["nav", chapter]
     epub.write_epub(str(path), book)
+    return path
 
+
+def test_paragraph_inside_listing_is_not_translated(tmp_path):
+    """`<p>` внутри `<pre>` — всё ещё листинг: сверяется не только потомок, но и предок."""
+    path = write_xhtml_book(
+        tmp_path / "listing.epub",
+        "<pre><p>print(1)</p></pre><p>Ordinary paragraph.</p>",
+    )
     document = EpubDocument(path)
-    # Вложенный пункт извлекается, родитель — нет; его собственный текст остаётся
-    # в книге английским, и правка его не найдёт. Считаем это явно.
-    assert document.chapters[0].hidden == ["li"]
-    assert document.chapters[0].texts() == ["Nested item", "Ordinary paragraph."]
+    assert [chapter.texts() for chapter in document.chapters] == [["Ordinary paragraph."]]
+    # Листинг не переводится намеренно — в покрытии его быть не должно.
+    assert document.chapters[0].uncovered == []
 
 
-def test_plain_list_has_no_hidden_blocks(sample_epub):
-    document = EpubDocument(sample_epub)
-    assert [chapter.hidden for chapter in document.chapters] == [[], []]
+def test_loose_text_outside_blocks_is_recorded(tmp_path):
+    """Текст, висящий вне блочного тега, перевод не возьмёт — это видно в покрытии."""
+    path = write_xhtml_book(
+        tmp_path / "loose.epub",
+        "<div>Loose words between chapters.<p>Ordinary paragraph.</p></div>",
+    )
+    document = EpubDocument(path)
+    assert [chapter.texts() for chapter in document.chapters] == [["Ordinary paragraph."]]
+    assert document.chapters[0].uncovered == [
+        ("вне блока (div)", len("Loose words between chapters."))
+    ]
+
+
+def test_text_around_inline_code_is_recorded(tmp_path):
+    """Блок с кодом внутри не переводится целиком — и его слова уходят в покрытие."""
+    path = write_xhtml_book(
+        tmp_path / "inline-code.epub",
+        "<p>Press <code>Ctrl</code> to continue.</p><p>Ordinary paragraph.</p>",
+    )
+    document = EpubDocument(path)
+    assert [chapter.texts() for chapter in document.chapters] == [["Ordinary paragraph."]]
+    # Сам `Ctrl` не потеря: код не переводится сознательно.
+    assert document.chapters[0].uncovered == [("p", len("Press") + len("to continue."))]
 
 
 def test_apply_and_save_roundtrip(sample_epub, tmp_path):

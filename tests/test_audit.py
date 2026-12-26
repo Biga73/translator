@@ -412,8 +412,23 @@ def test_untranslated_text_around_a_nested_block_is_reported(tmp_path):
     ]
     assert len(structure) == 1
     assert structure[0].severity == "warning"
-    assert "li×1" in structure[0].detail
+    assert structure[0].detail == (
+        f"текст вне переведённых блоков остался исходником — {len('Intro text')} зн.: "
+        f"li — {len('Intro text')} зн."
+    )
     assert report.errors == []
+
+
+def test_listing_text_is_not_counted_as_uncovered(tmp_path):
+    # Код и листинги не переводятся сознательно: писать о них как о потере —
+    # значит тонуть в строках, которые правка всё равно не починит.
+    html = "<pre><code>result = run()\nprint(result)</code></pre><p>Ordinary text here.</p>"
+    translated = (
+        "<pre><code>result = run()\nprint(result)</code></pre>"
+        "<p>Обычный текст.</p>"
+    )
+    report = audit_raw(tmp_path, html, translated)
+    assert [f for f in report.findings if f.kind == "структура"] == []
 
 
 def test_repeated_target_is_a_warning(tmp_path):

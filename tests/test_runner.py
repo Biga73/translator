@@ -392,6 +392,116 @@ def test_block_with_markers_kept_is_not_retried(tmp_path):
     assert stats.inline_retried == 0
 
 
+class StructuralLossClient:
+    """Модель выбрасывает `br`, не трогая текст: разметка вернётся по шаблону."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        self.calls += 1
+        markers = re.findall(r"^\[\[(\d+)\]\]", user, re.MULTILINE)
+        text = "\n".join(f"[[{number}]] Красная строка Зелёная строка" for number in markers)
+        return ChatResult(text=text, seconds=0.1, prompt_tokens=10, eval_tokens=10)
+
+
+def test_structural_marker_loss_costs_no_second_request(tmp_path):
+    path = tmp_path / "verse.epub"
+    write_book(path, ["Red line<br/>Green line"])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    client = StructuralLossClient()
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(document.chapters, cfg, client=client, tm=tm)
+
+    assert targets[0][0] == "Красная строка ⟦1⟧Зелёная строка"
+    assert client.calls == 1
+    assert stats.inline_retried == 0
+    assert stats.inline_restored == 1
+    assert not [issue for issue in stats.issues if "inline" in issue.message]
+    # Маркер восстановлен, поэтому запись полная — повторный прогон её не правит.
+    assert tm.get_row("Red line⟦1⟧Green line", "en", "ru") == (
+        "Красная строка ⟦1⟧Зелёная строка",
+        False,
+    )
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 1
+    assert stats.inline_restored == 0
+    assert targets[0][0] == "Красная строка ⟦1⟧Зелёная строка"
+    tm.close()
+
+
+def test_degraded_tm_row_is_accepted_without_asking(tmp_path):
+    """Неполноту признали в прошлом прогоне: переспрашивать бессмысленно."""
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    source = "He could ⟦1⟧not⟦/1⟧ go."
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put(source, "Он не мог не пойти.", "en", "ru", degraded=True)
+    tm.commit()
+
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path), client=ExplodingClient(), tm=tm
+    )
+    assert stats.cached == 1
+    assert stats.tm_degraded == 1
+    assert targets[0][0] == "Он не мог не пойти."
+    assert tm.get_row(source, "en", "ru") == ("Он не мог не пойти.", True)
+    tm.close()
+
+
+def test_broken_tm_row_is_asked_once_and_then_flagged(tmp_path):
+    """Не помеченная битая запись получает переспрос; не починилась — метку."""
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    cfg = make_config(tmp_path)
+    source = "He could ⟦1⟧not⟦/1⟧ go."
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put(source, "Он не мог не пойти.", "en", "ru")
+    tm.commit()
+    stats, _ = translate_chapters(
+        document.chapters, cfg, client=MarkerLossClient(retry_keeps=False), tm=tm
+    )
+    assert stats.cached == 0
+    assert stats.inline_retried == 1
+    assert tm.get_row(source, "en", "ru") == ("Он не мог не пойти.", True)
+    tm.close()
+
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    stats, targets = translate_chapters(document.chapters, cfg, client=ExplodingClient(), tm=tm)
+    assert stats.cached == 1
+    assert stats.tm_degraded == 1
+    assert targets[0][0] == "Он не мог не пойти."
+    tm.close()
+
+
+def test_model_failure_keeps_the_cached_translation(tmp_path):
+    """Сбой сервера на переспросе не возвращает в книгу английский абзац."""
+    path = tmp_path / "inline.epub"
+    write_book(path, ["He could <em>not</em> go."])
+    document = EpubDocument(path)
+    source = "He could ⟦1⟧not⟦/1⟧ go."
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    tm.put(source, "Он не мог не пойти.", "en", "ru")
+    tm.commit()
+
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path), client=FailingClient(), tm=tm
+    )
+    assert stats.failed == 1
+    assert targets[0][0] == "Он не мог не пойти."
+    assert "He could" not in targets[0][0]
+    # Неудача не переписывает память: метку поставит только прогон с ответом.
+    assert tm.get_row(source, "en", "ru") == ("Он не мог не пойти.", False)
+    tm.close()
+
+
 def test_single_prompt_reminds_about_markers_only_when_present():
     with_markers = prompts.single_user_prompt("He could ⟦1⟧not⟦/1⟧ go.", "ru")
     plain = prompts.single_user_prompt("He could not go.", "ru")
@@ -408,15 +518,16 @@ def test_stats_journal_shape_is_published_by_the_runner_itself():
     """
     stats = Stats(
         chapters=2, segments=30, cached=4, translated=24, verbatim=2, pending=6,
-        fallbacks=1, inline_retried=3, inline_kept=2, failed=1,
-        seconds=10.0, llm_seconds=30.0, prompt_tokens=1200, eval_tokens=600,
+        fallbacks=1, inline_retried=3, inline_kept=2, inline_restored=5, tm_degraded=1,
+        failed=1, seconds=10.0, llm_seconds=30.0, prompt_tokens=1200, eval_tokens=600,
     )
     stats.issues.append(Issue(0, 0, "нет перевода"))
     record = stats.as_dict()
 
     assert record == {
         "chapters": 2, "segments": 30, "cached": 4, "translated": 24, "verbatim": 2,
-        "pending": 6, "fallbacks": 1, "inline_retried": 3, "inline_kept": 2, "failed": 1,
+        "pending": 6, "fallbacks": 1, "inline_retried": 3, "inline_kept": 2,
+        "inline_restored": 5, "tm_degraded": 1, "failed": 1,
         "seconds": 10.0, "llm_seconds": 30.0, "tokens_per_second": 60.0,
         "prompt_tokens": 1200, "eval_tokens": 600, "issues": 1, "cancelled": False,
     }

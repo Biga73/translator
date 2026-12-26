@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from ..config import Config
 from ..documents.chunker import Segment, chunk_indices, format_chunk, parse_marked
 from ..documents.epub import Chapter
-from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, strip_tokens
+from ..documents.inline import MALFORMED_CLOSING, normalize_tokens, reconcile, strip_tokens
 from ..glossary.loader import Glossary
 from ..llm import prompts
 from ..llm.client import ChatResult, LlamaClient, LlamaError
@@ -34,6 +34,12 @@ class Stats:
     # повтора вернулись с маркерами.
     inline_retried: int = 0
     inline_kept: int = 0
+    # Маркеры, которые вернули по шаблону без запроса к модели: `br`, `img` и
+    # пустые закладки модель не переводит и выбрасывает как шум.
+    inline_restored: int = 0
+    # Ответы из TM без разметки, принятые как есть: их не выдаём за полные и
+    # не переспрашиваем каждый прогон — модель уже ответила так однажды.
+    tm_degraded: int = 0
     # `seconds` — реальные часы этапа чанков: по нему студия планируют ночной прогон.
     # `llm_seconds` — сумма длительностей запросов; при parallel > 1 они перекрываются,
     # поэтому llm_seconds больше, чем seconds, ровно во столько раз, сколько слотов.
@@ -61,6 +67,8 @@ class Stats:
             "fallbacks": self.fallbacks,
             "inline_retried": self.inline_retried,
             "inline_kept": self.inline_kept,
+            "inline_restored": self.inline_restored,
+            "tm_degraded": self.tm_degraded,
             "failed": self.failed,
             "seconds": round(self.seconds, 1),
             # Wall time и сумма запросов расходятся ровно во число слотов; без
@@ -96,6 +104,13 @@ def _add_issue(
         on_issue(issue)
 
 
+def _settle(text: str, template) -> tuple[str, bool, bool]:
+    """Ответ модели против шаблона блока: (текст, годен ли, восстановлены ли маркеры)."""
+    normalized = normalize_tokens(text)
+    settled, valid = reconcile(normalized, template)
+    return settled, valid, valid and settled != normalized
+
+
 def translate_chapters(
     chapters: list[Chapter],
     cfg: Config,
@@ -123,23 +138,44 @@ def translate_chapters(
 
     targets: list[str | None] = [None] * len(segments)
     pending: list[int] = []
+    # Переспрос блока, у которого в TM лежит перевод без разметки. Если модель
+    # снова не ответит, в книгу идёт этот перевод, а не английский исходник:
+    # текст уже переведён, потеряна только разметка.
+    stale: dict[int, str] = {}
     for index, segment in enumerate(segments):
-        cached = tm.get(segment.text, cfg.source_lang, cfg.target_lang) if tm else None
-        if cached:
-            normalized = normalize_tokens(cached)
-            if segment.template is not None and not segment.template.is_valid(normalized):
-                # Битый маркер в TM — не «почти готовый» перевод: лучше
-                # запросить блок заново, иначе огрызок `/1]]` останется в книге.
-                if MALFORMED_CLOSING.search(cached):
-                    pending.append(index)
-                    continue
-                cached = strip_tokens(normalized)
-            else:
-                cached = normalized
-            targets[index] = cached
-            stats.cached += 1
-        else:
+        row = tm.get_row(segment.text, cfg.source_lang, cfg.target_lang) if tm else None
+        if row is None:
             pending.append(index)
+            continue
+        cached, flagged = row
+        settled, valid, restored = _settle(cached, segment.template)
+        if restored:
+            stats.inline_restored += 1
+        if not valid and not flagged:
+            # Разметку восстановить нечем и запись не помечена как неполная —
+            # блок идёт на переспрос, а прежний перевод держится запасным
+            # ответом. Битый маркер (`/1]]`) тем более: огрызок остался бы в книге.
+            stale[index] = strip_tokens(cached)
+            pending.append(index)
+            continue
+        if flagged:
+            if valid:
+                # Метка снята: маркеры вернулись по шаблону или запись на самом
+                # деле полная. Правим её, чтобы следующий прогон не спорил.
+                tm.put(
+                    segment.text,
+                    settled,
+                    cfg.source_lang,
+                    cfg.target_lang,
+                    degraded=False,
+                )
+            else:
+                # Неполноту признали раньше: модель уже ответила так и ответит так
+                # же. Берём как есть и не тратим запрос — иначе прогон всякий раз
+                # переспрашивает одни и те же блоки и всё равно ничего не чинит.
+                stats.tm_degraded += 1
+        targets[index] = settled
+        stats.cached += 1
 
     stats.pending = len(pending)
     if client is None:
@@ -193,11 +229,17 @@ def translate_chapters(
         stats.prompt_tokens += again.prompt_tokens
         stats.eval_tokens += again.eval_tokens
         stats.inline_retried += 1
-        text = normalize_tokens(again.text.strip())
-        if segment.template is not None and segment.template.is_valid(text):
+        text, valid, restored = _settle(again.text.strip(), segment.template)
+        if restored:
+            stats.inline_restored += 1
+        if valid:
             stats.inline_kept += 1
             return text
         return None
+
+    def stale_text(index: int) -> str:
+        """Что оставить в блоке, когда перевода нет: прежний текст из TM или исходник."""
+        return stale.get(index) or segments[index].text
 
     def apply_chunk(
         indices: list[int], context: str, outcome: ChatResult | LlamaError, started: float
@@ -232,7 +274,7 @@ def translate_chapters(
                     stats.eval_tokens += single.eval_tokens
                     parsed.append(single.text.strip())
                 except LlamaError as exc:
-                    parsed.append(segment.text)
+                    parsed.append(stale_text(index))
                     fallback_failed.add(index)
                     stats.failed += 1
                     _add_issue(
@@ -244,12 +286,17 @@ def translate_chapters(
         for index, translation in zip(indices, parsed):
             segment = segments[index]
             if index in fallback_failed:
-                # Ответа нет: исходник остаётся в EPUB, чтобы не потерять абзац,
-                # но в TM он не попадает — иначе повторный запуск навсегда
-                # закэширует английский текст как готовый перевод.
-                targets[index] = segment.text
+                # Ответа нет: в EPUB остаётся то, что уже было (перевод из TM или
+                # исходник), чтобы не потерять абзац, но в TM ничего не пишется —
+                # иначе повторный запуск навсегда закэширует английский текст
+                # как готовый перевод.
+                targets[index] = stale_text(index)
                 continue
-            if segment.template is not None and not segment.template.is_valid(translation):
+            settled, valid, restored = _settle(translation, segment.template)
+            if restored:
+                stats.inline_restored += 1
+            degraded = False
+            if not valid:
                 retried = retry_inline(segment, context)
                 if retried is None:
                     _add_issue(
@@ -257,11 +304,11 @@ def translate_chapters(
                         on_issue,
                         Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
                     )
-                    translation = strip_tokens(translation)
+                    settled = strip_tokens(settled)
+                    degraded = True
                 else:
-                    translation = retried
-            else:
-                translation = normalize_tokens(translation)
+                    settled = retried
+            translation = settled
             problem = translation_problem(
                 segment.text,
                 translation,
@@ -269,7 +316,7 @@ def translate_chapters(
                 target_lang=cfg.target_lang,
             )
             if problem:
-                targets[index] = segment.text
+                targets[index] = stale_text(index)
                 stats.failed += 1
                 _add_issue(stats, on_issue, Issue(segment.chapter, segment.block, problem))
                 continue
@@ -281,7 +328,13 @@ def translate_chapters(
             else:
                 stats.translated += 1
             if tm:
-                tm.put(segments[index].text, translation, cfg.source_lang, cfg.target_lang)
+                tm.put(
+                    segments[index].text,
+                    translation,
+                    cfg.source_lang,
+                    cfg.target_lang,
+                    degraded=degraded,
+                )
         # Долгая книга может прерваться: сохраняем каждый чанк, чтобы повторный
         # запуск продолжил с места остановки, а не с нуля.
         if tm:

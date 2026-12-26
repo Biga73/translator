@@ -14,6 +14,8 @@ TOKEN_ALIASES = re.compile(r"[〖【](/?)(\d+)[〗】]")
 MALFORMED_CLOSING = re.compile(r"(?<!\d)\[{0,2}/(\d+)\]{1,2}")
 CHUNK_MARKER = re.compile(r"\[\[\d+\]\]")
 TOKEN_BRACKETS = re.compile(r"[⟦⟧〖〗【】]")
+# Закрывающий маркер сразу за открывающим: внутри ничего не переведается.
+EMPTY_PAIR = re.compile(r"⟦(\d+)⟧⟦/\1⟧")
 VOID_TAGS = {"br", "img", "hr", "wbr"}
 SKIP_TAGS = {"script", "style"}
 
@@ -47,6 +49,117 @@ class Template:
         if _has_stray_markers(normalized):
             return False
         return self.sequence(normalized) == self.order
+
+    def structural(self) -> set[int]:
+        """Маркеры, в которых нечего переводить: void-теги и пустые пары.
+
+        `br`, `img`, закладка `<a id="x"/>` без текста — для модели это шум, и она
+        их выбрасывает, не трогая смысл. Потерю такого маркера можно восстановить
+        по шаблону; потерю переводимого тега — нет. Пустая пара видна только по
+        соседним маркерам в тексте шаблона: в `order` текст между ними не участвует.
+        """
+        ids = {node_id for node_id, (tag, _) in self.nodes.items() if tag in VOID_TAGS}
+        ids |= {int(match.group(1)) for match in EMPTY_PAIR.finditer(self.text)}
+        return ids
+
+    def restore_structure(self, translated: str) -> str | None:
+        """Вернуть потерянные структурные маркеры на места из шаблона.
+
+        Текст остаётся тем, что дала модель: вставляются только маркеры. Переводимые
+        маркеры задают границы участков; внутри участка позиция структурного
+        маркера берётся из шаблона пропорционально длине куска перевода — иначе
+        `br` из стихов встали бы один за другим в начало блока. Если пропал,
+        переставился или оказался лишним хоть один переводимый тег — None: такую
+        разметку чинить нечем, блок идёт на повтор.
+        """
+        text = normalize_tokens(translated)
+        if _has_stray_markers(text):
+            return None
+        structural = self.structural()
+        groups: list[tuple[int, list[tuple[int, str]]]] = []
+        expected: list[tuple[str, int]] = []
+        marks: list[tuple[int, str]] = []
+        literal = 0
+        cursor = 0
+        for match in TOKEN_RE.finditer(self.text):
+            literal += match.start() - cursor
+            cursor = match.end()
+            closing, node_id = match.group(1), int(match.group(2))
+            if node_id in structural:
+                marks.append((literal, match.group(0)))
+                continue
+            groups.append((literal, marks))
+            expected.append((closing, node_id))
+            marks = []
+        groups.append((literal + len(self.text) - cursor, marks))
+
+        matches = list(TOKEN_RE.finditer(text))
+        if [(match.group(1), int(match.group(2))) for match in matches] != expected:
+            return None
+        pieces: list[str] = []
+        position = 0
+        for match in matches:
+            pieces.append(text[position : match.start()])
+            position = match.end()
+        pieces.append(text[position:])
+
+        out: list[str] = []
+        for index, piece in enumerate(pieces):
+            out.append(_place_markers(piece, *groups[index]))
+            if index < len(matches):
+                out.append(matches[index].group(0))
+        return "".join(out)
+
+
+def _place_markers(piece: str, width: int, marks: list[tuple[int, str]]) -> str:
+    """Вставить структурные маркеры в кусок перевода по месту из шаблона."""
+    if not marks:
+        return piece
+    out: list[str] = []
+    taken = 0
+    for offset, marker in marks:
+        where = round(offset * len(piece) / width) if width else 0
+        where = min(len(piece), max(taken, _snap(piece, where)))
+        out.append(piece[taken:where])
+        out.append(marker)
+        taken = where
+    out.append(piece[taken:])
+    return "".join(out)
+
+
+def _snap(piece: str, where: int) -> int:
+    """Подвинуть место вставки к границе слова.
+
+    Пропорция из шаблона даёт примерно нужный знак; `br` или `img` внутри слова
+    видны в книге. Среди пробелов ищется ближайший, при равенстве — ранний.
+    """
+    if where <= 0 or where >= len(piece):
+        return where
+    best = where
+    gap = len(piece) + 1
+    for index, char in enumerate(piece):
+        if char != " ":
+            continue
+        candidate = index + 1
+        distance = abs(candidate - where)
+        if distance < gap:
+            best, gap = candidate, distance
+    return best
+
+
+def reconcile(translated: str, template: Template | None) -> tuple[str, bool]:
+    """Ответ модели против шаблона блока: (текст с маркерами, годен ли он).
+
+    Годный ответ возвращается как есть; в ответе с потерянными структурными
+    маркерами маркеры ставит эта функция, и блок перестаёт считаться битым.
+    """
+    text = normalize_tokens(translated)
+    if template is None or template.is_valid(text):
+        return text, True
+    restored = template.restore_structure(text)
+    if restored is None:
+        return text, False
+    return restored, True
 
 
 def _has_stray_markers(text: str) -> bool:

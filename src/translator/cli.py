@@ -408,10 +408,19 @@ def _report(stats: Stats, output: Path | None, dry_run: bool) -> None:
     )
     if stats.verbatim:
         print(f"Оставлено дословно: {stats.verbatim} (числа, URL, копирайт, аббревиатуры)")
+    if stats.inline_restored:
+        print(
+            f"Маркеры inline: восстановлены по шаблону без запроса — {stats.inline_restored}"
+        )
+    if stats.tm_degraded:
+        print(
+            f"Из памяти без разметки: {stats.tm_degraded} "
+            "(модель не вернула теги; блок помечен в памяти переводов)"
+        )
     if stats.inline_retried:
         print(
             f"Маркеры inline: повторено {stats.inline_retried}, "
-            f"восстановлено {stats.inline_kept}"
+            f"вернулось с повтора {stats.inline_kept}"
         )
     if stats.seconds > 0:
         overlap = (

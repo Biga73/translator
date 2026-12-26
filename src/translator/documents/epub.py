@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bs4 import BeautifulSoup, Comment, XMLParsedAsHTMLWarning
+from bs4.element import PreformattedString
 from ebooklib import ITEM_DOCUMENT, epub
 
 from .inline import InlineMismatch, Template, build_template, rebuild, strip_tokens
@@ -37,14 +38,47 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
-def _direct_text(element) -> str:
-    """Текст самого элемента, без вложенных блоков."""
-    parts = [
-        str(child)
-        for child in element.children
-        if getattr(child, "name", None) is None and not isinstance(child, Comment)
-    ]
-    return _clean("".join(parts))
+def _nearest_block(node):
+    for element in [node] + list(node.parents):
+        if getattr(element, "name", None) in BLOCK_TAGS:
+            return element
+    return None
+
+
+def _uncovered(soup: BeautifulSoup, elements: list) -> list[tuple[str, int]]:
+    """Места, чей текст не возьмёт ни перевод, ни правка: (метка, знаков).
+
+    Извлечение берёт листовые блоки, поэтому собственный текст смешанного
+    родителя (`<blockquote>текст<p>…</p></blockquote>`) и текст, висящий вне
+    блочного тега (`<div>текст</div>`, голый `<a>` между абзацами), остаются в
+    книге исходником. Молча это проходить не должно: аудит считает такие места
+    и сообщает, сколько знаков переведено не было.
+    """
+    extracted = {id(element) for element in elements}
+    sizes: dict[tuple[str, int], int] = {}
+    for text in soup.find_all(string=lambda node: not isinstance(node, PreformattedString)):
+        stripped = text.strip()
+        if len(stripped) < 3:
+            continue
+        parent = text.parent
+        if parent is None or parent.name in OPAQUE_TAGS:
+            # Сам код не переводится намеренно — это не потеря.
+            continue
+        if parent.find_parent(["head", "script", "style"]):
+            continue
+        block = _nearest_block(parent)
+        owner = block if block is not None else parent
+        if block is not None and id(block) in extracted:
+            continue
+        if owner.find_parent(OPAQUE_TAGS):
+            continue
+        label = block.name if block is not None else f"вне блока ({parent.name})"
+        key = (label, id(owner))
+        sizes[key] = sizes.get(key, 0) + len(stripped)
+    totals: dict[str, int] = {}
+    for (label, _), chars in sizes.items():
+        totals[label] = totals.get(label, 0) + chars
+    return sorted(totals.items(), key=lambda item: (-item[1], item[0]))
 
 
 @dataclass
@@ -55,10 +89,10 @@ class Chapter:
     elements: list
     item: object
     templates: list[Template] = field(default_factory=list)
-    # Блоки, которые извлечение сознало не берёт: у них внутри свой блочный
-    # элемент, а собственный текст остаётся в книге как есть. Без этого списка
-    # случай тихий — ни аудит, ни правка его не видят.
-    hidden: list[str] = field(default_factory=list)
+    # Места, чей собственный текст извлечение не берёт: у смешанного родителя
+    # внутри свой блочный элемент, а слова родителя остаются в книге как есть.
+    # Без этого списка случай тихий — ни аудит, ни правка его не видят.
+    uncovered: list[tuple[str, int]] = field(default_factory=list)
 
     def texts(self) -> list[str]:
         return [template.text for template in self.templates]
@@ -96,18 +130,19 @@ class EpubDocument:
                 continue
             soup = BeautifulSoup(item.get_content(), "lxml")
             blocks = soup.find_all(BLOCK_TAGS)
-            hidden = [
-                element.name
-                for element in blocks
-                if element.find(BLOCK_TAGS) and _direct_text(element)
-            ]
             elements = [element for element in blocks if not element.find(BLOCK_TAGS)]
             # Код и листинги переводить нельзя: модель ломает отступы и символы.
             # Такой абзац целиком пропускаем, чтобы он остался в книге как есть.
-            elements = [element for element in elements if not element.find(OPAQUE_TAGS)]
+            # Смотрим и вверх: <p> внутри <pre> остаётся частью листинга.
+            elements = [
+                element
+                for element in elements
+                if not element.find(OPAQUE_TAGS) and not element.find_parent(OPAQUE_TAGS)
+            ]
             elements = [element for element in elements if element.get_text(strip=True)]
             if not elements:
                 continue
+            uncovered = _uncovered(soup, elements)
             heading = soup.find(["h1", "h2", "h3", "title"])
             title = _clean(heading.get_text()) if heading else item.get_name()
             self.chapters.append(
@@ -118,7 +153,7 @@ class EpubDocument:
                     elements=elements,
                     item=item,
                     templates=[build_template(element) for element in elements],
-                    hidden=hidden,
+                    uncovered=uncovered,
                 )
             )
 

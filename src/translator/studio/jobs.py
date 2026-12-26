@@ -813,6 +813,11 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     run_record["finished"] = now_iso()
     write_json(run_log_path(entry.path, cfg.target_lang), run_record)
     job.emit(f"Файл: {output}")
+    if stats.inline_restored or stats.tm_degraded:
+        job.emit(
+            f"Маркеры inline: по шаблону возвращены на {stats.inline_restored} блоках, "
+            f"без них приняты из памяти {stats.tm_degraded}"
+        )
     if stats.inline_retried:
         job.emit(
             f"Маркеры inline: модель потеряла их на {stats.inline_retried} блоках, "

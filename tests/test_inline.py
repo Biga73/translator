@@ -7,6 +7,7 @@ from translator.documents.inline import (
     InlineMismatch,
     build_template,
     normalize_tokens,
+    reconcile,
     rebuild,
     strip_tokens,
 )
@@ -154,3 +155,64 @@ def test_broken_closing_markers_are_still_restored():
     assert normalize_tokens("текст /1]]") == "текст ⟦/1⟧"
     assert normalize_tokens("текст [/1]") == "текст ⟦/1⟧"
     assert normalize_tokens("текст [[/1]]") == "текст ⟦/1⟧"
+
+
+def as_paragraph(nodes, soup):
+    paragraph = soup.new_tag("p")
+    for node in nodes:
+        paragraph.append(node)
+    return paragraph
+
+
+def test_structural_markers_are_the_untranslatable_ones():
+    soup = make_soup('<p>One<br/>Two <a id="x"></a><em>three</em></p>')
+    template = build_template(soup.p)
+    # `br` и закладка без текста — шум для модели, их выбрасывают молча. `em`
+    # переводится: его потеря меняет оформление, и чинить её по шаблону нельзя.
+    assert template.structural() == {1, 2}
+
+
+def test_dropped_line_breaks_return_to_their_places():
+    soup = make_soup("<p>Red line<br/>Green line<br/>Blue line</p>")
+    template = build_template(soup.p)
+    restored = template.restore_structure("Красная строка Зелёная строка Синяя строка")
+    assert restored == "Красная строка ⟦1⟧Зелёная строка ⟦2⟧Синяя строка"
+    assert template.is_valid(restored)
+
+
+def test_restored_marker_lands_between_words():
+    soup = make_soup("<p>Alpha beta gamma delta<br/>Epsilon zeta eta theta</p>")
+    template = build_template(soup.p)
+    restored = template.restore_structure(
+        "Первое второе третье четвёртое пятое шестое седьмое восьмое"
+    )
+    before, marker, after = restored.partition("⟦1⟧")
+    assert marker
+    assert before.endswith(" ")
+    assert after[:1].isalpha()
+
+
+def test_restored_bookmark_stays_whole():
+    soup = make_soup('<p>Text <a id="x"></a>more words here</p>')
+    template = build_template(soup.p)
+    restored = template.restore_structure("Текст дальше ещё несколько слов")
+    assert "⟦1⟧⟦/1⟧" in restored
+    paragraph = as_paragraph(rebuild(restored, template, soup), soup)
+    assert paragraph.find("a")["id"] == "x"
+    assert paragraph.get_text() == "Текст дальше ещё несколько слов"
+
+
+def test_lost_translatable_marker_is_not_restorable():
+    soup = make_soup("<p>He could <em>not</em> go.</p>")
+    template = build_template(soup.p)
+    assert template.restore_structure("Он не мог не пойти.") is None
+
+
+def test_reconcile_distinguishes_fixed_from_broken():
+    soup = make_soup("<p>One<br/><em>two</em></p>")
+    template = build_template(soup.p)
+    text, valid = reconcile("Раз ⟦2⟧два⟦/2⟧", template)
+    assert valid
+    assert text == "Раз ⟦1⟧⟦2⟧два⟦/2⟧"
+    assert reconcile("Раз два", template) == ("Раз два", False)
+    assert reconcile("Раз два", None) == ("Раз два", True)
