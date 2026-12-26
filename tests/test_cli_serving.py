@@ -87,13 +87,18 @@ def serving(monkeypatch):
 
 @pytest.fixture
 def runner_parallel(monkeypatch):
-    """Подсматривает cfg.parallel, с которым раннер реально собирает чанки."""
+    """Подсматривает cfg.parallel, с которым раннер реально собирает чанки.
+
+    Клиент создаётся лениво, внутри прогона: профиль дописывает слоты в конфиг
+    уже под его началом, поэтому честное значение — после вызова.
+    """
     seen: list = []
     original = cli.translate_chapters
 
     def spy(selected, cfg, *args, **kwargs):
+        result = original(selected, cfg, *args, **kwargs)
         seen.append(cfg.parallel)
-        return original(selected, cfg, *args, **kwargs)
+        return result
 
     monkeypatch.setattr(cli, "translate_chapters", spy)
     return seen
@@ -345,6 +350,38 @@ def test_dry_run_never_touches_the_llm_layer(tmp_path, logs, monkeypatch):
     assert main([*common, "glossary", str(book), "--dry-run"]) == 0
     assert main([*common, "index", str(book), "--dry-run"]) == 0
     assert main([*common, "eval", "--dry-run"]) == 0
+
+
+def test_fully_cached_book_builds_without_the_server(tmp_path, logs, monkeypatch):
+    """Полный кэш памяти переводов — повторный запуск без модели: сборка выходит
+    без поднятия llama-server, даже если весов на диске нет (auto-fix выключен)."""
+    source, output, database, _blocks, _second, _report, _json = prepare_book(tmp_path)
+
+    def no_server(*args, **kwargs):  # pragma: no cover - вызов означает провал теста
+        pytest.fail("повторный запуск обязан обойтись без llama-server")
+
+    monkeypatch.setattr(cli, "connect", no_server)
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+
+    code = main(
+        [
+            "--config",
+            make_config(tmp_path, llama_bin=str(tmp_path / "missing" / "llama-server.exe")),
+            "translate",
+            str(source),
+            "--out",
+            str(tmp_path / "out2.epub"),
+            "--db",
+            str(database),
+            "--no-auto-fix",
+        ]
+    )
+
+    assert code == 0
+    assert (tmp_path / "out2.epub").exists()
+    record = json.loads((logs / RUN).read_text(encoding="utf-8"))
+    assert record["stats"]["pending"] == 0
+    assert record["stats"]["cached"] == 2
 
 
 def test_server_spec_remains_the_single_resolver(tmp_path):

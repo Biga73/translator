@@ -604,34 +604,38 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         return 0
 
     think = False if args.no_think else None
-    try:
-        # ctx и слоты задаёт профиль выбранной модели; флаги перебивают его,
-        # а молчание — нет (см. _llm_client).
-        client = _llm_client(
+
+    def client_factory():
+        # Сервер поднимается лениво: если весь текст уже в памяти переводов,
+        # повторный запуск не требует ни весов, ни llama-server.
+        return _llm_client(
             cfg,
             cfg.model,
             num_ctx=args.num_ctx,
             parallel=args.parallel,
             think=think,
         )
+
+    issue_log = IssueLog(issues_log_path(document.path, cfg.target_lang), selected)
+    started = now_iso()
+    try:
+        stats, chapter_targets = translate_chapters(
+            selected,
+            cfg,
+            client_factory=client_factory,
+            tm=tm,
+            glossary=glossary,
+            memory=memory,
+            on_issue=issue_log,
+        )
     except LlamaError as exc:
-        # Ловим ради закрытия TM: main() печатает это же сообщение одной строкой.
+        # Ошибка поднятия сервера приходит из раннера: клиент создаётся лениво,
+        # когда в памяти переводов нашлась работа. Ловим ради закрытия TM:
+        # main() печатает это же сообщение одной строкой.
         print(f"Ошибка: {exc}", file=sys.stderr)
         if tm:
             tm.close()
         return 1
-
-    issue_log = IssueLog(issues_log_path(document.path, cfg.target_lang), selected)
-    started = now_iso()
-    stats, chapter_targets = translate_chapters(
-        selected,
-        cfg,
-        client=client,
-        tm=tm,
-        glossary=glossary,
-        memory=memory,
-        on_issue=issue_log,
-    )
     for chapter, translations in zip(selected, chapter_targets):
         chapter.apply(translations)
 

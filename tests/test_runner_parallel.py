@@ -346,3 +346,126 @@ def test_seconds_is_wall_time_llm_seconds_is_sum(tmp_path):
     assert serial_stats.llm_seconds == parallel_stats.llm_seconds == pytest.approx(0.6)
     assert serial_stats.seconds >= serial_stats.llm_seconds
     assert parallel_stats.seconds < parallel_stats.llm_seconds, "часы прогона меньше суммы запросов"
+
+
+class MixedRecoveryFake(ThreadSafeFake):
+    """Первый чанк разваливается: его добивка медленная, остальные чанки быстрые.
+
+    Достаточно одного развалившегося чанка, чтобы серийная добивка съела время
+    всех слотов: прежний код держал главную нить на десяти одиночных запросах,
+    пока пул простаивал.
+    """
+
+    def __init__(self, *args, single_delay=0.15, chunk_delay=0.05, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.single_delay = single_delay
+        self.chunk_delay = chunk_delay
+        self.singles = 0
+
+    def chat(self, system: str, user: str) -> ChatResult:
+        if "[[" in user and "Sentence number 0 " in user:
+            with self._lock:
+                self.calls += 1
+                self.threads.append(threading.get_ident())
+            time.sleep(self.chunk_delay)
+            return ChatResult(
+                text="Перевод готов, но маркеры я потерял.",
+                seconds=0.1,
+                prompt_tokens=10,
+                eval_tokens=10,
+            )
+        if "[[" not in user:
+            with self._lock:
+                self.calls += 1
+                self.threads.append(threading.get_ident())
+                self.singles += 1
+            time.sleep(self.single_delay)
+            return ChatResult(
+                text="РУ:" + user.strip().splitlines()[-1],
+                seconds=0.15,
+                prompt_tokens=10,
+                eval_tokens=10,
+            )
+        return super().chat(system, user)
+
+
+def test_recovery_of_a_broken_chunk_shares_the_pool(tmp_path):
+    fake = MixedRecoveryFake()
+    stats, targets, elapsed = translate(tmp_path, fake, make_config(tmp_path, 3))
+
+    assert stats.translated == len(BLOCKS)
+    assert stats.fallbacks == 10
+    assert fake.singles == 10
+    assert fake.calls == 16, "шесть чанков и десять одиночных запросов добивки"
+    # Десять одиночных по 0.15 c сериально — это 1.5 c; добивка в общем пуле
+    # делит слоты с оставшимися чанками, поэтому часы заметно меньше.
+    assert elapsed < 1.2, f"добивка не делит пул с чанками: {elapsed:.2f} c"
+    assert targets == [f"РУ:{text}" for text in BLOCKS]
+
+
+def test_recovery_writes_stay_on_main_thread(tmp_path):
+    tm = RecordingTM(tmp_path / "tm.sqlite3")
+    fake = MixedRecoveryFake()
+    translate(tmp_path, fake, make_config(tmp_path, 3), tm=tm)
+    assert tm.write_threads == {threading.get_ident()}, "добивка пишет в TM из главной нити"
+    assert tm.count() == len(BLOCKS)
+    tm.close()
+
+
+def test_fully_cached_run_never_touches_the_client(tmp_path):
+    """Полный кэш — обещание «повторный запуск без модели»: ни одного запроса
+    и ни одного поднятия сервера, даже если весов на диске нет."""
+    write_book(tmp_path / "book.epub", BLOCKS)
+    document = EpubDocument(tmp_path / "book.epub")
+    tm = TranslationMemory(tmp_path / "tm.sqlite3")
+    for text in BLOCKS:
+        tm.put(text, f"РУ:{text}", "en", "ru")
+    tm.commit()
+
+    def no_factory():
+        pytest.fail("фабрика клиента вызвана, хотя весь текст уже в памяти переводов")
+
+    stats, targets = translate_chapters(
+        document.chapters,
+        make_config(tmp_path, 3),
+        client=None,
+        client_factory=no_factory,
+        tm=tm,
+    )
+
+    assert stats.pending == 0
+    assert stats.cached == len(BLOCKS)
+    assert targets[0] == [f"РУ:{text}" for text in BLOCKS]
+    tm.close()
+
+
+def test_factory_is_used_only_when_there_is_work(tmp_path):
+    write_book(tmp_path / "book.epub", BLOCKS[:10])
+    document = EpubDocument(tmp_path / "book.epub")
+    calls: list[int] = []
+    fake = ThreadSafeFake()
+
+    def factory():
+        calls.append(1)
+        return fake
+
+    stats, targets = translate_chapters(
+        document.chapters, make_config(tmp_path, 2), client=None, client_factory=factory
+    )
+
+    assert calls == [1], "клиент создаётся один раз, когда нашлась работа"
+    assert stats.translated == 10
+    assert targets[0] == [f"РУ:{text}" for text in BLOCKS[:10]]
+
+
+def test_server_failure_from_the_factory_stays_a_clean_error(tmp_path):
+    write_book(tmp_path / "book.epub", BLOCKS[:10])
+    document = EpubDocument(tmp_path / "book.epub")
+
+    def factory():
+        raise LlamaError("веса модели не найдены")
+
+    with pytest.raises(LlamaError):
+        translate_chapters(
+            document.chapters, make_config(tmp_path, 2), client=None, client_factory=factory
+        )

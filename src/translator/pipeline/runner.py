@@ -159,6 +159,7 @@ def translate_chapters(
     chapters: list[Chapter],
     cfg: Config,
     client: LlamaClient | None = None,
+    client_factory: Callable[[], LlamaClient] | None = None,
     tm: TranslationMemory | None = None,
     glossary: Glossary | None = None,
     memory: BookMemory | None = None,
@@ -228,8 +229,13 @@ def translate_chapters(
         stats.cached += 1
 
     stats.pending = len(pending)
-    if client is None:
+    if client is None and (not pending or client_factory is None):
+        # Нечего спрашивать модель (весь текст в памяти переводов) или клиент
+        # не передан вовсе (dry-run). Повторный запуск обязан обходиться без
+        # llama-server — иначе «прогон без модели» требует и весов, и сервера.
         return stats, _split_targets(selected, [t or "" for t in targets])
+    if client is None:
+        client = client_factory()
 
     system = prompts.system_prompt(cfg.source_lang, cfg.target_lang)
 
@@ -288,15 +294,22 @@ def translate_chapters(
 
     workers = max(1, cfg.parallel)
 
-    def ask_chunk(indices: list[int], context: str) -> tuple[str, str, ChatResult | LlamaError]:
+    def ask_chunk(indices: list[int], context: str) -> ChatResult | LlamaError:
         """Только запрос к модели: SQLite и статистика живут в главной нити."""
         marked = format_chunk(indices, segments)
         try:
-            return marked, context, client.chat(
-                system, prompts.chunk_user_prompt(marked, cfg.target_lang, context)
+            return client.chat(system, prompts.chunk_user_prompt(marked, cfg.target_lang, context))
+        except LlamaError as exc:
+            return exc
+
+    def ask_single(segment: Segment, context: str) -> ChatResult | LlamaError:
+        """Добивка одного блока — тоже только запрос: разбор и TM в главной нити."""
+        try:
+            return client.chat(
+                system, prompts.single_user_prompt(segment.text, cfg.target_lang, context)
             )
         except LlamaError as exc:
-            return marked, context, exc
+            return exc
 
     # Разбор ответа и запись в TM остаются в главной нити: sqlite3-соединение
     # создано без check_same_thread=False, а `targets[index]` позволяет принимать
@@ -364,6 +377,81 @@ def translate_chapters(
             answers.append(text)
         return " ".join(answers)
 
+    def accept_translation(index: int, translation: str, context: str) -> None:
+        """Принять перевод блока: сверка разметки, QA и запись в TM (главная нить)."""
+        segment = segments[index]
+        settled, valid, restored = _settle(translation, segment.template)
+        if restored:
+            stats.inline_restored += 1
+        degraded = False
+        if not valid:
+            retried = retry_inline(segment, context)
+            if retried is None:
+                _add_issue(
+                    stats,
+                    on_issue,
+                    Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
+                )
+                settled = visible(settled, _literals(segment))
+                degraded = True
+            else:
+                settled = retried
+        translation = settled
+        problem = translation_problem(
+            segment.text,
+            translation,
+            keep=keep,
+            target_lang=cfg.target_lang,
+        )
+        if problem:
+            targets[index] = stale_text(index)
+            stats.failed += 1
+            _add_issue(stats, on_issue, Issue(segment.chapter, segment.block, problem))
+            return
+        targets[index] = translation
+        if same_translation(segment.text, translation):
+            # Дословные блоки (числа, URL, копирайт) кэшируются как
+            # проверенные: иначе каждый прогон снова спрашивал бы модель.
+            stats.verbatim += 1
+        else:
+            stats.translated += 1
+        if tm:
+            tm.put(
+                segments[index].text,
+                translation,
+                cfg.source_lang,
+                cfg.target_lang,
+                degraded=degraded,
+            )
+
+    def accept_single(index: int, context: str, outcome: ChatResult | LlamaError) -> None:
+        """Ответ добивки одного блока.
+
+        Кусками (translate_pieces) добиваем синхронно: путь редкий — блок без
+        inline-разметки, не влезший в окно целиком, — и конечный (несколько
+        запросов на один блок).
+        """
+        segment = segments[index]
+        if isinstance(outcome, LlamaError):
+            # Целиком блок не переводится (не влез в окно слота или упёрся
+            # в лимит генерации): пробуем кусками, иначе прежний текст.
+            pieces = translate_pieces(segment, context)
+            if pieces is None:
+                targets[index] = stale_text(index)
+                stats.failed += 1
+                _add_issue(
+                    stats,
+                    on_issue,
+                    Issue(segment.chapter, segment.block, f"нет перевода: {outcome}"),
+                )
+            else:
+                accept_translation(index, pieces, context)
+            return
+        stats.llm_seconds += outcome.seconds
+        stats.prompt_tokens += outcome.prompt_tokens
+        stats.eval_tokens += outcome.eval_tokens
+        accept_translation(index, outcome.text.strip(), context)
+
     def apply_chunk(
         indices: list[int], context: str, outcome: ChatResult | LlamaError, started: float
     ) -> None:
@@ -381,123 +469,55 @@ def translate_chapters(
             stats.eval_tokens += outcome.eval_tokens
             parsed = parse_marked(outcome.text, len(indices))
 
-        fallback_failed: set[int] = set()
         if parsed is None:
+            # Чанк не разобрать — добивка по одному блоку. И она в том же пуле:
+            # пока добивка занимает слоты, остальные подхватывают следующие
+            # чанки, а не ждут, пока главная нить погонит одиночные запросы.
             stats.fallbacks += len(indices)
-            parsed = []
+            asked = 0
             for index in indices:
-                segment = segments[index]
                 if should_stop is not None and should_stop():
                     # Стоп: добивку по одному сегменту не начинаем — блок идёт
                     # по пути «ответа нет» (прежний текст, TM не пишется),
                     # а прогон помечается отменой проверками цикла ниже.
-                    parsed.append(stale_text(index))
-                    fallback_failed.add(index)
+                    targets[index] = stale_text(index)
                     continue
-                try:
-                    single = client.chat(
-                        system,
-                        prompts.single_user_prompt(segment.text, cfg.target_lang, context),
-                    )
-                    stats.llm_seconds += single.seconds
-                    stats.prompt_tokens += single.prompt_tokens
-                    stats.eval_tokens += single.eval_tokens
-                    parsed.append(single.text.strip())
-                except LlamaError as exc:
-                    # Целиком блок не переводится (не влез в окно слота или упёрся
-                    # в лимит генерации): пробуем кусками, иначе прежний текст.
-                    pieces = translate_pieces(segment, context)
-                    if pieces is None:
-                        parsed.append(stale_text(index))
-                        fallback_failed.add(index)
-                        stats.failed += 1
-                        _add_issue(
-                            stats,
-                            on_issue,
-                            Issue(segment.chapter, segment.block, f"нет перевода: {exc}"),
-                        )
-                    else:
-                        parsed.append(pieces)
+                future = pool.submit(ask_single, segments[index], context)
+                origins[future] = ("single", index, context)
+                inflight.append(future)
+                asked += 1
+            if asked and progress:
+                progress(f"  чанк не разобран: добивка {asked} блоков по одному")
+            return
 
         for index, translation in zip(indices, parsed):
-            segment = segments[index]
-            if index in fallback_failed:
-                # Ответа нет: в EPUB остаётся то, что уже было (перевод из TM или
-                # исходник), чтобы не потерять абзац, но в TM ничего не пишется —
-                # иначе повторный запуск навсегда закэширует английский текст
-                # как готовый перевод.
-                targets[index] = stale_text(index)
-                continue
-            settled, valid, restored = _settle(translation, segment.template)
-            if restored:
-                stats.inline_restored += 1
-            degraded = False
-            if not valid:
-                retried = retry_inline(segment, context)
-                if retried is None:
-                    _add_issue(
-                        stats,
-                        on_issue,
-                        Issue(segment.chapter, segment.block, "inline-разметка не сохранена"),
-                    )
-                    settled = visible(settled, _literals(segment))
-                    degraded = True
-                else:
-                    settled = retried
-            translation = settled
-            problem = translation_problem(
-                segment.text,
-                translation,
-                keep=keep,
-                target_lang=cfg.target_lang,
-            )
-            if problem:
-                targets[index] = stale_text(index)
-                stats.failed += 1
-                _add_issue(stats, on_issue, Issue(segment.chapter, segment.block, problem))
-                continue
-            targets[index] = translation
-            if same_translation(segment.text, translation):
-                # Дословные блоки (числа, URL, копирайт) кэшируются как
-                # проверенные: иначе каждый прогон снова спрашивал бы модель.
-                stats.verbatim += 1
-            else:
-                stats.translated += 1
-            if tm:
-                tm.put(
-                    segments[index].text,
-                    translation,
-                    cfg.source_lang,
-                    cfg.target_lang,
-                    degraded=degraded,
-                )
-        # Долгая книга может прерваться: сохраняем каждый чанк, чтобы повторный
-        # запуск продолжил с места остановки, а не с нуля.
-        if tm:
-            tm.commit()
+            accept_translation(index, translation, context)
 
     # Чанки книги независимы: контекст для промпта собирается по самому чанку,
     # а перевод ложится по индексу сегмента. Поэтому порядок ответов не важен,
     # и несколько запросов можно держать в полёте — llama-server читает веса модели
     # один раз на шаг для всех слотов (-parallel), откуда и рост суммарной скорости.
+    # В том же пуле крутится и добивка: развалившийся чанк не уводит главную
+    # нить в серию одиночных запросов, пока слоты простаивают.
     inflight: list[Future] = []
-    origins: dict[Future, tuple[list[int], float]] = {}
+    origins: dict[Future, tuple] = {}
     completed = 0
     stopping = False
     run_started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         cursor = 0
         while cursor < len(chunks) or inflight:
-            # Остановка мягкая: новые чанки не начинаем, уже в полёте дописываются,
-            # переведённое остаётся в TM. Проверка стоит и здесь, и перед каждой
-            # подачей: последняя пачка уходит целиком, и Стоп во время её ожидания
-            # иначе не замечает никто — подавать уже нечего, ждать цикл не умеет.
+            # Остановка мягкая: новые запросы (чанки и добивка) не начинаем,
+            # уже в полёте дописываются, переведённое остаётся в TM. Проверка
+            # стоит и здесь, и перед каждой подачей: последняя пачка уходит
+            # целиком, и Стоп во время её ожидания иначе не замечает никто —
+            # подавать уже нечего, ждать цикл не умеет.
             if not stopping and should_stop is not None and should_stop():
                 stopping = True
                 stats.cancelled = True
                 if progress:
                     progress(
-                        f"  остановлено: дописываю {len(inflight)} чанков в полёте"
+                        f"  остановлено: дописываю {len(inflight)} запросов в полёте"
                         if inflight
                         else "  остановлено: новые чанки не начинались"
                     )
@@ -505,7 +525,7 @@ def translate_chapters(
                 indices, context = chunks[cursor]
                 cursor += 1
                 future = pool.submit(ask_chunk, indices, context)
-                origins[future] = (indices, time.perf_counter())
+                origins[future] = ("chunk", indices, context, time.perf_counter())
                 inflight.append(future)
                 if should_stop and should_stop():
                     break
@@ -514,15 +534,24 @@ def translate_chapters(
             done, _ = wait(inflight, return_when=FIRST_COMPLETED)
             future = next(iter(done))
             inflight.remove(future)
-            indices, started = origins.pop(future)
-            _, context, outcome = future.result()
-            apply_chunk(indices, context, outcome, started)
-            completed += 1
-            if progress:
-                elapsed = time.perf_counter() - started
-                progress(
-                    f"  чанк {completed}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
-                )
+            origin = origins.pop(future)
+            outcome = future.result()
+            if origin[0] == "chunk":
+                _, indices, context, started = origin
+                apply_chunk(indices, context, outcome, started)
+                completed += 1
+                if progress:
+                    elapsed = time.perf_counter() - started
+                    progress(
+                        f"  чанк {completed}/{len(chunks)}: {len(indices)} блоков, {elapsed:.1f} c"
+                    )
+            else:
+                _, index, context = origin
+                accept_single(index, context, outcome)
+            # Долгая книга может прерваться: сохраняем после каждого события,
+            # чтобы повторный запуск продолжил с места остановки, а не с нуля.
+            if tm:
+                tm.commit()
             if on_progress:
                 on_progress(done_count(), stats.segments, completed, len(chunks))
 
