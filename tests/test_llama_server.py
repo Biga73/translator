@@ -6,6 +6,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -511,6 +512,40 @@ def test_ensure_replaces_a_process_that_died_between_jobs(tmp_path, monkeypatch)
     assert fresh.process is harness.processes[1]
 
 
+def test_ensure_does_not_reuse_a_live_process_with_a_dead_port(tmp_path, monkeypatch):
+    """Живой по poll(), но молчащий по /health сервер — зомби: он пересоздаётся.
+
+    Poll ещё не означает готовность: процесс может висеть с мёртвым HTTP-потоком.
+    Переиспользование вернуло бы клиенту порт, на котором никто не отвечает, и
+    каждый чанк книги уходил бы в добивку.
+    """
+    harness = ManagerHarness(monkeypatch, tmp_path, health=("ok", "down", "ok"))
+    spec = make_spec(tmp_path)
+    harness.manager.ensure(spec)
+    second = harness.manager.ensure(spec)
+
+    assert second.reused is False, "молчащий сервер переиспользованием не считается"
+    assert len(harness.processes) == 2, "зомби пересоздаётся, а не переиспользуется"
+    assert harness.processes[0].returncode == 0, "старый процесс обязан быть остановлен"
+    assert harness.events.index("terminate") < harness.events.index("start", 1), (
+        "новый сервер поднимается после остановки зомби"
+    )
+
+
+def test_reuse_waits_through_the_loading_state(tmp_path, monkeypatch):
+    """Сервер того же профиля ещё греется (его подняли секунду назад): дождаться
+    готовности честнее, чем отдать переводчику неготовый процесс.
+    """
+    harness = ManagerHarness(monkeypatch, tmp_path, health=("ok", "loading", "loading", "ok"))
+    spec = make_spec(tmp_path)
+    harness.manager.ensure(spec)
+    handle = harness.manager.ensure(spec)
+
+    assert handle.reused is True, "после готовности сервер переиспользуется как обычно"
+    assert len(harness.processes) == 1, "второй процесс поднимать нельзя: 24 ГБ VRAM"
+    assert harness.events.count("terminate") == 0
+
+
 def test_status_reports_the_live_server(tmp_path, monkeypatch):
     harness = ManagerHarness(monkeypatch, tmp_path)
     spec = make_spec(tmp_path, ctx=8192, parallel=1, draft=engine_paths(tmp_path)["draft"])
@@ -568,8 +603,28 @@ def test_stop_waits_for_the_port_to_be_released(tmp_path, monkeypatch):
     harness.manager.stop()
     waited = harness.clock.now - started
 
-    assert waited >= srv.RELEASE_TIMEOUT * 0.5, "после terminate менеджер обязан опросить порт"
-    assert waited <= srv.RELEASE_TIMEOUT + 0.5, "ожидание ограничено: студия не виснет вечно"
+    assert waited >= srv.RELEASE_FLOOR + srv.RELEASE_TIMEOUT - 0.5, (
+        "после terminate менеджер обязан опросить порт"
+    )
+    assert waited <= srv.RELEASE_FLOOR + srv.RELEASE_TIMEOUT + 0.5, (
+        "ожидание ограничено: студия не виснет вечно"
+    )
+
+
+def test_stop_waits_even_when_the_port_is_already_down(tmp_path, monkeypatch):
+    """Процесс умер мгновенно — порт молчит ещё до начала освобождения CUDA.
+
+    Без безусловной нижней паузы цикл опроса нулевой: память продолжает
+    освобождаться, а следующий сервер уже ловит OOM.
+    """
+    harness = ManagerHarness(monkeypatch, tmp_path, dead_state="down")
+    harness.manager.ensure(make_spec(tmp_path))
+    started = harness.clock.now
+    harness.manager.stop()
+    waited = harness.clock.now - started
+
+    assert waited >= srv.RELEASE_FLOOR, "нижняя пауза обязательна даже при молчащем порту"
+    assert waited <= srv.RELEASE_FLOOR + srv.RELEASE_TIMEOUT + 0.5
 
 
 def test_profile_switch_waits_before_starting_the_next_server(tmp_path, monkeypatch):
@@ -603,6 +658,24 @@ def test_log_path_without_a_directory_still_opens(tmp_path, monkeypatch):
 
     assert (tmp_path / LOG_NAME).exists()
     harness.manager.stop()
+
+
+def test_log_of_the_previous_session_survives_the_next_start(tmp_path, monkeypatch):
+    """Малый журнал прошлой сессии не стирается: причина вчерашнего падения видна
+    только в нём, а новый запуск может упасть по своей причине.
+    """
+    harness = ManagerHarness(monkeypatch, tmp_path)
+    harness.manager.ensure(make_spec(tmp_path))
+    harness.manager.stop()
+    log = Path(harness.log_path)
+    log.write_text("причина прошлого падения: CUDA out of memory\n", encoding="utf-8")
+
+    harness.manager.ensure(make_spec(tmp_path))
+
+    rotated = Path(f"{harness.log_path}.1")
+    assert rotated.exists(), "журнал прошлой сессии обязан сохраниться рядом"
+    assert "out of memory" in rotated.read_text(encoding="utf-8")
+    assert log.exists(), "новый запуск пишет в пустой журнал того же пути"
 
 
 # --- готовность ---------------------------------------------------------------
@@ -656,7 +729,10 @@ def test_startup_deadline_is_reported(tmp_path, monkeypatch, health_state):
 
     waited = harness.clock.now - started
     assert GGUF_NAME in str(excinfo.value), "по названию модели понятно, какой профиль не поднялся"
-    assert spec.startup_timeout <= waited < spec.startup_timeout + 1.0, "ждём ровно дедлайн, не больше"
+    floor = srv.RELEASE_FLOOR  # сорванный запуск закрывается через _stop_locked: пауза там
+    assert spec.startup_timeout + floor <= waited < spec.startup_timeout + floor + 1.0, (
+        "ждём ровно дедлайн, не больше"
+    )
     assert harness.clock.sleeps, "цикл обязан засыпать между пробами, а не долбить порт"
     assert harness.manager.status() == {"running": False}
     assert harness.processes[0].log.closed is True, "сорванный запуск не оставляет открытого журнала"

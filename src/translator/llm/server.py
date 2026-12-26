@@ -18,6 +18,9 @@ DEFAULT_PORT = 8081
 STARTUP_TIMEOUT = 600.0
 STOP_TIMEOUT = 10.0
 RELEASE_TIMEOUT = 2.0
+# Порт молчит и до начала освобождения CUDA (процесс умер мгновенно), поэтому
+# нижняя граница ожидания безусловна — иначе цикл нулевой, а OOM остаётся.
+RELEASE_FLOOR = 1.0
 
 
 class LlamaError(RuntimeError):
@@ -147,18 +150,32 @@ class ServerManager:
         parent = os.path.dirname(self._log_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        if os.path.exists(self._log_path) and os.path.getsize(self._log_path) > 2_000_000:
+        if os.path.exists(self._log_path):
+            # Прошлая сессия сохраняется целиком: причина вчерашнего падения чаще
+            # всего видна только в её журнале, а не в журнале нового запуска.
             os.replace(self._log_path, f"{self._log_path}.1")
         return open(self._log_path, "w", encoding="utf-8", errors="replace")
 
     def ensure(self, spec: ServerSpec) -> _Handle:
         with self._lock:
             handle = self._handle
-            if handle and handle.spec.signature == spec.signature:
-                if handle.process.poll() is None:
+            if (
+                handle
+                and handle.spec.signature == spec.signature
+                and handle.process.poll() is None
+            ):
+                state = _probe_health(spec.url)
+                if state == "ok":
                     handle.reused = True
                     return handle
-                self._handle = None
+                if state == "loading":
+                    # Сервер под тем же профилем ещё греется: дождаться готовности
+                    # честнее, чем отдать переводчику неготовый процесс.
+                    self._wait_ready(handle)
+                    handle.reused = True
+                    return handle
+                # Процесс жив по poll(), а порт молчит: верить ему нельзя —
+                # зомби пересоздаётся, а не переиспользуется.
             if handle:
                 self._stop_locked(handle)
                 self._handle = None
@@ -229,6 +246,9 @@ class ServerManager:
                 pass
         # CUDA освобождает память не в момент exit(): если сразу поднять следующий
         # процесс (переход 27B → 31B внутри одной книги), старт упрётся в OOM.
+        # Порт может молчать и до начала освобождения (процесс умер мгновенно),
+        # поэтому нижняя пауза безусловна — иначе цикл нулевой, а OOM остаётся.
+        time.sleep(RELEASE_FLOOR)
         deadline = time.monotonic() + RELEASE_TIMEOUT
         while time.monotonic() < deadline and _probe_health(handle.spec.url) != "down":
             time.sleep(0.2)
