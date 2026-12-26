@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import urllib.parse
 from types import SimpleNamespace
 
@@ -9,6 +11,8 @@ import pytest
 # и без него, поэтому отсутствующий fastapi — это пропуск, а не ошибка.
 fastapi = pytest.importorskip("fastapi", reason="studio extras не установлены")
 HTTPException = fastapi.HTTPException
+JSONResponse = fastapi.responses.JSONResponse
+Request = fastapi.Request
 
 from translator import support  # noqa: E402
 from translator.studio import server  # noqa: E402
@@ -114,6 +118,57 @@ def test_book_open_memory_requires_a_file_that_belongs_to_the_book(tmp_path, mon
     result = server.book_open("alpha", {"target": "memory"})
     assert opened == [legacy]
     assert result == {"opened": str(legacy)}
+
+
+def _request(method: str, headers: dict[str, str]) -> Request:
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/api/queue/clear",
+        "headers": [
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+            for name, value in headers.items()
+        ],
+        "query_string": b"",
+    }
+    return Request(scope)
+
+
+async def _guard(method: str, headers: dict[str, str]):
+    passed = JSONResponse({"passed": True})
+
+    async def call_next(_request):
+        return passed
+
+    return await server._local_host_guard(_request(method, headers), call_next)
+
+
+def test_foreign_origin_cannot_change_state():
+    """CORS закрывает только чтение ответа — простой POST долетел бы без префлайта.
+
+    Страница с чужого сайта могла снять очередь или остановить задачу:
+    браузер не даёт ей прочитать ответ, но сам запрос выполняется. Origin
+    подделать скриптом нельзя, поэтому чужой отправляем подальше.
+    """
+    response = asyncio.run(
+        _guard("POST", {"origin": "https://evil.example", "host": "127.0.0.1:8765"})
+    )
+    assert response.status_code == 403
+
+
+def test_state_change_passes_for_own_origin_and_headless_clients():
+    for headers in (
+        {"origin": "http://127.0.0.1:8765", "host": "127.0.0.1:8765"},
+        {"origin": "http://localhost:5173", "host": "localhost:5173"},  # dev через прокси Vite
+        {"host": "127.0.0.1:8765"},  # curl и прямой вызов — Origin не ставят
+    ):
+        response = asyncio.run(_guard("POST", headers))
+        assert response.status_code == 200
+        assert json.loads(response.body) == {"passed": True}
+
+    # чтение чужому Origin не запрещаем: ответ браузер ему всё равно не отдаст
+    response = asyncio.run(_guard("GET", {"origin": "https://evil.example", "host": "127.0.0.1:8765"}))
+    assert response.status_code == 200
 
 
 def test_unknown_job_is_rejected():

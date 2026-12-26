@@ -26,15 +26,19 @@ from .jobs import MANAGER, Busy
 
 DIST = PROJECT_ROOT / "studio" / "dist"
 
+# Окно студии и браузерный фолбэк открывают адрес сервера; 5173 — dev-сервер
+# Vite, чей прокси пересылает заголовок Origin браузера как есть.
+_ALLOWED_ORIGINS = (
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+)
+
 app = FastAPI(title="Translator Studio", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:8765",
-        "http://localhost:8765",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-    ],
+    allow_origins=list(_ALLOWED_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -45,6 +49,15 @@ async def _local_host_guard(request, call_next):
     host = (request.headers.get("host") or "").split(":")[0].lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         return JSONResponse({"detail": f"Host not allowed: {host}"}, status_code=403)
+    # CORS закрывает только чтение ответа: простой POST без тела и без
+    # нестандартных заголовков браузер отправит с чужой страницы без
+    # префлайта, и он дошёл бы — снял очередь, остановил задачу. Origin
+    # браузер ставит сам и скрипт подделать не может: чужой — отказ.
+    # Без Origin (curl, прямой вызов) проверять нечего.
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin and origin not in _ALLOWED_ORIGINS:
+            return JSONResponse({"detail": f"Origin not allowed: {origin}"}, status_code=403)
     return await call_next(request)
 
 
