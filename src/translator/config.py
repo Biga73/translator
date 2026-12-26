@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -76,6 +77,9 @@ PROFILE_KEYS = {
     "parallel": "positive",
     "draft_n_max": "positive",
     "vram": "gib",
+    # Откуда цифра vram: свободный текст, doctor показывает его рядом со сравнением,
+    # чтобы оценка (замер на другой конфигурации) не выглядела подтверждённым пиком.
+    "vram_note": "text",
     "think": "flag",
 }
 LOAD_MODES = ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio")
@@ -111,13 +115,19 @@ def _profile_value(name: str, key: str, kind: str, raw):
         return raw.strip()
     if kind == "positive":
         value = _number(raw)
-        if value is None or isinstance(raw, bool) or value < 1 or value != int(value):
+        if (
+            value is None
+            or isinstance(raw, bool)
+            or not math.isfinite(value)
+            or value < 1
+            or value != int(value)
+        ):
             raise _bad_key(name, key, f"нужно целое число ≥ 1, а не {raw!r}")
         return int(value)
     if kind == "gib":
         value = _number(raw)
-        if value is None or isinstance(raw, bool) or value <= 0:
-            raise _bad_key(name, key, f"нужно число ГиБ, а не {raw!r}")
+        if value is None or isinstance(raw, bool) or not math.isfinite(value) or value <= 0:
+            raise _bad_key(name, key, f"нужно конечное число ГиБ больше нуля, а не {raw!r}")
         return float(value)
     if kind == "flag":
         if not isinstance(raw, bool):

@@ -709,6 +709,8 @@ def test_profile_reads_a_number_written_as_a_string():
         ("extra_args", ["--no-mmap", 5]),
         ("vram", "много"),
         ("vram", -22.1),
+        ("vram", float("nan")),
+        ("vram", float("inf")),
         ("file", ""),
         ("kv_type", 8),
     ],

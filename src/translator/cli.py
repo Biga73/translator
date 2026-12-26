@@ -1765,6 +1765,14 @@ def _profile_missing(cfg: Config, name: str) -> bool:
     return False
 
 
+def _template_missing(cfg: Config, name: str) -> Path | None:
+    """Объявленный шаблон профиля, файла по которому нет; иначе None."""
+    if name not in (cfg.models or {}):
+        return None
+    path = _profile_value(_profile_dict(cfg, name), "template")
+    return path if path is not None and not path.is_file() else None
+
+
 def _weights_command(cfg: Config) -> str:
     missing = _missing_weights(cfg)
     return f"translator weights {' '.join(missing)}" if missing else ""
@@ -1867,7 +1875,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     suggestion = system.suggest(cfg, machine)
-    print("\nВеса (пик VRAM из ключа vram в профиле):")
+    print("\nВеса (пик VRAM из профиля против полного объёма карты):")
     for fit in suggestion["fits"]:
         role = f"  <- {fit.role}" if fit.role else ""
         verdict = "влезает" if fit.fits else "не влезает"
@@ -1886,9 +1894,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     wanted = [name for name in dict.fromkeys((translation, suggestion["glossary"])) if name]
-    missing = [name for name in wanted if _profile_missing(cfg, name)]
-    binary_missing = not resolve_path(cfg.llama_bin).is_file()
     print(f"Перевод: {translation}; глоссарий: {suggestion['glossary'] or 'не определён'}")
+    unconfigured = [
+        name for name in wanted if _profile_value(_profile_dict(cfg, name), "file") is None
+    ]
+    if unconfigured:
+        for name in unconfigured:
+            print(f"  {name} — не задан file: путь к GGUF вписывается в конфиг руками", file=sys.stderr)
+        print("У профиля без file качать нечего — заполните models.<имя>.file и повторите doctor.", file=sys.stderr)
+        return 1
+    templates = [path for name in wanted if (path := _template_missing(cfg, name))]
+    if templates:
+        for path in templates:
+            print(f"  шаблон не найден: {path}", file=sys.stderr)
+        print("Без шаблона llama-server не стартует: положите файл или уберите ключ template.", file=sys.stderr)
+        return 1
+    missing = [name for name in wanted if _profile_missing(cfg, name)]
+    binary_missing = not weights.is_serveable(resolve_path(cfg.llama_bin), "binary")
     if not missing and not binary_missing:
         print("Всё нужное уже на диске — можно переводить.")
         return 0

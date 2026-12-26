@@ -11,6 +11,7 @@ NVIDIA анализатор честно говорит, что карты не 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import platform
 import shutil
@@ -130,18 +131,32 @@ def _ram_gib() -> float | None:
 
 
 def profile_vram(cfg: Config, name: str) -> float | None:
-    """Измеренный пик VRAM профиля; ключа нет или он не число — None."""
+    """Измеренный пик VRAM профиля; нет ключа или он не положительное конечное число — None."""
     profile = (cfg.models or {}).get(name)
     if not isinstance(profile, dict):
         return None
     try:
-        return float(profile.get("vram"))
+        value = float(profile.get("vram"))
     except (TypeError, ValueError):
         return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _vram_note(cfg: Config, name: str) -> str:
+    """Откуда цифра vram, если профиль это объясняет: оценка не выдаётся за замер."""
+    profile = (cfg.models or {}).get(name)
+    if isinstance(profile, dict):
+        return str(profile.get("vram_note") or "").strip()
+    return ""
 
 
 def rank(cfg: Config, machine: Machine) -> list[Fit]:
-    """Все профили против VRAM машины, от самого требовательного к самому лёгкому."""
+    """Все профили против VRAM машины, от самого требовательного к самому лёгкому.
+
+    Сравнение — с полным объёмом карты: пик из профиля измерен под реальной
+    нагрузкой, а свободная память в момент перевода другая, поэтому она и не
+    называется свободной.
+    """
     roles = {"перевод": cfg.model, "глоссарий": cfg.glossary_model}
     names = sorted((cfg.models or {}), key=lambda name: -(profile_vram(cfg, name) or 0.0))
     fits: list[Fit] = []
@@ -156,13 +171,16 @@ def rank(cfg: Config, machine: Machine) -> list[Fit]:
             verdict = False
         elif machine.vram_gib >= required:
             spare = machine.vram_gib - required
-            note = f"нужно {required:.1f} ГиБ, свободно {machine.vram_gib:.1f}" + (
+            note = f"нужно {required:.1f} ГиБ, у карты {machine.vram_gib:.1f}" + (
                 f" (впритык, запас {spare:.1f})" if spare < 1.0 else ""
             )
             verdict = True
         else:
             note = f"нужно {required:.1f} ГиБ, у карты {machine.vram_gib:.1f} — не влезает"
             verdict = False
+        provenance = _vram_note(cfg, name)
+        if provenance and required is not None:
+            note = f"{note} ({provenance})"
         fits.append(Fit(name=name, required=required, fits=verdict, note=note, role=role))
     return fits
 
@@ -181,7 +199,8 @@ def suggest(cfg: Config, machine: Machine) -> dict:
     Переводом считается самый требовательный профиль, который влезает: качество
     растёт с размером. Глоссарий — тот, что задан в конфиге, а если он не влезает,
     тот же профиль перевода. Карты нет вовсе — самая лёгкая ступень, с честным
-    предупреждением про CPU.
+    предупреждением про CPU; карта есть, но не влезает ни один профиль — то же
+    предупреждение про выгрузку слоёв.
     """
     fits = rank(cfg, machine)
     usable = [fit for fit in fits if fit.fits]
@@ -197,6 +216,11 @@ def suggest(cfg: Config, machine: Machine) -> dict:
         warnings.append(
             "GPU не найден: перевод пойдёт на CPU и будет медленным; "
             f"минимальная ступень — {translation or 'профиль не задан'}"
+        )
+    elif not usable and translation is not None:
+        warnings.append(
+            f"в {machine.vram_gib:.1f} ГиБ не влезает ни один профиль — '{translation}' "
+            f"будет выгружать слои на CPU и работать медленно"
         )
     if machine.ram_gib is not None and machine.ram_gib < RAM_WARN_GIB:
         warnings.append(f"RAM {machine.ram_gib:.0f} ГиБ — меньше рекомендуемых {RAM_WARN_GIB:.0f} ГиБ")

@@ -52,9 +52,11 @@ models:
     ctx: 4096
     parallel: 2
     # Ступень для карт 12–16 ГБ (README, «Ступени под слабые GPU»): chrF 41.6.
-    # Пик VRAM 8.6 ГиБ снят на Ollama при одном слоте и на llama.cpp не проверялся,
-    # поэтому слотов всего два: параллельные слоты добавляют KV-память сверху.
+    # Слотов всего два: параллельные слоты добавляют KV-память сверху.
     vram: 8.6
+    # Происхождение цифры видно в doctor рядом со сравнением: это оценка,
+    # а не подтверждённый пик новой конфигурации.
+    vram_note: снят на Ollama при одном слоте; на llama.cpp не проверялся
   translategemma-4b:
     file: F:/llama/models/translategemma-4b/translategemma-4b-it.Q4_K_M.gguf
     source: mradermacher/translategemma-4b-it-GGUF

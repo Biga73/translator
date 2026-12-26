@@ -153,10 +153,22 @@ def test_profile_vram_reads_the_config_key():
 
 
 def test_profile_vram_is_none_when_the_key_is_missing_or_junk():
-    cfg = make_config(models={"plain": {"file": "a.gguf"}, "junk": {"vram": "много"}, "list": 5})
+    cfg = make_config(
+        models={
+            "plain": {"file": "a.gguf"},
+            "junk": {"vram": "много"},
+            "list": 5,
+            "neg": {"vram": -3.0},
+            "nan": {"vram": float("nan")},
+            "inf": {"vram": float("inf")},
+        }
+    )
     assert profile_vram(cfg, "plain") is None
     assert profile_vram(cfg, "junk") is None
     assert profile_vram(cfg, "list") is None
+    assert profile_vram(cfg, "neg") is None
+    assert profile_vram(cfg, "nan") is None
+    assert profile_vram(cfg, "inf") is None
     assert profile_vram(cfg, "нет") is None
 
 
@@ -191,6 +203,21 @@ def test_rank_without_a_gpu_and_without_the_vram_key():
     assert not fits["blind"].fits and "VRAM не определён" in fits["blind"].note
 
 
+def test_rank_treats_a_nonfinite_vram_as_unknown():
+    cfg = make_config(models={"nan": {"file": "models/nan.gguf", "vram": float("nan")}})
+    fits = rank(cfg, make_machine())
+    assert not fits[0].fits and "VRAM не определён" in fits[0].note
+
+
+def test_rank_shows_the_vram_provenance():
+    """Оценка (замер на другой конфигурации) не выдаётся за подтверждённый пик."""
+    cfg = make_config()
+    cfg.models["mid"] = {**cfg.models["mid"], "vram_note": "снят на Ollama, не проверялся"}
+    fits = {fit.name: fit for fit in rank(cfg, make_machine())}
+    assert "снят на Ollama" in fits["mid"].note
+    assert "снят на Ollama" not in fits["big"].note
+
+
 def test_suggest_on_a_24gb_card_keeps_the_config():
     result = suggest(make_config(), make_machine(vram=24.0))
     assert result["translation"] == "big"
@@ -210,6 +237,13 @@ def test_suggest_on_a_small_card_takes_the_lightest_tier():
     result = suggest(make_config(), make_machine(vram=6.0))
     assert result["translation"] == "light"
     assert result["glossary"] == "light"
+
+
+def test_suggest_on_a_tiny_card_warns_about_cpu_offload():
+    """Карта есть, но влезать нечему: лёгкая ступень предлагается честно — с выгрузкой."""
+    result = suggest(make_config(), make_machine(vram=2.0))
+    assert result["translation"] == "light"
+    assert any("не влезает ни один профиль" in item and "CPU" in item for item in result["warnings"])
 
 
 def test_suggest_without_a_gpu_falls_back_to_the_lightest_tier():
@@ -266,6 +300,42 @@ def test_doctor_says_nothing_is_missing(tmp_path, monkeypatch, capsys):
     config = registry(tmp_path, present=("big", "mid", "light"))
     assert main(["--config", config, "doctor"]) == 0
     assert "Всё нужное уже на диске" in capsys.readouterr().out
+
+
+def write_doctor_config(tmp_path, profile: dict) -> str:
+    path = tmp_path / "config.yaml"
+    data = {
+        "model": "big",
+        "glossary_model": "big",
+        "llama_bin": str(tmp_path / "bin" / "llama-server.exe"),
+        "models": {"big": {"source": "repo/big", "ctx": 4096, "parallel": 3, **profile}},
+    }
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    return str(path)
+
+
+def test_doctor_refuses_a_suggested_profile_without_a_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(system, "read_machine", lambda: make_machine(vram=24.0))
+    config = write_doctor_config(tmp_path, {"vram": 23.1})
+    assert main(["--config", config, "doctor"]) == 1
+    err = capsys.readouterr().err
+    assert "не задан file" in err
+    assert "Всё нужное уже на диске" not in err
+    assert "Качать" not in err, "профиль без file качать нечего — команда была бы ложной"
+
+
+def test_doctor_refuses_a_missing_template(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(system, "read_machine", lambda: make_machine(vram=24.0))
+    gguf = tmp_path / "models" / "big.gguf"
+    gguf.parent.mkdir(parents=True)
+    gguf.write_bytes(b"GGUF" + bytes(2048))
+    config = write_doctor_config(
+        tmp_path, {"file": str(gguf), "template": str(tmp_path / "nope.jinja"), "vram": 23.1}
+    )
+    assert main(["--config", config, "doctor"]) == 1
+    err = capsys.readouterr().err
+    assert "шаблон не найден" in err
+    assert "Всё нужное уже на диске" not in err
 
 
 def test_doctor_names_the_lightest_tier_without_a_gpu(tmp_path, monkeypatch, capsys):
