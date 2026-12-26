@@ -7,7 +7,9 @@
 Один последовательный поток: Hugging Face отдаёт один запрос на полной скорости,
 а `hf download` через Xet-путь на Windows падал до 0.8 МБ/с. Обрыв добирается
 Range-заголовком из файла `.part`, поэтому ночной разрыв соединения не начинает
-закачку 16 ГБ заново.
+закачку 16 ГБ заново. Добор подтверждается версией файла (If-Range/ETag и
+Content-Range), а скачанное — sha256 из ETag: смена файла на сервере при том же
+размере не даёт склеить байты двух версий.
 """
 
 from __future__ import annotations
@@ -172,10 +174,59 @@ def collect(
     return items
 
 
+def _etag_of(headers) -> str | None:
+    """ETag ответа: HF дублирует его в X-ETag на редиректе, CDN — в ETag."""
+    etag = headers.get("ETag") or headers.get("X-ETag")
+    return etag.strip() or None if etag else None
+
+
+def _sha256_etag(etag: str | None) -> str | None:
+    """sha256 из ETag, когда сервер обещает именно его (GGUF на Hugging Face — LFS)."""
+    if not etag:
+        return None
+    value = etag.strip().strip('"')
+    if re.fullmatch(r"[0-9a-f]{64}", value, re.IGNORECASE):
+        return value.lower()
+    return None
+
+
+def _sidecar(part: Path) -> Path:
+    """Файл-пометка рядом с `.part`: с какой версии сервера эти байты."""
+    return Path(str(part) + ".etag")
+
+
+def _discard(part: Path) -> None:
+    part.unlink(missing_ok=True)
+    _sidecar(part).unlink(missing_ok=True)
+
+
+def _head_etag(url: str) -> str | None:
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return _etag_of(response.headers)
+
+
+def _content_range_start(header: str | None) -> int | None:
+    """Первая позиция из «bytes 4096-1048575/1048576»; None, если заголовка нет или он кривой."""
+    if not header:
+        return None
+    match = re.match(r"bytes\s+(\d+)-", header.strip())
+    return int(match.group(1)) if match else None
+
+
 def download(item: WeightItem, *, log_path: Path | None = None, quiet: bool = False) -> Path:
-    """Скачать один файл одним потоком, с добором из `.part` и проверкой размера."""
+    """Скачать один файл одним потоком, с добором из `.part` и проверкой подлинности.
+
+    Добор подтверждается дважды: сервер обязан вернуть 206 с Content-Range ровно
+    от запрошенного смещения и тем же ETag, что был у обрыва (If-Range). Смена
+    версии при том же размере — не молчаливая склейка, а закачка заново. GGUF на
+    Hugging Face отдают в ETag sha256 содержимого, и скачанное сверяется с ним
+    до публикации. Полный неопубликованный `.part` публикуется только после такой
+    сверки, иначе закачка начинается с нуля: дальнего Range сервер отвечает 416.
+    """
     item.artifact.parent.mkdir(parents=True, exist_ok=True)
     part = Path(str(item.artifact) + ".part")
+    etag_file = _sidecar(part)
     try:
         expected = item.size if item.size is not None else _head_size(item.url)
     except urllib.error.HTTPError as exc:
@@ -185,23 +236,53 @@ def download(item: WeightItem, *, log_path: Path | None = None, quiet: bool = Fa
 
     start = part.stat().st_size if part.is_file() else 0
     if start and expected is not None and start > expected:
-        part.unlink()
+        _discard(part)
         start = 0
 
+    if start and expected is not None and start == expected:
+        published = _adopt_complete_part(item, part, expected, log_path, quiet)
+        if published is not None:
+            return published
+        _discard(part)
+        start = 0
+
+    resume = start
+    saved_etag = None
+    if etag_file.is_file():
+        saved_etag = etag_file.read_text(encoding="utf-8").strip() or None
+
     headers = {"User-Agent": USER_AGENT}
-    if start:
-        headers["Range"] = f"bytes={start}-"
+    if resume:
+        headers["Range"] = f"bytes={resume}-"
+        if saved_etag:
+            headers["If-Range"] = saved_etag
     request = urllib.request.Request(item.url, headers=headers)
 
-    written = start
+    written = resume
     started = time.monotonic()
     last_report = started
+    etag = None
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
-            if start and response.status != 206:
-                # Сервер проигнорировал Range: добор начался бы с середины файла.
-                written = 0
-                part.write_bytes(b"")
+            etag = _etag_of(response.headers)
+            if resume and response.status == 206:
+                first = _content_range_start(response.headers.get("Content-Range"))
+                if first != resume or (etag and saved_etag and etag != saved_etag):
+                    # Диапазон или версия не те: добор рассохся бы — начинаем одним куском.
+                    response.close()
+                    _discard(part)
+                    return download(item, log_path=log_path, quiet=quiet)
+                if etag and not saved_etag:
+                    etag_file.write_text(etag, encoding="utf-8")
+            else:
+                if resume:
+                    # If-Range не совпал или сервер проигнорировал Range: тело — полный файл.
+                    written = 0
+                    part.write_bytes(b"")
+                if etag:
+                    # Пометка версии до первого байта на диск: обрыв посреди потока
+                    # оставит part и пометку согласанными.
+                    etag_file.write_text(etag, encoding="utf-8")
             with open(part, "ab") as sink:
                 for block in _iter_blocks(response):
                     sink.write(block)
@@ -211,6 +292,10 @@ def download(item: WeightItem, *, log_path: Path | None = None, quiet: bool = Fa
                         last_report = now
                         _report(item, written, expected, now - started)
     except urllib.error.HTTPError as exc:
+        if exc.code == 416 and start:
+            # Range за концом файла: эту часть не добрать — качаем заново с нуля.
+            _discard(part)
+            return download(item, log_path=log_path, quiet=quiet)
         raise WeightsError(f"{item.label}: сервер отдал HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise WeightsError(f"{item.label}: сеть недоступна — {exc.reason}") from exc
@@ -222,10 +307,53 @@ def download(item: WeightItem, *, log_path: Path | None = None, quiet: bool = Fa
         )
 
     digest = _sha256(part)
+    trusted = _sha256_etag(etag)
+    if trusted and digest != trusted:
+        _discard(part)
+        raise WeightsError(
+            f"{item.label}: sha256 не совпал с обещанным сервером; "
+            f"часть удалена — повторная команда скачает файл заново"
+        )
     os.replace(part, item.artifact)
+    etag_file.unlink(missing_ok=True)
     _log(
         log_path,
         f"{time.strftime('%Y-%m-%d %H:%M:%S')} {item.label} {item.url} {written} Б sha256={digest}",
+    )
+    return item.artifact
+
+
+def _adopt_complete_part(
+    item: WeightItem, part: Path, expected: int, log_path: Path | None, quiet: bool
+) -> Path | None:
+    """Полный неопубликованный `.part`: опубликовать только после проверки подлинности.
+
+    Прошлый прогон дописал все байты и умер до публикации. Верить байтам на диске
+    нельзя (версия при том же размере могла смениться), а дальнего Range сервер
+    отвечает 416: сверяем sha256 с обещанием сервера или начинаем закачку заново.
+    """
+    sidecar = _sidecar(part)
+    saved = None
+    if sidecar.is_file():
+        saved = sidecar.read_text(encoding="utf-8").strip() or None
+    try:
+        remote = _head_etag(item.url)
+    except (urllib.error.HTTPError, urllib.error.URLError):
+        remote = None
+    trusted = _sha256_etag(remote) or _sha256_etag(saved)
+    if trusted is None:
+        if not quiet:
+            print(f"  {item.label}: .part долит, но сверить его нечем — качаю заново", flush=True)
+        return None
+    if _sha256(part) != trusted:
+        if not quiet:
+            print(f"  {item.label}: .part долит, но sha256 не сошёлся — качаю заново", flush=True)
+        return None
+    os.replace(part, item.artifact)
+    sidecar.unlink(missing_ok=True)
+    _log(
+        log_path,
+        f"{time.strftime('%Y-%m-%d %H:%M:%S')} {item.label} {item.url} {expected} Б sha256={trusted}",
     )
     return item.artifact
 

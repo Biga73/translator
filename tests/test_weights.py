@@ -40,12 +40,28 @@ PAYLOAD = bytes(range(256)) * 4096  # ровно 1 МиБ
 class Stub:
     """Локальный HTTP-сервер: отдаёт один файл, умеет Range и может врать о размере."""
 
-    def __init__(self, payload: bytes = PAYLOAD, *, ignore_range=False, declared=None, linked=None):
+    def __init__(
+        self,
+        payload: bytes = PAYLOAD,
+        *,
+        ignore_range=False,
+        declared=None,
+        linked=None,
+        etag=None,
+        if_range=True,
+        range_status=None,
+        lie_range=False,
+    ):
         self.payload = payload
         self.ignore_range = ignore_range
         self.declared = len(payload) if declared is None else declared
         self.linked = linked
+        self.etag = etag
+        self.if_range = if_range  # чтить If-Range: не совпал — отдаём файл целиком
+        self.range_status = range_status  # статус вместо 206 при Range (например 416)
+        self.lie_range = lie_range  # Content-Range с неверным смещением
         self.requests: list[tuple[str, str | None]] = []
+        self.statuses: list[int] = []
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,18 +75,36 @@ class Stub:
                 self._answer()
 
             def _answer(self, head=False):
-                stub.requests.append((self.command, self.headers.get("Range")))
-                start = 0
                 rng = self.headers.get("Range")
+                stub.requests.append((self.command, rng))
+                start = 0
+                partial = False
                 if rng and not stub.ignore_range:
+                    if stub.range_status is not None:
+                        stub.statuses.append(stub.range_status)
+                        self.send_response(stub.range_status)
+                        self.end_headers()
+                        return
                     match = re.match(r"bytes=(\d+)-", rng)
                     start = int(match.group(1)) if match else 0
+                    # Честный If-Range: версия не та — файл целиком, а не хвост.
+                    mismatch = (
+                        stub.if_range and stub.etag is not None
+                        and self.headers.get("If-Range") != stub.etag
+                    )
+                    if mismatch:
+                        start = 0
                 body = stub.payload[start:]
-                partial = bool(start) and not stub.ignore_range
-                self.send_response(206 if partial else 200)
+                partial = bool(start)
+                status = 206 if partial else 200
+                stub.statuses.append(status)
+                self.send_response(status)
                 if partial:
-                    span = f"bytes {start}-{len(stub.payload) - 1}/{len(stub.payload)}"
+                    span_start = 0 if stub.lie_range else start
+                    span = f"bytes {span_start}-{len(stub.payload) - 1}/{len(stub.payload)}"
                     self.send_header("Content-Range", span)
+                if stub.etag:
+                    self.send_header("ETag", stub.etag)
                 if head and stub.linked is not None:
                     self.send_header("X-Linked-Size", str(stub.linked))
                 else:
@@ -253,6 +287,127 @@ def test_download_resumes_from_the_part_file(tmp_path):
         assert item.artifact.read_bytes() == PAYLOAD
         assert ("GET", "bytes=4096-") in stub.requests
         assert not part.exists()
+
+
+def test_download_resume_confirms_the_version_with_if_range(tmp_path):
+    quoted = f'"{hashlib.sha256(PAYLOAD).hexdigest()}"'
+    with Stub(etag=quoted) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        Path(str(part) + ".etag").write_text(quoted, encoding="utf-8")
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        assert ("GET", "bytes=4096-") in stub.requests
+        assert 206 in stub.statuses, "добор продолжен, а не начат заново"
+
+
+def test_download_starts_over_when_the_resume_version_changed(tmp_path):
+    """If-Range не совпал: сервер отдал файл целиком, склейки двух версий нет."""
+    stale = '"' + "a" * 64 + '"'
+    with Stub(etag=f'"{hashlib.sha256(PAYLOAD).hexdigest()}"') as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        Path(str(part) + ".etag").write_text(stale, encoding="utf-8")
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        assert ("GET", "bytes=4096-") in stub.requests
+        assert 200 in stub.statuses and 206 not in stub.statuses
+
+
+def test_download_starts_over_when_the_server_confirms_a_foreign_range(tmp_path):
+    """Сервер игнорирует If-Range, но ETag выдаёт смену версии: 206 не принимается."""
+    stale = '"' + "b" * 64 + '"'
+    with Stub(etag=f'"{hashlib.sha256(PAYLOAD).hexdigest()}"', if_range=False) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        Path(str(part) + ".etag").write_text(stale, encoding="utf-8")
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert gets[0][1] == "bytes=4096-" and gets[1][1] is None
+
+
+def test_download_does_not_trust_a_wrong_content_range(tmp_path):
+    with Stub(lie_range=True) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert gets[0][1] == "bytes=4096-" and gets[1][1] is None
+
+
+def test_download_publishes_a_verified_full_part_without_redownloading(tmp_path):
+    """Долитый .part публикуется по sha256 из ETag — без doomed Range и без 416."""
+    quoted = f'"{hashlib.sha256(PAYLOAD).hexdigest()}"'
+    with Stub(etag=quoted) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD)
+        Path(str(part) + ".etag").write_text(quoted, encoding="utf-8")
+        landed = download(item, quiet=True)
+        assert landed.read_bytes() == PAYLOAD
+        assert [entry for entry in stub.requests if entry[0] == "GET"] == []
+        assert not part.exists()
+
+
+def test_download_starts_over_when_a_full_part_cannot_be_verified(tmp_path):
+    """Полный .part без проверяемого хеша не публикуется вслепую — закачка с нуля."""
+    with Stub() as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD)
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert len(gets) == 1 and gets[0][1] is None
+
+
+def test_download_starts_over_when_a_full_part_has_the_wrong_hash(tmp_path):
+    quoted = f'"{hashlib.sha256(PAYLOAD).hexdigest()}"'
+    with Stub(etag=quoted) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[::-1])  # тот же размер, другие байты
+        Path(str(part) + ".etag").write_text(quoted, encoding="utf-8")
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert len(gets) == 1 and gets[0][1] is None
+
+
+def test_download_rejects_bytes_that_break_the_promised_hash(tmp_path):
+    quoted = f'"{hashlib.sha256(PAYLOAD).hexdigest()}"'
+    with Stub(payload=PAYLOAD[::-1], etag=quoted) as stub:
+        item = stub_item(stub.url, tmp_path)
+        with pytest.raises(WeightsError, match="sha256"):
+            download(item, quiet=True)
+        assert not item.artifact.exists()
+        assert not Path(str(item.artifact) + ".part").exists()
+        assert not Path(str(item.artifact) + ".part.etag").exists()
+
+
+def test_download_recovers_from_416_on_a_valid_range(tmp_path):
+    with Stub(range_status=416) as stub:
+        item = stub_item(stub.url, tmp_path)
+        part = Path(str(item.artifact) + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD[:4096])
+        download(item, quiet=True)
+        assert item.artifact.read_bytes() == PAYLOAD
+        gets = [entry for entry in stub.requests if entry[0] == "GET"]
+        assert gets[0][1] == "bytes=4096-" and gets[1][1] is None
 
 
 def test_download_restarts_when_the_server_ignores_range(tmp_path):
