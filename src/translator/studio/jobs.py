@@ -29,6 +29,7 @@ from ..llm.client import LlamaClient, connect
 from ..llm.server import LlamaError, ServerManager, get_manager
 from ..llm.prompts import ensure_lang
 from ..memory.analyzer import load_book_memory, memory_file
+from ..memory.book import load_memory
 from ..pipeline.runner import translate_chapters
 from ..quality.audit import audit_books
 from ..quality.runlog import (
@@ -606,7 +607,17 @@ def _audit(
         keep = tuple(glossary.keep) if glossary else ()
         terms = glossary.terms if glossary else None
     memory_path = memory_file(entry.path, entry.target_lang)
-    memory = load_book_memory(memory_path, entry.path, progress=job.emit) if memory_path.exists() else None
+    memory = (
+        load_book_memory(
+            memory_path,
+            entry.path,
+            progress=job.emit,
+            source_lang=entry.source_lang,
+            target_lang=entry.target_lang,
+        )
+        if memory_path.exists()
+        else None
+    )
     job.emit("Проверяю блоки, числа и inline-разметку…")
     report = audit_books(
         entry.path,
@@ -787,7 +798,13 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
 
     if memory_path.exists():
         try:
-            memory = load_book_memory(memory_path, entry.path, progress=job.emit)
+            memory = load_book_memory(
+                memory_path,
+                entry.path,
+                progress=job.emit,
+                source_lang=cfg.source_lang,
+                target_lang=cfg.target_lang,
+            )
         except ValueError as exc:
             job.emit(f"Внимание: память книги не прочитана: {exc}")
         if memory:
@@ -795,6 +812,11 @@ def translate(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
                 f"Память книги: персонажей {len(memory.characters)}, "
                 f"терминов {len(memory.terms)}"
             )
+            if memory.sha256 and memory.sha256 != file_sha256(entry.path):
+                job.emit(
+                    "  Внимание: память построена для другой версии файла, "
+                    "проверьте имена и термины"
+                )
 
     try:
         client = start_client(job, cfg, model, think=think)
@@ -1075,19 +1097,30 @@ def fix(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
         job.result = {"audit": None}
 
 
-def _build_book_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> dict | None:
+def _build_book_memory(
+    job: Job,
+    entry: BookEntry,
+    options: dict[str, Any],
+    source_lang: str | None = None,
+    target_lang: str | None = None,
+) -> dict | None:
     """Тот же путь, что и `translator glossary`: кандидаты + батчи классификации."""
     cfg = load_config()
     model = (options.get("model") or cfg.glossary_model or cfg.model).strip()
+    # Память строится под ту пару, под которую пойдёт перевод: языки этапа — один
+    # фактический контекст. Иначе EN→UK из карточки с RU-языками писал RU-файл,
+    # а перевод шёл без памяти.
+    source = str(source_lang or entry.source_lang or cfg.source_lang)
+    target = str(target_lang or entry.target_lang or cfg.target_lang)
     args = [
         "glossary",
         entry.path,
         "--model",
         model,
         "--from",
-        entry.source_lang,
+        source,
         "--to",
-        entry.target_lang,
+        target,
     ]
     if options.get("fresh"):
         args.append("--fresh")
@@ -1098,7 +1131,7 @@ def _build_book_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> d
     _run_cli(job, args)
     if job.cancel.is_set():
         return None
-    summary = library.memory_summary(entry.id)
+    summary = library.memory_summary(entry.id, target_lang=target)
     if summary:
         job.emit(
             f"Память готова: персонажей {summary['characters']}, "
@@ -1115,15 +1148,36 @@ def build_memory(job: Job, entry: BookEntry, options: dict[str, Any]) -> None:
     job.result = {"memory": summary}
 
 
-def memory_reason(entry: BookEntry, *, exists: bool, options: dict[str, Any]) -> str | None:
+def memory_reason(
+    entry: BookEntry,
+    *,
+    exists: bool,
+    options: dict[str, Any],
+    source_changed: bool = False,
+) -> str | None:
     """Зачем строить память книги перед переводом (None — строить не нужно)."""
     if options.get("memory_fresh"):
         return "пересборка по запросу"
     if not exists:
         return "памяти ещё нет"
-    if (entry.memory or {}).get("source_changed"):
+    # SHA сверяется с самой памятью, а не с флагом открытой карточки: заменённый
+    # файл по тому же пути обязан пересобрать память и без UI.
+    if source_changed or (entry.memory or {}).get("source_changed"):
         return "исходник книги изменился"
     return None
+
+
+def _memory_source_changed(memory_path: Path, document_path: str | Path) -> bool:
+    """Память собрана по другой версии книги — видно без открытой карточки."""
+    if not memory_path.exists():
+        return False
+    try:
+        memory = load_memory(memory_path)
+    except (OSError, ValueError):
+        return False
+    if not memory or not memory.sha256:
+        return False
+    return memory.sha256 != file_sha256(document_path)
 
 
 def _memory_stage(
@@ -1135,7 +1189,10 @@ def _memory_stage(
 ) -> bool:
     """Этап памяти внутри перевода. False — задача отменена, перевод не начинается."""
     reason = memory_reason(
-        entry, exists=memory_path.exists(), options=options
+        entry,
+        exists=memory_path.exists(),
+        options=options,
+        source_changed=_memory_source_changed(memory_path, entry.path),
     )
     if not reason:
         job.emit("Память книги уже собрана — этап памяти пропущен")
@@ -1159,6 +1216,8 @@ def _memory_stage(
                     "model": analyst,
                     "fresh": bool(options.get("memory_fresh")),
                 },
+                source_lang=cfg.source_lang,
+                target_lang=cfg.target_lang,
             )
         except Exception as exc:  # noqa: BLE001 - перевод важнее памяти
             problem = str(exc)

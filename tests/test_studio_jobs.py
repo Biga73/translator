@@ -21,15 +21,16 @@ def _no_library_scan(monkeypatch):
 
 
 def _entry(book_id: str, **kwargs) -> BookEntry:
-    return BookEntry(
-        id=book_id,
-        path=f"D:/input/{book_id}.epub",
-        title=book_id.title(),
-        author="",
-        size=1024,
-        target_lang="ru",
-        **kwargs,
-    )
+    values: dict = {
+        "id": book_id,
+        "path": f"D:/input/{book_id}.epub",
+        "title": book_id.title(),
+        "author": "",
+        "size": 1024,
+        "target_lang": "ru",
+    }
+    values.update(kwargs)
+    return BookEntry(**values)
 
 
 def _log(job) -> str:
@@ -338,15 +339,23 @@ class _FakeConfig:
 def test_memory_stage_failure_does_not_stop_the_translate(tmp_path, monkeypatch):
     calls: list[dict] = []
 
-    def build(job, entry, options):
-        calls.append(options)
+    def build(job, entry, options, source_lang=None, target_lang=None):
+        calls.append(
+            {"options": options, "source_lang": source_lang, "target_lang": target_lang}
+        )
         raise RuntimeError("Сервер не отвечает")
 
     monkeypatch.setattr(jobs, "_build_book_memory", build)
     job = jobs.Job(id="j1", kind="translate", book_id="book", book_title="Book")
 
     assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml")
-    assert calls == [{"model": "gemma4-31b", "fresh": False}]
+    assert calls == [
+        {
+            "options": {"model": "gemma4-31b", "fresh": False},
+            "source_lang": "en",
+            "target_lang": "ru",
+        }
+    ], "этап памяти строит под ту пару, под которую пойдёт перевод"
     text = _log(job)
     assert "память не собрана" in text
     assert "Продолжаю перевод без неё" in text
@@ -354,7 +363,9 @@ def test_memory_stage_failure_does_not_stop_the_translate(tmp_path, monkeypatch)
 
 def test_memory_stage_skipped_when_memory_is_fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        jobs, "_build_book_memory", lambda job, entry, options: pytest.fail("строить не нужно")
+        jobs,
+        "_build_book_memory",
+        lambda job, entry, options, **kwargs: pytest.fail("строить не нужно"),
     )
     job = jobs.Job(id="j2", kind="translate", book_id="book", book_title="Book")
     (tmp_path / "memory.yaml").write_text("book: {}\n", encoding="utf-8")
@@ -364,7 +375,7 @@ def test_memory_stage_skipped_when_memory_is_fresh(tmp_path, monkeypatch):
 
 
 def test_memory_stage_honours_stop_before_translate(tmp_path, monkeypatch):
-    def build(job, entry, options):
+    def build(job, entry, options, **kwargs):
         job.cancel.set()
 
     monkeypatch.setattr(jobs, "_build_book_memory", build)
@@ -372,6 +383,52 @@ def test_memory_stage_honours_stop_before_translate(tmp_path, monkeypatch):
 
     assert jobs._memory_stage(job, _entry("book"), _FakeConfig(), {}, tmp_path / "memory.yaml") is False
     assert "перевод не начинался" in _log(job)
+
+
+def test_memory_build_serves_the_same_pair_as_the_translation(monkeypatch):
+    """Память строится под пару перевода, а не под языки карточки.
+
+    EN→UK из карточки, у которой в полях остался RU, иначе писал RU-файл:
+    этап памяти отрабатывал, а перевод шёл без памяти.
+    """
+    commands: list[list[str]] = []
+    summaries: list[str | None] = []
+    monkeypatch.setattr(jobs, "_run_cli", lambda job, args: commands.append(args))
+    monkeypatch.setattr(
+        jobs.library,
+        "memory_summary",
+        lambda book_id, target_lang=None: summaries.append(target_lang) or None,
+    )
+    job = jobs.Job(id="j-memory", kind="memory", book_id="book", book_title="Book")
+
+    jobs._build_book_memory(job, _entry("book"), {}, source_lang="en", target_lang="uk")
+
+    args = commands[0]
+    assert args[0] == "glossary"
+    assert args[args.index("--from") + 1] == "en"
+    assert args[args.index("--to") + 1] == "uk", "память строится под пару перевода"
+    assert summaries == ["uk"], "итог сборки читается из файла той же пары"
+
+
+def test_memory_stage_rebuilds_when_the_source_changed_without_the_card(tmp_path, monkeypatch):
+    """Замена файла по тому же пути — повод пересобрать память даже без открытой
+    карточки: SHA сверяется с самой памятью, а не с флагом интерфейса.
+    """
+    book = tmp_path / "book.epub"
+    book.write_bytes(b"new version")
+    memory_path = tmp_path / "memory.yaml"
+    memory_path.write_text(
+        "sha256: stale\ncharacters:\n  - name: John\n    translation: Джон\n",
+        encoding="utf-8",
+    )
+    calls: list[dict] = []
+    monkeypatch.setattr(jobs, "_build_book_memory", lambda job, entry, options, **kw: calls.append(kw))
+    job = jobs.Job(id="j-sha", kind="translate", book_id="book", book_title="Book")
+    entry = _entry("book", path=str(book))
+
+    assert jobs._memory_stage(job, entry, _FakeConfig(), {}, memory_path)
+    assert "исходник книги изменился" in _log(job)
+    assert calls, "изменившийся исходник обязан пересобрать память"
 
 
 def test_start_client_records_the_serving_mode_it_launched(tmp_path, monkeypatch):

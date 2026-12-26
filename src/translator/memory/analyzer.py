@@ -109,9 +109,18 @@ def memory_belongs_to(memory: BookMemory | None, document_path: str | Path) -> b
 
 
 def load_book_memory(
-    path: str | Path, document_path: str | Path, progress=None
+    path: str | Path,
+    document_path: str | Path,
+    progress=None,
+    *,
+    source_lang: str = "",
+    target_lang: str = "",
 ) -> BookMemory | None:
-    """Память книги: чужую (собранный по одноимённому файлу) не подмешиваем."""
+    """Память книги: чужую (по файлу или языковой паре) не подмешиваем.
+
+    Пара проверяется, только если она записана в файле: память прежних версий
+    без полей source_lang/target_lang остаётся годной.
+    """
     memory = load_memory(path)
     if memory is not None and not memory_belongs_to(memory, document_path):
         if progress:
@@ -120,6 +129,20 @@ def load_book_memory(
                 f"{Path(memory.source).name} — не подмешиваю"
             )
         return None
+    if memory is not None and source_lang and memory.source_lang:
+        mismatch = memory.source_lang.casefold() != source_lang.casefold() or (
+            bool(target_lang)
+            and bool(memory.target_lang)
+            and memory.target_lang.casefold() != target_lang.casefold()
+        )
+        if mismatch:
+            if progress:
+                progress(
+                    f"  Внимание: память {Path(path).name} собрана для пары "
+                    f"{memory.source_lang}→{memory.target_lang} — запрошена "
+                    f"{source_lang}→{target_lang}, не подмешиваю"
+                )
+            return None
     return memory
 
 

@@ -858,8 +858,8 @@ def issues_file(identifier: str) -> str | None:
     return str(path) if path else None
 
 
-def memory_summary(identifier: str) -> dict[str, Any] | None:
+def memory_summary(identifier: str, target_lang: str | None = None) -> dict[str, Any] | None:
     entry = resolve(identifier)
     if entry is None:
         return None
-    return _memory_summary(Path(entry.path), entry.target_lang)
+    return _memory_summary(Path(entry.path), target_lang or entry.target_lang)

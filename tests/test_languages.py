@@ -85,6 +85,42 @@ def test_memory_ownership_follows_the_recorded_source(tmp_path):
     assert memory_belongs_to(BookMemory(), mine) is True
 
 
+def test_memory_of_another_pair_is_not_used(tmp_path):
+    """Ручная память другой пары не подмешивается: RU-имена в UK-переводе — брак.
+
+    Явно переданный файл памяти другого языка не отвергался: термины с русскими
+    переводами попадали в промпт украинского прогона. Память без записанной пары
+    (прежние версии) остаётся годной.
+    """
+    memory_file = tmp_path / "book.epub.uk.yaml"
+    memory_file.write_text(
+        "source: dune.epub\n"
+        "source_lang: en\n"
+        "target_lang: ru\n"
+        "terms:\n  - original: sandworm\n    translation: песчаный червь\n",
+        encoding="utf-8",
+    )
+    source = tmp_path / "dune.epub"
+    source.write_bytes(b"x")
+
+    messages: list[str] = []
+    assert (
+        load_book_memory(
+            memory_file, source, progress=messages.append, source_lang="en", target_lang="uk"
+        )
+        is None
+    ), "память RU-пары не подмешивается в UK-перевод"
+    assert messages and "en→ru" in messages[0], "причина отказа обязана называть обе пары"
+
+    # память прежних версий без полей пары — годна
+    legacy = tmp_path / "legacy.yaml"
+    legacy.write_text("source: dune.epub\nstyle: [Реплики через тире]\n", encoding="utf-8")
+    assert load_book_memory(legacy, source, source_lang="en", target_lang="uk") is not None
+
+    # та же пара — годна
+    assert load_book_memory(memory_file, source, source_lang="en", target_lang="ru") is not None
+
+
 
 
 def test_glossary_path_is_per_language_pair(tmp_path, monkeypatch):

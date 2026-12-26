@@ -574,7 +574,13 @@ def _cmd_translate(args: argparse.Namespace) -> int:
             else memory_file(document.path, cfg.target_lang)
         )
         if memory_path.exists():
-            memory = load_book_memory(memory_path, document.path, progress=print)
+            memory = load_book_memory(
+                memory_path,
+                document.path,
+                progress=print,
+                source_lang=cfg.source_lang,
+                target_lang=cfg.target_lang,
+            )
             if memory:
                 print(
                     f"Память книги: {memory_path} "
@@ -767,7 +773,17 @@ def _cmd_memory(args: argparse.Namespace) -> int:
     # старым именем без формата), а пишем под новый ключ: память одноимённой книги
     # из другой папки от этого не меняется.
     origin = Path(args.out) if args.out else memory_file(document.path, cfg.target_lang)
-    previous = load_book_memory(origin, document.path) if origin.exists() else None
+    previous = (
+        load_book_memory(
+            origin,
+            document.path,
+            progress=print,
+            source_lang=cfg.source_lang,
+            target_lang=cfg.target_lang,
+        )
+        if origin.exists()
+        else None
+    )
     if previous is not None and previous.sha256 and previous.sha256 != memory.sha256:
         print(
             f"Внимание: {origin.name} собран для другого файла — правки не переношу.",
@@ -917,7 +933,17 @@ def _cmd_glossary(args: argparse.Namespace) -> int:
         / f"{artifact_key(document.path, cfg.target_lang)}.glossary.partial.json"
     )
     origin = Path(args.out) if args.out else memory_file(document.path, cfg.target_lang)
-    existing = load_book_memory(origin, document.path) if origin.exists() else None
+    existing = (
+        load_book_memory(
+            origin,
+            document.path,
+            progress=print,
+            source_lang=cfg.source_lang,
+            target_lang=cfg.target_lang,
+        )
+        if origin.exists()
+        else None
+    )
     if existing is not None and existing.sha256 and existing.sha256 != sha:
         print(
             f"Внимание: {origin.name} собран для другого файла — правки не переношу.",
@@ -988,7 +1014,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             else memory_file(args.source, target_lang)
         )
         if memory_path.exists():
-            memory = load_book_memory(memory_path, args.source, progress=print)
+            memory = load_book_memory(
+                memory_path,
+                args.source,
+                progress=print,
+                source_lang=cfg.source_lang,
+                target_lang=target_lang,
+            )
             if memory:
                 print(
                     f"Память книги: {memory_path} "
@@ -1122,7 +1154,13 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     )
     memory = None
     if memory_path.exists():
-        memory = load_book_memory(memory_path, document.path, progress=print)
+        memory = load_book_memory(
+            memory_path,
+            document.path,
+            progress=print,
+            source_lang=cfg.source_lang,
+            target_lang=cfg.target_lang,
+        )
         if memory:
             print(
                 f"Память книги: {memory_path} "
