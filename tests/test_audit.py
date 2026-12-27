@@ -706,6 +706,107 @@ def test_every_miss_is_reported(tmp_path):
     assert {finding.block for finding in misses} == {0, 1, 2}
 
 
+def test_inflected_name_is_not_a_miss(tmp_path):
+    # Русская флексия — та же форма имени: «мама» стоит в тексте и как «маме»,
+    # «Илай» — как «Илая», «Таша» — как «Таши». Прежнее правило (совпадение по
+    # четырём буквам = целое слово) писало пропуск в каждом косвенном падеже.
+    memory = BookMemory(characters=[
+        Character(name="Mom", translation="Мама"),
+        Character(name="Eli", translation="Илай"),
+        Character(name="Tasha", translation="Таша"),
+    ])
+    report = audit(
+        tmp_path,
+        ["Mom waited.", "Eli left.", "Tasha saw it."],
+        ["У мамы болели руки.", "Илая нигде не было.", "Про Ташу никто не спросил."],
+        memory=memory,
+    )
+    assert "глоссарий" not in kinds(report)
+    assert [stat.missed for stat in report.glossary] == [0, 0, 0]
+
+
+def test_plural_and_fleeting_e_are_not_misses(tmp_path):
+    # «Бермуды» живут во «на Бермудах», «неандерталец» — в «неандертальцев»,
+    # «отец» — в «у отца»: у слова на -ец беглая «е» выпадает или становится
+    # «ь», и оба стебля перебираются.
+    memory = BookMemory(terms=[
+        Term(original="Bermuda", translation="Бермуды"),
+        Term(original="Neander", translation="неандерталец"),
+        Term(original="Dad", translation="Отец"),
+    ])
+    report = audit(
+        tmp_path,
+        ["They reached Bermuda.", "A Neander watched.", "Dad left."],
+        ["Мы добирались на Бермудах неделю.", "Среди неандертальцев был один старый.",
+         "У отца не было времени."],
+        memory=memory,
+    )
+    assert "глоссарий" not in kinds(report)
+
+
+def test_adjective_and_compound_forms_are_not_misses(tmp_path):
+    # Окончание прилагательного меняется в косвенных падежах («латексные
+    # перчатки» → «латексных перчаток»), греческое имя на -ос теряет стебель
+    # («Христос» → «Христа»), а дефисное название склоняется по половинкам
+    # («Звезда-Цель» → «звезды-цели»).
+    memory = BookMemory(terms=[
+        Term(original="latex gloves", translation="латексные перчатки"),
+        Term(original="Christ", translation="Христос"),
+        Term(original="Destination Star", translation="Звезда-Цель"),
+    ])
+    report = audit(
+        tmp_path,
+        ["He put on latex gloves.", "Christ was everywhere.", "The Destination Star waited."],
+        ["Он натянул пару латексных перчаток.", "Про Христа говорили вполголоса.",
+         "Звезды-цели стояли на карте."],
+        memory=memory,
+    )
+    assert "глоссарий" not in kinds(report)
+
+
+def test_half_a_compound_term_is_still_a_miss(tmp_path):
+    # Расщепление по дефису не отменяет требование: найдена только «звезда» —
+    # термина в тексте нет.
+    memory = BookMemory(terms=[Term(original="Destination Star", translation="Звезда-Цель")])
+    report = audit(
+        tmp_path,
+        ["The Destination Star waited."],
+        ["Звезды на карте стояли чужие."],
+        memory=memory,
+    )
+    assert "глоссарий" in kinds(report)
+
+
+def test_similar_word_is_not_an_inflection(tmp_path):
+    # Стебель не укорачивается: «негр» — не «него», «мать» — не «материал»,
+    # иначе настоящий пропуск прятался бы под похожее слово.
+    memory = BookMemory(terms=[
+        Term(original="Negro", translation="негр"),
+        Term(original="Mother", translation="мать"),
+    ])
+    report = audit(
+        tmp_path,
+        ["The Negro came late.", "Mother slept."],
+        ["Рядом с ним не было никого при него.", "У материала не было названия."],
+        memory=memory,
+    )
+    misses = [finding for finding in report.findings if finding.kind == "глоссарий"]
+    assert len(misses) == 2
+
+
+def test_other_spelling_is_a_miss(tmp_path):
+    # Правило строже прежнего префикса там, где варианты пишутся по-разному:
+    # «Абелл» не находится в «абелль» — и это ровно то, ради чего сверка есть.
+    memory = BookMemory(characters=[Character(name="Abell", translation="Абелл")])
+    report = audit(
+        tmp_path,
+        ["Abell waited outside."],
+        ["Абелль ждала снаружи."],
+        memory=memory,
+    )
+    assert "глоссарий" in kinds(report)
+
+
 def test_duplicate_copies_all_reported(tmp_path):
     targets = [
         "Очень длинный перевод, который почему-то оказался одинаковым для "
