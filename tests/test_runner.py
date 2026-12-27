@@ -503,6 +503,25 @@ def test_model_failure_keeps_the_cached_translation(tmp_path):
     tm.close()
 
 
+def test_prompts_forbid_restating_the_reference_block():
+    """Память книги подаётся до текста, и модель отвечала её копией: преамбула
+    длиннее MAX_LEAD_CHARS не разбирается, и чанк уходил на добивку по блоку."""
+    notes = "BOOK MEMORY (must be followed exactly):\n- Mazelle → Мазель"
+    chunk = prompts.chunk_user_prompt("[[1]] One.", "ru", notes)
+    single = prompts.single_user_prompt("One.", "ru", notes)
+
+    assert "do not restate" in chunk.lower()
+    assert "do not restate" in single.lower()
+    assert "do not restate" not in prompts.chunk_user_prompt("[[1]] One.", "ru").lower()
+    assert "do not restate" not in prompts.single_user_prompt("One.", "ru").lower()
+    # Запрет стоит между подсказкой и нумерованным текстом: до подсказки модель
+    # ещё не видела того, что ей запрещено пересказывать.
+    assert chunk.index("do not restate") < chunk.index("[[1]] One.")
+    assert chunk.index("do not restate") > chunk.index("BOOK MEMORY")
+    assert single.index("do not restate") > single.index("BOOK MEMORY")
+    assert single.index("do not restate") < single.index("\n\nOne.")
+
+
 def test_single_prompt_reminds_about_markers_only_when_present():
     with_markers = prompts.single_user_prompt("He could ⟦1⟧not⟦/1⟧ go.", "ru")
     plain = prompts.single_user_prompt("He could not go.", "ru")

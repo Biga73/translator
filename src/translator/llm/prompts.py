@@ -54,6 +54,17 @@ def system_prompt(source_lang: str, target_lang: str) -> str:
     )
 
 
+# Память книги и глоссарий подставляются до нумерованного текста, и TranslateGemma
+# отвечал на такой запрос копией самой подсказки («ПАМЯТЬ КНИГИ … - Mazelle →
+# Мазель») раньше первого маркера. Преамбула длиннее MAX_LEAD_CHARS, чанк не
+# разбирался и уходил на добивку по одному блоку: на книге с собранной памятью
+# 34 чанка из 42 и ~6 запросов вместо одного. Эта строка убирает копирование
+# (проверка на живой модели: 6 чанков из 6 начинаются с [[1]]), поэтому
+# парсер остаётся строгим и сдвинутую нумерацию по-прежнему ловит отказ.
+NO_ECHO = "Start your reply with [[1]]: do not restate the reference block above."
+NO_ECHO_SINGLE = "Output only the translation: do not restate the reference block above."
+
+
 def chunk_user_prompt(marked_text: str, target_lang: str, context: str = "") -> str:
     parts = [
         f"Translate the numbered blocks below into {lang_name(target_lang)}.",
@@ -61,6 +72,7 @@ def chunk_user_prompt(marked_text: str, target_lang: str, context: str = "") -> 
     ]
     if context:
         parts.append(context)
+        parts.append(NO_ECHO)
     parts.append("")
     parts.append(marked_text)
     return "\n".join(parts)
@@ -76,7 +88,7 @@ def single_user_prompt(text: str, target_lang: str, context: str = "") -> str:
         parts.append(
             "Keep every inline marker such as ⟦1⟧ and ⟦/1⟧ exactly as written, in order."
         )
-    parts.append("Output only the translation.")
+    parts.append(NO_ECHO_SINGLE if context else "Output only the translation.")
     parts.append("")
     parts.append(text)
     return "\n".join(parts)
