@@ -141,10 +141,12 @@ export default function ModelsPage({
         )}
         {llama.running && !llama.owned && (
           <div className="mt-3">
-            <Banner kind={llama.adoptable ? 'info' : 'warn'}>
+            <Banner kind={llama.adoptable || llama.loading ? 'info' : 'warn'}>
               {llama.adoptable
                 ? t('foreignAdoptable', { port: llama.llama_port, alias: llama.alias ?? '' })
-                : t('foreignServer', { port: llama.llama_port })}
+                : llama.loading
+                  ? t('foreignLoading', { port: llama.llama_port })
+                  : t('foreignServer', { port: llama.llama_port })}
             </Banner>
           </div>
         )}

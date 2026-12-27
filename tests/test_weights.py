@@ -984,6 +984,41 @@ def test_check_flags_a_matching_model_too_small_for_the_profile(tmp_path, monkey
     assert "llama_port —" in err and "llama-stop.cmd" in err
 
 
+def test_check_waits_out_a_server_that_is_still_loading(tmp_path, monkeypatch, capsys):
+    """Пока GGUF грузится, `/props` отвечает ошибкой — модель не опознана.
+
+    Совет «остановите его» на собственном же догружающемся сервере и есть та
+    вчерашняя блокировка: человек снимает тёплую модель, а следующая загрузка
+    снова застанет порт в этом состоянии.
+    """
+    config = _healthy_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "_live_server",
+        lambda cfg: {"state": "loading", "alias": "", "file": "", "server": None},
+    )
+
+    assert main(["--config", config, "check"]) == 0
+
+    out = capsys.readouterr().out
+    assert "грузит модель" in out and "под тот же заработает на нём" in out
+
+
+def test_check_still_problems_a_ready_server_it_cannot_identify(tmp_path, monkeypatch, capsys):
+    """/health говорит «готов», /props — нет: это не загрузка, а неопознанный порт."""
+    config = _healthy_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "_live_server",
+        lambda cfg: {"state": "ok", "alias": "", "file": "", "server": None},
+    )
+
+    assert main(["--config", config, "check"]) == 1
+
+    err = capsys.readouterr().err
+    assert "модель не опознана" in err and "llama_port" in err
+
+
 def test_live_server_maps_the_props_of_a_running_process(tmp_path, monkeypatch):
     props = {
         "model_alias": "big",

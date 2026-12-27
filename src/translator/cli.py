@@ -1744,6 +1744,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
                         f"llama_port — {problem}: остановите сервер "
                         f"(scripts\\llama-stop.cmd) или закройте студию"
                     )
+        elif live.get("server") is None and live["state"] == "loading":
+            # GGUF грузится: `/props` отвечает ошибкой, и опознавать модель рано.
+            # Это не блокировка — `ensure` ждёт окончания загрузки и решает по факту.
+            print(
+                "Порт занят llama-server, который грузит модель: после загрузки "
+                "перевод сверит профиль — под тот же заработает на нём, под другой "
+                "попросит освободить порт"
+            )
         else:
             who = live["alias"] or (Path(live["file"]).name if live["file"] else "модель не опознана")
             print(

@@ -479,8 +479,17 @@ def _wait_port_down(url: str) -> None:
 
 
 def _run_quiet(command: list[str]) -> str:
+    """Вывод консольной утилиты текстовым куском.
+
+    `errors="replace"` обязателен: netstat и tasklist печатают локализованные
+    заголовки в кодовой странице консоли, а интерпретатор в UTF-8 режиме
+    (`studio.cmd`, `-X utf8`) на них падает внутри reader-потока — stdout становится
+    None, порт кажется свободным, и снятие порта молча не происходит.
+    """
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
+        result = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=10, check=False
+        )
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout or ""

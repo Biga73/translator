@@ -22,6 +22,8 @@ export const models = makePack(
       `На порту ${p.port} отвечает процесс, запущенный не студией, и под профиль перевода он не годится: задача не поднимет свой сервер, пока тот жив. Остановите его — scripts\\llama-stop.cmd — или поменяйте llama_port.`,
     foreignAdoptable: (p: Params) =>
       `На порту ${p.port} стоит сервер «${p.alias}», поднятый не студией: задача подхватит его и не будет перечитывать GGUF.`,
+    foreignLoading: (p: Params) =>
+      `На порту ${p.port} llama-server ещё грузит модель: под какой она профиль, видно не раньше, чем GGUF дойдёт до VRAM. Задача дождётся загрузки — либо подхватит сервер, либо попросит освободить порт.`,
     localModels: 'Профили из конфига',
     registryHint: 'configs/default.yaml · models',
     noProfiles:
@@ -87,6 +89,8 @@ export const models = makePack(
       `Port ${p.port} is answered by a process the studio did not start, and it does not fit the translation profile: a job cannot bring up its own server while it lives. Stop it with scripts\\llama-stop.cmd or change llama_port.`,
     foreignAdoptable: (p: Params) =>
       `Port ${p.port} already holds the server “${p.alias}” started outside the studio: the job reuses it instead of reloading the GGUF.`,
+    foreignLoading: (p: Params) =>
+      `A llama-server on port ${p.port} is still loading its model, so neither profile can be checked yet. The job waits for the load, then reuses the server or asks to free the port.`,
     localModels: 'Config profiles',
     registryHint: 'configs/default.yaml · models',
     noProfiles: 'The models registry is empty: add a profile with a GGUF path to configs/default.yaml.',

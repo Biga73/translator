@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -1121,6 +1122,24 @@ def install_shell(
 def test_port_owner_lookup_reads_the_listening_pid(monkeypatch):
     install_shell(monkeypatch, netstat=NETSTAT)
     assert srv._port_listeners(8081) == [9996], "только LISTENING и только запрошенный порт"
+
+
+def test_quiet_run_survives_a_console_of_another_codepage():
+    """Заголовок netstat — в кодовой странице консоли, а не в UTF-8.
+
+    В UTF-8 режиме интерпретатора (`studio.cmd`, `-X utf8`) декодирование падает
+    внутри reader-потока, `stdout` становится `None` и порт выглядит свободным:
+    снятие порта молча не происходит, а это ровно та причина вчерашней блокировки.
+    """
+    script = (
+        "import sys\n"
+        "sys.stdout.buffer.write(b'\\x80\\x8f\\x9f\\r\\n'\n"
+        "                        + b'  TCP   127.0.0.1:8081   0.0.0.0:0   LISTENING   9996\\r\\n')\n"
+    )
+
+    out = srv._run_quiet([sys.executable, "-X", "utf8", "-c", script])
+
+    assert "LISTENING" in out and "9996" in out, "без замены байт вывод теряется целиком"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="netstat и tasklist — инструменты Windows")
