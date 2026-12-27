@@ -68,12 +68,30 @@ NUMBER_RE = re.compile(
 # Время: «5:39 P.M.» и «17:39» — один момент, а не числа 5 и 39. Точка вместо
 # двоеточия («9.30 p.m.») допускается только с признаками времени, иначе под
 # правило попала бы любая десятичная дробь.
+_MERIDIEM = r"[ap]\.?\s*m\.?"
+_DAYPART = r"вечера|вечора|дня|утра|ранку|ночи|ночі"
+# «Часы» обязаны быть часами: «44:59» — минуты и секунды таймера, а не время
+# суток, и засчитывать их отметкой значило бы прятать пропавшие числа.
+_HOURS = r"(?:[01]?\d|2[0-3])"
+_HOURS12 = r"(?:1[0-2]|[1-9])"
+_SPACES = r"[ \u00a0\u202f]*"
 TIME_RE = re.compile(
-    r"(?<!\d)(?P<hour>\d{1,2})"
-    r"(?::(?P<minute>\d{2})"
-    r"|\.(?P<dot_minute>\d{2})(?=\s*(?:[ap]\.?\s*m\.?|вечера|вечора|дня|утра|ранку|ночи|ночі)))"
-    r"(?:\s*(?P<meridiem>[ap]\.?\s*m\.?|вечера|вечора|дня|утра|ранку|ночи|ночі))?"
-    r"(?!\d)",
+    r"(?<!\d)(?P<hour>" + _HOURS + r")"
+    # Пробел после двоеточия — опечатка вёрстки («21: 44:59»), а не граница
+    # времени: без него стенограмма не сходилась сама с собой в переводе.
+    # Секунды в отметку не входят — они и так остаются числом с обеих сторон.
+    r"(?::" + _SPACES + r"(?P<minute>\d{2})"
+    r"|\.(?P<dot_minute>\d{2})(?=\s*(?:" + _MERIDIEM + r"|" + _DAYPART + r")))"
+    r"(?:\s*(?P<meridiem>" + _MERIDIEM + r"|" + _DAYPART + r"))?"
+    r"(?!\d)"
+    # Час без минут («2 P.M.») — тот же момент, что «14:00»: без этой ветки
+    # проверка чисел сравнивала бы 2 с 14, а правило «не осталось букв» —
+    # видело бы потерянный текст там, где значок времени перешёл в 24-часовой
+    # формат. Голый час берётся только с латинским meridiem: русское «4 дня»
+    # чаще срок, а не час, и превращать его в отметку времени нельзя.
+    r"|(?<!\d)(?P<bare_hour>" + _HOURS12 + r")" + _SPACES + r"(?P<bare_meridiem>"
+    + _MERIDIEM
+    + r")(?![\w\d])",
     re.IGNORECASE,
 )
 
@@ -447,6 +465,7 @@ def _check_block(
         not WORD_RE.search(target)
         and WORD_RE.search(source)
         and not is_verbatim(source, keep)
+        and not _clock_time_only(source)
     ):
         # Из блока пропали все буквы: «“ YOUUUU BIIIIITCH !”» → ««»». Как строка он
         # непустой, точки не считаются текстом, и без этого замечания перевод
@@ -606,6 +625,19 @@ def _number_tokens(text: str) -> list[str]:
     return [token for token, _ in _number_entries(text)]
 
 
+def _clock_time_only(text: str) -> bool:
+    """Блок — одна часовая метка: «2 P.M.», «9.30 p.m.», «14:45».
+
+    Такой блок переводится в 24-часовую запись, и букв в переводе не остаётся:
+    «2 P.M.» → «14:00». Правило «не осталось букв» иначе ловило бы законный
+    перевод как потерянный текст.
+    """
+    tokens = _number_tokens(text)
+    return bool(tokens) and all(token.startswith("@") for token in tokens) and not WORD_RE.search(
+        TIME_RE.sub("", text)
+    )
+
+
 def _canonical_number(raw: str) -> str:
     text = re.sub(r"\s+", "", raw)
     if "," in text:
@@ -623,9 +655,13 @@ def _canonical_number(raw: str) -> str:
 
 
 def _time_token(match: re.Match) -> str:
-    hour = int(match.group("hour"))
-    minute = int(match.group("minute") or match.group("dot_minute"))
-    meridiem = re.sub(r"[^a-zа-я]", "", (match.group("meridiem") or "").casefold())
+    hour = int(match.group("hour") or match.group("bare_hour"))
+    minute = int(match.group("minute") or match.group("dot_minute") or "0")
+    meridiem = re.sub(
+        r"[^a-zа-я]",
+        "",
+        (match.group("meridiem") or match.group("bare_meridiem") or "").casefold(),
+    )
     if meridiem.startswith("p") or meridiem in {"вечера", "вечора", "дня"}:
         if hour < 12:
             hour += 12

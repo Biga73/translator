@@ -343,6 +343,55 @@ def test_dot_time_with_meridiem_is_compared_as_a_clock(tmp_path):
     assert "числа" not in kinds(report)
 
 
+def test_hour_without_minutes_is_compared_as_a_clock(tmp_path):
+    # «4 P.M.» без минут — отметка времени: иначе перевод в 24-часовой формат
+    # давал бы и «пропали числа: 4», и «лишние числа: 16» в одном блоке.
+    report = audit(
+        tmp_path,
+        ["The meeting is at 4 P.M.", "Doors close at 11pm."],
+        ["Встреча в 16:00.", "Двери закрываются в 23:00."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_time_header_without_letters_is_not_an_empty_translation(tmp_path):
+    # Заголовок сцены: буквы значка времени уходят намеренно, текст не потерян.
+    report = audit(tmp_path, ["2 P.M.", "2:45 P.M."], ["14:00.", "14:45."])
+    details = [f.detail for f in report.findings]
+    assert "в блоке не осталось букв" not in details
+    assert "числа" not in kinds(report)
+
+
+def test_empty_block_with_a_prose_source_is_still_reported(tmp_path):
+    # Обходка часовой не снимает замечание с блока, где букв больше, чем в времени:
+    # «Wait there!» → ««»» теряет реплику целиком.
+    report = audit(tmp_path, ["Wait there! 2 P.M."], ["«» 14:00."])
+    assert "в блоке не осталось букв" in [f.detail for f in report.findings]
+
+
+def test_wrong_clock_conversion_is_still_a_number_miss(tmp_path):
+    report = audit(tmp_path, ["The meeting is at 4 P.M."], ["Встреча в 09:00."])
+    assert "числа" in kinds(report)
+
+
+def test_timestamp_with_a_spaced_colon_is_the_same_clock(tmp_path):
+    # «21: 44:59» в исходнике и «21:44:59» в переводе — одна отметка: пробел после
+    # двоеточия остался от вёрстки стенограммы, и без него время не сходилось.
+    report = audit(
+        tmp_path,
+        ["Recording from October 8, 21: 44:59."],
+        ["Запись от 8 октября, 21:44:59."],
+    )
+    assert "числа" not in kinds(report)
+
+
+def test_minutes_and_seconds_are_not_a_clock_time(tmp_path):
+    # «44:59» — таймер, а не час: вне диапазона часов цифра остаётся числом,
+    # иначе пропавший таймер уходил бы молча под видом времени суток.
+    report = audit(tmp_path, ["The timer read 44:59."], ["Таймер."])
+    assert "пропали числа: 44, 59" in [f.detail for f in report.findings]
+
+
 def test_hour_compound_written_as_one_word_is_not_a_lost_number(tmp_path):
     report = audit(
         tmp_path,
