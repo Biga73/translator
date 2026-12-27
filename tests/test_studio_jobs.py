@@ -630,6 +630,12 @@ def test_auto_fix_reuses_the_warm_client_instead_of_a_child(tmp_path, monkeypatc
 
     def fake_run_fix(source, output, report, cfg, **kwargs):
         captured.update(kwargs, source=source, output=output, report=report)
+        # Пустая строка — часть контракта `print`: и `_report`, и `run_fix` печатают
+        # разделитель вызовом без аргументов. Заглушка обязана это воспроизводить,
+        # иначе подмена `progress=job.emit` проверяется только на непустых строках.
+        kwargs["progress"]()
+        kwargs["progress"]("  правка блока 0:1")
+        kwargs["error"]("предупреждение правки")
         return 0
 
     monkeypatch.setattr(jobs, "run_fix", fake_run_fix)
@@ -665,6 +671,9 @@ def test_auto_fix_reuses_the_warm_client_instead_of_a_child(tmp_path, monkeypatc
     assert captured["severity"] == "error"
     assert captured["should_stop"] == job.cancel.is_set, "мягкая остановка доезжает до правки"
     assert fix is not None
+    journal = [line["t"] for line in job.lines]
+    assert not any("автоисправление не выполнено" in line for line in journal), journal
+    assert "  правка блока 0:1" in journal and "предупреждение правки" in journal
 
 
 class _FakeStdout:

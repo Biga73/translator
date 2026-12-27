@@ -94,7 +94,10 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def emit(self, text: str) -> None:
+    def emit(self, text: str = "") -> None:
+        # `emit` подставляют вместо `print` в `progress`/`error`, а пайплайн печатает
+        # пустую строку вызовом без аргументов: на этом автоправка студии спотыкалась
+        # о TypeError и молча возвращала «не выполнено».
         text = str(text).rstrip()
         if not text:
             return
