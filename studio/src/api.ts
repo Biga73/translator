@@ -86,13 +86,15 @@ export type Finding = {
 }
 
 // Поля совпадают с `asdict(GlossaryStat)`: `missed` в пайплайне — свойство, а не
-// поле dataclass'а, поэтому в JSON его нет и число выводится из двух счётчиков.
+// поле dataclass'а, поэтому в JSON его нет и число выводится из счётчиков.
+// `renamed` отсутствует в отчётах прежних версий — на нём нельзя считать без `?? 0`.
 export type GlossaryStat = {
   original: string
   translation: string
   kind: string
   mentioned: number
   matched: number
+  renamed?: number
 }
 
 export type AuditReport = {

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..documents.epub import Chapter
 from ..documents.loader import element_text
-from .audit import normalized_text
+from .audit import VARIANT_KIND, normalized_text
 
 STRUCTURE_KINDS = {"структура"}
 SKIP_NO_SNIPPET = "в замечании нет фрагмента исходника"
@@ -79,6 +79,10 @@ def select_findings(
             continue
         kind = str(finding.get("kind") or "")
         if kind in STRUCTURE_KINDS:
+            continue
+        # «Названо иначе» — не дефект блока: память даёт личности два написания,
+        # и повторный вопрос модели вернёт то же самое, добавив прогону времени.
+        if kind == VARIANT_KIND:
             continue
         if allowed_kinds and kind not in allowed_kinds:
             continue

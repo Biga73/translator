@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..documents.inline import leftover_markers, literal_markers, visible
 from ..documents.loader import element_name, element_text, inline_signature, load_document
-from ..memory.book import BookMemory
+from ..memory.book import BookMemory, Character
 from ..verbatim import (
     REASON_ABBREVIATION,
     is_ambiguous_word,
@@ -141,6 +141,12 @@ NUMBER_WORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Отдельный тип замечания, а не «глоссарий»: блок переведён, там стоит другое
+# написание той же личности. Правка за таким блоком спросит модель заново и
+# получит тот же вариант — шум вместо работы.
+VARIANT_KIND = "названо иначе"
+
+
 @dataclass
 class Finding:
     """Замечание аудита. `source` — фрагмент исходника блока: по нему правка
@@ -170,10 +176,13 @@ class GlossaryStat:
     kind: str
     mentioned: int = 0
     matched: int = 0
+    # Тот же человек назван другим вариантом памяти: замечание остаётся, но это
+    # не пропуск — переписывание блока его не чинит, чинить надо память.
+    renamed: int = 0
 
     @property
     def missed(self) -> int:
-        return max(self.mentioned - self.matched, 0)
+        return max(self.mentioned - self.matched - self.renamed, 0)
 
 
 @dataclass
@@ -208,6 +217,10 @@ class AuditReport:
     @property
     def glossary_matched(self) -> int:
         return sum(stat.matched for stat in self.glossary)
+
+    @property
+    def glossary_renamed(self) -> int:
+        return sum(stat.renamed for stat in self.glossary)
 
     @property
     def glossary_coverage(self) -> float:
@@ -1205,6 +1218,45 @@ def _translation_present(translation: str, target: str) -> bool:
     return all(_word_matcher(root).search(normalized) for root in _roots(translation))
 
 
+def _alias_groups(memory: BookMemory | None) -> dict[str, tuple[str, ...]]:
+    """Варианты написания одной личности: ключ — свёрнутый перевод, значение — остальные.
+
+    Персонажи связываются алиасами в обе стороны: «Mazelle» с алиасом «Mazy» и
+    «Mazy» с алиасом «Mazelle» — одна девочка, у которой память записала два
+    имени и два перевода. Без этой группы каждый законный вариант («Мэйзи» там,
+    где ждали «Мазель») падает в промахи: на библиотеке из 40 книг это 1433
+    замечаний из 8313.
+    """
+    parent: dict[str, str] = {}
+
+    def root(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    def keys(character: Character) -> tuple[str, ...]:
+        return (character.name.casefold(), *(alias.casefold() for alias in character.aliases or ()))
+
+    characters = [item for item in (memory.characters if memory else []) if item.translation]
+    for character in characters:
+        names = keys(character)
+        for alias in names[1:]:
+            parent[root(names[0])] = root(alias)
+    by_group: dict[str, set[str]] = {}
+    for character in characters:
+        for key in keys(character):
+            by_group.setdefault(root(key), set()).add(character.translation)
+    variants: dict[str, set[str]] = {}
+    for translations in by_group.values():
+        if len(translations) < 2:
+            continue
+        for value in translations:
+            variants.setdefault(_fold_word(value), set()).update(translations - {value})
+    return {key: tuple(sorted(items)) for key, items in variants.items()}
+
+
 class _GlossaryIndex:
     def __init__(self, memory: BookMemory | None, terms: dict[str, str] | None = None) -> None:
         self.entries: dict[str, tuple[str, str, str]] = {}
@@ -1241,6 +1293,7 @@ class _GlossaryIndex:
             key: GlossaryStat(original=value[0], translation=value[1], kind=value[2])
             for key, value in self.entries.items()
         }
+        self.variants = _alias_groups(memory)
 
     def check(
         self,
@@ -1269,22 +1322,46 @@ class _GlossaryIndex:
             stat.mentioned += 1
             if _translation_present(translation, target):
                 stat.matched += 1
-            else:
-                report.findings.append(
-                    Finding(
-                        chapter=chapter,
-                        block=block,
-                        kind="глоссарий",
-                        detail=f"{original} → ожидалось «{translation}», в переводе нет",
-                        severity="warning",
-                        source=_snippet(source),
-                        target=_snippet(target),
-                    )
+                continue
+            other = next(
+                (
+                    value
+                    for value in self.variants.get(_fold_word(translation), ())
+                    if _translation_present(value, target)
+                ),
+                "",
+            )
+            if other:
+                stat.renamed += 1
+                detail = (
+                    f"{original} → ожидалось «{translation}», "
+                    f"в переводе названо иначе: «{other}»"
                 )
+                kind = VARIANT_KIND
+            else:
+                detail = f"{original} → ожидалось «{translation}», в переводе нет"
+                kind = "глоссарий"
+            report.findings.append(
+                Finding(
+                    chapter=chapter,
+                    block=block,
+                    kind=kind,
+                    detail=detail,
+                    severity="warning",
+                    source=_snippet(source),
+                    target=_snippet(target),
+                )
+            )
 
     def stats(self) -> list[GlossaryStat]:
         values = [stat for stat in self.stats_by_key.values() if stat.mentioned]
-        values.sort(key=lambda stat: (-stat.missed, -stat.mentioned, stat.original.casefold()))
+        values.sort(
+            key=lambda stat: (
+                -(stat.missed + stat.renamed),
+                -stat.mentioned,
+                stat.original.casefold(),
+            )
+        )
         return values
 
 
@@ -1298,9 +1375,11 @@ def format_report(report: AuditReport, max_examples: int = 15) -> str:
         f"Ошибки: {len(report.errors)}, предупреждения: {len(report.warnings)}",
     ]
     if report.glossary_mentioned:
+        renamed = report.glossary_renamed
         lines.append(
             f"Глоссарий: упоминаний {report.glossary_mentioned}, "
             f"покрытие {report.glossary_coverage:.1%}"
+            + (f", названо иначе {renamed}" if renamed else "")
         )
     if report.semantic:
         semantic = report.semantic
@@ -1323,12 +1402,13 @@ def format_report(report: AuditReport, max_examples: int = 15) -> str:
     if len(report.findings) > max_examples:
         lines.append(f"  … ещё {len(report.findings) - max_examples}")
     if report.glossary:
-        missed = [stat for stat in report.glossary if stat.missed][:10]
-        if missed:
+        noisy = [stat for stat in report.glossary if stat.missed or stat.renamed][:10]
+        if noisy:
             lines.append("Глоссарий, худшие совпадения:")
-            for stat in missed:
+            for stat in noisy:
                 lines.append(
                     f"  {stat.original} → «{stat.translation}»: "
                     f"{stat.matched}/{stat.mentioned}"
+                    + (f", названо иначе {stat.renamed}" if stat.renamed else "")
                 )
     return "\n".join(lines)

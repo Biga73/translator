@@ -46,7 +46,7 @@ from .memory.book import merge_memory, save_memory
 from .memory.glossary import BATCH_SIZE, GLOSSARY_NUM_CTX, build_glossary
 from .memory.index import book_stats, index_book, load_candidates, save_candidates
 from .pipeline.runner import Stats, translate_chapters
-from .quality.audit import audit_books, format_report as format_audit_report
+from .quality.audit import VARIANT_KIND, audit_books, format_report as format_audit_report
 from .quality.semantic import scan_semantic
 from .quality.repair import collect_sources, load_report, report_mismatch, select_findings
 from .quality.runlog import (
@@ -1277,6 +1277,12 @@ def run_fix(
         progress(f"Отчёт: {report_path}")
 
     selected = select_findings(findings, severity=severity, kinds=kinds)
+    variants = sum(1 for finding in findings if finding.get("kind") == VARIANT_KIND)
+    if variants:
+        progress(
+            f"  Правка не трогает {variants} замечаний «названо иначе»: блок переведён, "
+            "память даёт одному персонажу два написания"
+        )
     if chapters:
         selected = [
             finding

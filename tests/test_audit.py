@@ -909,6 +909,43 @@ def test_alias_is_audited(tmp_path):
     assert "глоссарий" not in kinds(matched)
 
 
+def test_variant_spelling_is_not_a_miss(tmp_path):
+    # Алиасы связывают персонажей в одну личность: у «Mazelle/Мазель» и
+    # «Mazy/Мэйзи» один человек за двумя написаниями. Блок переведён, назван
+    # вторым вариантом — замечание остаётся, но это не пропуск термина.
+    memory = BookMemory(
+        characters=[
+            Character(name="Mazelle", translation="Мазель", aliases=["Mazy"]),
+            Character(name="Mazy", translation="Мэйзи", aliases=["Mazelle"]),
+        ]
+    )
+    report = audit(tmp_path, ["Mazy looked up."], ["Мэйзи подняла глаза."], memory=memory)
+    assert "названо иначе" in kinds(report)
+    assert "глоссарий" not in kinds(report)
+    stat = next(item for item in report.glossary if item.original == "Mazy")
+    assert (stat.mentioned, stat.matched, stat.renamed, stat.missed) == (1, 0, 1, 0)
+    # Покрытие остаётся строгим: вариант памяти не превращается в совпадение,
+    # иначе книга с двумя написаниями выглядела бы чистой.
+    assert report.glossary_coverage == 0.0
+    assert "«Мэйзи»" in report.findings[0].detail
+
+    missing = audit(tmp_path, ["Mazy looked up."], ["Девочка подняла глаза."], memory=memory)
+    assert "глоссарий" in kinds(missing)
+    assert "названо иначе" not in kinds(missing)
+
+
+def test_report_counts_renamed_terms(tmp_path):
+    memory = BookMemory(
+        characters=[
+            Character(name="Mazelle", translation="Мазель", aliases=["Mazy"]),
+            Character(name="Mazy", translation="Мэйзи", aliases=["Mazelle"]),
+        ]
+    )
+    report = audit(tmp_path, ["Mazy looked up."], ["Мэйзи подняла глаза."], memory=memory)
+    text = format_report(report)
+    assert "названо иначе 1" in text
+
+
 def test_report_shows_errors_first(tmp_path):
     # Примеры в человекочитаемом отчёте: ошибки раньше предупреждений,
     # порядок внутри групп прежний.

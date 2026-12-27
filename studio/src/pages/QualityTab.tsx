@@ -30,7 +30,7 @@ type Group = {
   findings: Finding[]
 }
 
-type TermRow = GlossaryStat & { missed: number }
+type TermRow = GlossaryStat & { missed: number; renamed: number }
 
 type FixBody = {
   keys: string[]
@@ -689,18 +689,25 @@ function GlossaryCard({
   const [expanded, setExpanded] = useState(false)
 
   // `missed` — свойство dataclass'а, в JSON его нет: выводится из счётчиков.
+  // Отчёты прежних версий не знают `renamed`, поэтому `?? 0` обязателен:
+  // без него вычитание даёт NaN, и фильтр «только с промахами» молча пустеет.
   const rows = useMemo<TermRow[]>(
     () =>
-      report.glossary.map((stat) => ({
-        ...stat,
-        missed: Math.max(stat.mentioned - stat.matched, 0),
-      })),
+      report.glossary.map((stat) => {
+        const renamed = stat.renamed ?? 0
+        return {
+          ...stat,
+          renamed,
+          missed: Math.max(stat.mentioned - stat.matched - renamed, 0),
+        }
+      }),
     [report],
   )
   const mentioned = rows.reduce((sum, row) => sum + row.mentioned, 0)
   const missed = rows.reduce((sum, row) => sum + row.missed, 0)
+  const renamed = rows.reduce((sum, row) => sum + row.renamed, 0)
   const visible = useMemo(
-    () => (onlyMissed ? rows.filter((row) => row.missed) : rows),
+    () => (onlyMissed ? rows.filter((row) => row.missed || row.renamed) : rows),
     [rows, onlyMissed],
   )
   const shown = expanded ? visible : visible.slice(0, TERM_PREVIEW)
@@ -711,6 +718,7 @@ function GlossaryCard({
       title={t('termsTitle')}
       subtitle={t('termsSubtitle', {
         missed: formatNumber(missed),
+        renamed: formatNumber(renamed),
         mentioned: formatNumber(mentioned),
       })}
       right={
@@ -800,6 +808,14 @@ function TermRowView({
         <span className="shrink-0 tabular-nums text-[11px] text-slate-400">
           {row.matched}/{row.mentioned}
         </span>
+        {row.renamed > 0 && (
+          <span
+            title={t('termRenamedHint')}
+            className="shrink-0 rounded-md border border-violet-400/25 bg-violet-400/[0.07] px-1.5 py-0.5 text-[10px] tabular-nums text-violet-300/85"
+          >
+            ≈{row.renamed}
+          </span>
+        )}
         {row.missed > 0 ? (
           <span
             className={cx(

@@ -76,6 +76,16 @@ def test_select_findings_dedupes_and_skips_structure():
     ] == [1]
 
 
+def test_select_findings_skips_renamed_variants():
+    # «Названо иначе» — не дефект блока: память даёт персонажу два написания, и
+    # правка переспросила бы модель ради того же варианта.
+    findings = [
+        {"chapter": 0, "block": 1, "kind": "названо иначе", "severity": "warning"},
+        {"chapter": 0, "block": 2, "kind": "глоссарий", "severity": "warning"},
+    ]
+    assert [item["block"] for item in select_findings(findings, severity="all")] == [2]
+
+
 def test_collect_sources_maps_blocks_to_source_text(tmp_path):
     write_book(tmp_path / "book.epub", ["First sentence.", "Second sentence."])
     document = EpubDocument(tmp_path / "book.epub")
