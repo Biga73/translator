@@ -21,6 +21,7 @@ import translator.cli as cli
 import translator.weights as weights
 from translator.cli import main
 from translator.config import Config
+from translator.llm.server import LiveServer
 from translator.weights import (
     BIN_DIR,
     WeightItem,
@@ -913,3 +914,119 @@ def test_check_notes_a_server_holding_the_right_model(tmp_path, monkeypatch, cap
     config = cli_config(tmp_path)
     assert main(["--config", config, "check"]) == 0
     assert "Порт занят сервером с нужной моделью" in capsys.readouterr().out
+
+
+def _healthy_tree(tmp_path, monkeypatch):
+    """Окружение без единой проблемы: остаётся подставить только живой порт."""
+    monkeypatch.setattr(weights, "llama_variant", lambda: "cpu")
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "big.gguf").write_bytes(PAYLOAD)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "llama-server.exe").write_bytes(EXE)
+    return cli_config(tmp_path)
+
+
+def test_check_promises_adoption_only_when_the_rule_agrees(tmp_path, monkeypatch, capsys):
+    """`check` и `ServerManager.ensure` обязаны применять одно правило.
+
+    Обещание подхвата, которого при запуске не случится, хуже честной ошибки:
+    человек положится на тёплый сервер и получит отказ в середине книги.
+    """
+    config = _healthy_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "_live_server",
+        lambda cfg: {
+            "state": "ok",
+            "alias": "big",
+            "file": str(tmp_path / "models" / "big.gguf"),
+            "server": LiveServer(
+                alias="big",
+                file=str(tmp_path / "models" / "big.gguf"),
+                slots=5,
+                ctx=8192,
+                template="",
+                build="b12974-72a780e6a",
+            ),
+        },
+    )
+
+    assert main(["--config", config, "check"]) == 0
+
+    out = capsys.readouterr().out
+    assert "не перезапуская" in out and "студия и дочерние задачи" in out
+
+
+def test_check_flags_a_matching_model_too_small_for_the_profile(tmp_path, monkeypatch, capsys):
+    config = _healthy_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "_live_server",
+        lambda cfg: {
+            "state": "ok",
+            "alias": "big",
+            "file": str(tmp_path / "models" / "big.gguf"),
+            "server": LiveServer(
+                alias="big",
+                file=str(tmp_path / "models" / "big.gguf"),
+                slots=1,
+                ctx=4096,
+                template="",
+                build="b12974-72a780e6a",
+            ),
+        },
+    )
+
+    assert main(["--config", config, "check"]) == 1
+
+    err = capsys.readouterr().err
+    assert "сервер ей не годится" in err and "слотов 1" in err
+    assert "llama_port —" in err and "llama-stop.cmd" in err
+
+
+def test_live_server_maps_the_props_of_a_running_process(tmp_path, monkeypatch):
+    props = {
+        "model_alias": "big",
+        "model_path": "F:/llama/models/big.gguf",
+        "total_slots": 5,
+        "default_generation_settings": {"n_ctx": 8192},
+        "build_info": "b12974-72a780e6a",
+    }
+
+    class FakeClient:
+        def __init__(self, base_url: str, **kwargs):
+            self.base_url = base_url
+
+        def health(self) -> str:
+            return "ok"
+
+        def props(self) -> dict:
+            return props
+
+    monkeypatch.setattr(cli, "LlamaClient", FakeClient)
+
+    live = cli._live_server(Config())
+
+    assert live["state"] == "ok" and live["alias"] == "big"
+    assert live["file"].endswith("big.gguf")
+    assert (live["server"].slots, live["server"].ctx) == (5, 8192)
+
+
+def test_live_server_of_a_loading_process_has_nothing_to_compare(tmp_path, monkeypatch):
+    """Пока GGUF грузится, `/props` отвечает ошибкой: сервер есть, сверять нечего."""
+
+    class FakeClient:
+        def __init__(self, base_url: str, **kwargs):
+            pass
+
+        def health(self) -> str:
+            return "loading"
+
+        def props(self) -> dict:
+            raise cli.LlamaError("503")
+
+    monkeypatch.setattr(cli, "LlamaClient", FakeClient)
+
+    live = cli._live_server(Config())
+
+    assert live["state"] == "loading" and live["server"] is None

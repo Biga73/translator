@@ -23,6 +23,17 @@ from translator.quality import runlog
 
 from test_repair import FakeClient, prepare_book, write_book
 
+
+class _SilentManager:
+    """Менеджер-заглушка: порт свободен, подхвата нет.
+
+    `_llm_client` после connect спрашивает `status()`, чтобы честно напечатать
+    подхваченный сервер, — `object()` тут ловится AttributeError вместо теста.
+    """
+
+    def status(self) -> dict:
+        return {"running": False}
+
 BIG = "one-slot"     # профиль с жёстким потолком: один слот по 8192
 FAST = "many-slots"  # профиль просит больше слотов, чем стоит в глобальном конфиге
 BARE = "no-keys"     # профиль без ctx/parallel — наследует глобальные значения
@@ -87,7 +98,7 @@ def serving(monkeypatch):
         return FakeClient()
 
     monkeypatch.setattr(cli, "connect", fake_connect)
-    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: _SilentManager())
     return specs
 
 
@@ -224,6 +235,62 @@ def test_llm_client_writes_the_resolved_slots_back_into_the_config(tmp_path, ser
     assert cfg.parallel == 1, "нитей у раннера должно быть столько же, сколько слотов"
 
 
+class _AdoptingManager:
+    def __init__(self, state: dict):
+        self.state = state
+
+    def status(self) -> dict:
+        return dict(self.state)
+
+
+def _ported_cfg(tmp_path) -> Config:
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    return Config(
+        models={BIG: {"file": str(gguf), "ctx": 8192, "parallel": 1}},
+        num_ctx=4096,
+        parallel=3,
+        llama_port=9099,
+    )
+
+
+def test_llm_client_announces_the_server_it_adopted(tmp_path, monkeypatch, capsys, serving):
+    """Вахта от умершего запуска — не авария, но прогон обязан видеть чужой процесс."""
+    monkeypatch.setattr(
+        cli,
+        "get_manager",
+        lambda **kwargs: _AdoptingManager(
+            {
+                "running": True,
+                "adopted": True,
+                "alias": BIG,
+                "build": "b12974-72a780e6a",
+                "ctx": 8192,
+                "parallel": 5,
+            }
+        ),
+    )
+
+    cli._llm_client(_ported_cfg(tmp_path), BIG)
+
+    out = capsys.readouterr().out
+    assert "Сервер уже стоял на порту 9099" in out, out
+    assert "b12974-72a780e6a" in out and "слотов 5" in out and "ctx на слот 8192" in out
+    assert "работаю с ним" in out
+
+
+def test_llm_client_says_nothing_about_adoption_for_its_own_server(
+    tmp_path, monkeypatch, capsys, serving
+):
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: _AdoptingManager({"running": True}))
+
+    cli._llm_client(_ported_cfg(tmp_path), BIG)
+
+    out = capsys.readouterr().out
+    assert "Сервер уже стоял" not in out, out
+    assert f"Сервер: {BIG}" in out
+
+
 def test_memory_and_glossary_keep_their_single_slot(tmp_path, serving):
     """Инвариант 12: материал идёт целиком, поэтому один слот и запас по ctx."""
     gguf = tmp_path / "m.gguf"
@@ -250,7 +317,7 @@ def test_eval_stays_serial_even_when_the_profile_asks_for_slots(tmp_path, servin
     monkey.setattr(cli, "markdown_report", lambda report: "# отчёт")
     monkey.setattr(cli, "report_dict", lambda report: {})
     monkey.setattr(cli, "connect", lambda spec, manager=None, **kwargs: serving.append(spec) or FakeClient())
-    monkey.setattr(cli, "get_manager", lambda **kwargs: object())
+    monkey.setattr(cli, "get_manager", lambda **kwargs: _SilentManager())
     try:
         code = main(
             [
@@ -367,7 +434,7 @@ def test_fully_cached_book_builds_without_the_server(tmp_path, logs, monkeypatch
         pytest.fail("повторный запуск обязан обойтись без llama-server")
 
     monkeypatch.setattr(cli, "connect", no_server)
-    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: _SilentManager())
 
     code = main(
         [
@@ -538,7 +605,7 @@ def _memory_stub(monkeypatch, specs):
         return client
 
     monkeypatch.setattr(cli, "connect", fake_connect)
-    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: _SilentManager())
     return client
 
 

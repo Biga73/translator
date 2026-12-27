@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from .. import support
 from ..config import Config, PROJECT_ROOT, load_config, resolve_path, server_spec
 from ..llm.client import LlamaClient
+from ..llm.server import adoption_problem, live_from_props
 from ..llm.prompts import LANG_NAMES
 from ..tm.store import TranslationMemory
 from . import jobs, library
@@ -151,7 +152,10 @@ def _llama_state(cfg: Config) -> dict[str, Any]:
     binary = str(resolve_path(cfg.llama_bin))
     binary_found = os.path.isfile(binary)
     manager_state = jobs.server_status()
-    owned = bool(manager_state.get("running"))
+    # «Свой» сервер — тот, который подняла эта студия. Подхваченный чужой процесс
+    # ей не принадлежит: его нельзя показать как собственный и нельзя убивать
+    # молча, когда дочерней задаче нужен порт.
+    owned = bool(manager_state.get("running")) and not manager_state.get("adopted")
     client = LlamaClient(base_url=cfg.llama_url)
     health = client.health()
     props: dict[str, Any] = {}
@@ -160,18 +164,29 @@ def _llama_state(cfg: Config) -> dict[str, Any]:
             props = client.props() or {}
         except Exception:  # noqa: BLE001 — сервер жив, но /props отдал чушь
             props = {}
+    if "error" in props:
+        # Во время загрузки GGUF сервер отвечает ошибкой и на /props.
+        props = {}
 
     running = owned or health != "down"
     ready = health == "ok"
     loading = running and not ready
-    loaded_alias = str(
-        manager_state.get("alias")
-        or props.get("model_alias")
-        or props.get("model_path_alias")
-        or props.get("model_type")
-        or ""
-    )
+    loaded_alias = str(manager_state.get("alias") or props.get("model_alias") or "")
+    if not loaded_alias and props.get("model_path"):
+        # Без --alias сервер называет модель файлом: в карточке имени путь лишнее.
+        loaded_alias = Path(str(props["model_path"])).name
     errors: list[str] = []
+    # Чужой процесс на порту — не обязательно беда: перевод его подхватит, если
+    # совпадут веса, chat-шаблон и ёмкость. Интерфейс обязан различать эти два
+    # случая, иначе он пугает остановкой там, где задача просто заработает.
+    adoptable = False
+    if health != "down" and not owned and props:
+        try:
+            adoptable = (
+                adoption_problem(live_from_props(props), server_spec(cfg, cfg.model)) is None
+            )
+        except ValueError:
+            adoptable = False
     if not binary_found:
         errors.append(f"Не найден llama-server: {binary}. Укажите llama_bin в configs/default.yaml.")
     if not cfg.models:
@@ -182,6 +197,7 @@ def _llama_state(cfg: Config) -> dict[str, Any]:
         "llama_port": cfg.llama_port,
         "running": running,
         "owned": owned,
+        "adoptable": adoptable,
         "ready": ready,
         "loading": loading,
         "alias": loaded_alias or None,

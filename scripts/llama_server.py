@@ -2,8 +2,10 @@
 
 Перевод поднимает сервер сам (`translator.llm.server.ServerManager`); этот скрипт
 нужен, чтобы увидеть команду и вывод сервера вживую: влезает ли модель в VRAM,
-подходит ли драфт, грузится ли chat-шаблон. Аргументы собирает сам проект через
-`translator.config.server_spec`, поэтому пути к GGUF и режимы сервинга не
+подходит ли драфт, грузится ли chat-шаблон. Поднятый здесь сервер перевод считает
+чужим, но не препятствием: под тот же профиль он работает с ним, не перечитывая
+GGUF, а под другую модель просит освободить порт. Аргументы собирает сам проект
+через `translator.config.server_spec`, поэтому пути к GGUF и режимы сервинга не
 дублируются: конфиг остаётся единственным источником этих значений.
 
   python scripts\\llama_server.py [serve] [профиль]  :: поднять, вывод в этом окне
@@ -77,9 +79,18 @@ def serve(name: str | None, *, run: bool = True) -> int:
         return 0
     busy = _loaded(spec.url)
     if busy:
-        loaded = busy.get("model_path_alias") or busy.get("model_type") or "модель неизвестна"
+        loaded = (
+            busy.get("model_alias")
+            or os.path.basename(str(busy.get("model_path") or ""))
+            or "модель неизвестна"
+        )
         print(f"Ошибка: на порту {spec.port} уже отвечает llama-server ({loaded}).", file=sys.stderr)
-        print("Это не второй слот: освободите порт — scripts\\llama-stop.cmd.", file=sys.stderr)
+        print(
+            "Перевод такой сервер подхватит, если совпадут профиль, веса, chat-шаблон и "
+            "ёмкость; вторым процессом на порт этот скрипт не встаёт. Освободить порт: "
+            "scripts\\llama-stop.cmd.",
+            file=sys.stderr,
+        )
         return 1
     print(f"Журнал пайплайна: {LOG_PATH}. Первые строки появятся не сразу: ", end="", flush=True)
     print(f"{os.path.getsize(spec.file) / 1024**3:.0f} ГиБ весов читаются с диска.")
@@ -99,7 +110,9 @@ def stop() -> int:
     was = _loaded(cfg.llama_url)
     result = subprocess.run(["taskkill", "/IM", binary, "/F"], capture_output=True, check=False)
     if result.returncode == 0:
-        loaded = (was or {}).get("model_path_alias") or ""
+        loaded = (was or {}).get("model_alias") or os.path.basename(
+            str((was or {}).get("model_path") or "")
+        )
         print(f"Снят процесс {binary}" + (f" (модель {loaded})" if loaded else "") + ".")
         return 0
     print(f"{binary} не запущен — останавливать нечего.")

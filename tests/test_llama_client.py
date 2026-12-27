@@ -17,6 +17,7 @@ from translator.config import (
     Config,
     load_config,
     model_profile,
+    note_adoption,
     resolve_profile,
     server_spec,
     serving_record,
@@ -831,3 +832,31 @@ def test_serving_record_of_a_profile_without_a_draft(tmp_path):
     assert record["draft"] is None
     assert record["draft_n_max"] is None, "глубина без черновика — ложная деталь замера"
     assert record["template"] is None
+
+
+def test_note_adoption_marks_a_server_started_elsewhere():
+    """Живая ёмкость рядом с профилем: иначе chrF подписан командой, которой не было."""
+    record = {"ctx": 4096, "parallel": 3, "kv_type": "q8_0"}
+    status = {
+        "adopted": True,
+        "alias": "translategemma-27b",
+        "build": "b12974-72a780e6a",
+        "ctx": 8192,
+        "parallel": 5,
+    }
+
+    marked = note_adoption(record, status)
+
+    assert marked["ctx"] == 4096, "профиль в журнале остаётся профилем"
+    assert marked["adopted"] == {
+        "alias": "translategemma-27b",
+        "build": "b12974-72a780e6a",
+        "ctx": 8192,
+        "slots": 5,
+    }
+
+
+def test_note_adoption_leaves_a_self_started_run_untouched():
+    record = {"ctx": 4096, "parallel": 3}
+    assert note_adoption(record, {"running": True, "adopted": False}) == record
+    assert note_adoption(record, {"running": False}) == record, "пустой статус — не подхват"

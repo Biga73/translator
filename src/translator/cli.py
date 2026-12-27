@@ -31,7 +31,7 @@ from .evaluation.corpus import load_testbooks
 from .evaluation.runner import format_report, markdown_report, report_dict, run_eval
 from .glossary.loader import default_glossary_path, load_glossary, load_pair_glossary
 from .llm.client import LlamaClient, LlamaError, connect
-from .llm.server import get_manager
+from .llm.server import adoption_problem, get_manager, live_from_props
 from .llm.prompts import ensure_lang
 from .memory.analyzer import (
     MATERIAL_BUDGET,
@@ -343,8 +343,10 @@ def _llm_client(
 ) -> LlamaClient:
     """Поднять llama-server под профиль модели и вернуть клиента.
 
-    Живой сервер с тем же профилем переиспользуется; под другую модель процесс
-    перезапускается — две такие модели в VRAM не помещаются.
+    Живой сервер с тем же профилем переиспользуется; сервер, оставшийся от умершей
+    студии или поднятый вручную, подхватывается, если совпадают веса, chat-шаблон и
+    ёмкость. Под другую модель процесс перезапускается — две такие модели в VRAM не
+    помещаются.
 
     Сервер строит `server_spec`: явный аргумент командной строки важнее профиля,
     профиль важнее общих `num_ctx`/`parallel`. Раннер читает число чанков в полёте
@@ -359,13 +361,24 @@ def _llm_client(
         think = model_profile(cfg, model or cfg.model).get("think")
     print(f"Сервер: {spec.alias} — слотов {spec.parallel}, ctx на слот {spec.ctx}")
     manager = get_manager(log_path=str(resolve_path("data/reports/llama-server.log")))
-    return connect(
+    client = connect(
         spec,
         manager,
         temperature=cfg.temperature if temperature is None else temperature,
         timeout=cfg.timeout,
         think=think,
     )
+    state = manager.status()
+    if state.get("adopted"):
+        # Сервер поднят не этим процессом — вахта, оставшаяся от студийного запуска
+        # или поднятая вручную из scripts\llama-server.cmd. GGUF не перечитывается,
+        # но и цифры профиля в журнале остаются цифрами профиля.
+        print(
+            f"Сервер уже стоял на порту {spec.port}: «{state.get('alias')}» "
+            f"({state.get('build') or 'сборка неизвестна'}), слотов "
+            f"{state.get('parallel')}, ctx на слот {state.get('ctx')} — работаю с ним"
+        )
+    return client
 
 
 def _resolve_glossary_path(
@@ -1584,15 +1597,36 @@ def _live_server(cfg: Config) -> dict:
     client = LlamaClient(base_url=cfg.llama_url)
     state = client.health()
     if state == "down":
-        return {"state": "down", "alias": "", "file": ""}
-    info = {"state": state, "alias": "", "file": ""}
+        return {"state": "down", "alias": "", "file": "", "server": None}
+    info = {"state": state, "alias": "", "file": "", "server": None}
     try:
         props = client.props()
     except LlamaError:
         return info
-    info["alias"] = str(props.get("model_alias") or "")
-    info["file"] = str(props.get("model_path") or "")
+    if "error" in props:
+        # Во время загрузки GGUF сервер отвечает ошибкой и на /props: сравнивать
+        # нечего, но порт занят — это видно по state.
+        return info
+    server = live_from_props(props)
+    info["alias"] = server.alias
+    info["file"] = server.file
+    info["server"] = server
     return info
+
+
+def _adoption_problem(cfg: Config, name: str, live: dict) -> str | None:
+    """Сможет ли перевод работать с сервером на порту, не поднимая свой.
+
+    Занятый порт — ещё не проблема: менеджер подхватывает живой сервер. Проверка
+    обязана брать то же правило, что и `ServerManager.ensure`, иначе `check`
+    обещает подхват, которого при запуске не случится.
+    """
+    server = live.get("server")
+    try:
+        spec = server_spec(cfg, name)
+    except ValueError as exc:
+        return str(exc)
+    return adoption_problem(server, spec)
 
 
 def _print_live_server(cfg: Config, live: dict) -> None:
@@ -1686,10 +1720,30 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if live["state"] != "down" and cfg.model in cfg.models:
         gguf = _profile_value(_profile_dict(cfg, cfg.model), "file")
         if _holds_profile(live, cfg.model, gguf):
-            print(
-                "Порт занят сервером с нужной моделью — студия пользуется им сама; "
-                "отдельный запуск перевода упадёт, пока он держит порт"
-            )
+            if live.get("server") is None:
+                # `/props` молчит: модель ещё грузится или на порту не llama-server.
+                # Обещать подхват рано, но и проблемой это считать нельзя.
+                print(
+                    "Порт занят сервером с нужной моделью — перевод подхватит его, "
+                    "если совпадут chat-шаблон и ёмкость"
+                )
+            else:
+                problem = _adoption_problem(cfg, cfg.model, live)
+                if problem is None:
+                    print(
+                        "Порт занят сервером с нужной моделью — перевод подхватит его, "
+                        "не перезапуская: студия и дочерние задачи работают с ним сами"
+                    )
+                else:
+                    print(
+                        f"Внимание: на порту модель нужного профиля, но сервер ей не "
+                        f"годится: {problem}",
+                        file=sys.stderr,
+                    )
+                    problems.append(
+                        f"llama_port — {problem}: остановите сервер "
+                        f"(scripts\\llama-stop.cmd) или закройте студию"
+                    )
         else:
             who = live["alias"] or (Path(live["file"]).name if live["file"] else "модель не опознана")
             print(

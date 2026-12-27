@@ -177,6 +177,8 @@ export type LlamaState = {
   running: boolean
   // сервер подняла эта студия, иначе на порту чужой процесс
   owned: boolean
+  // чужой процесс годится профилю перевода: задача подхватит его вместо отказа
+  adoptable: boolean
   ready: boolean
   loading: boolean
   alias: string | null

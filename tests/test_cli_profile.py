@@ -26,6 +26,17 @@ from translator.quality import runlog
 
 from test_repair import write_book
 
+
+class _SilentManager:
+    """Менеджер-заглушка: порт свободен, подхвата нет.
+
+    `_llm_client` после connect спрашивает `status()`, чтобы честно напечатать
+    подхваченный сервер, — `object()` тут ловится AttributeError вместо теста.
+    """
+
+    def status(self) -> dict:
+        return {"running": False}
+
 QUIET = "reasoning-off"   # профиль gemma4-31b: рассуждения выключены в конфиге
 LOUD = "reasoning-on"     # профиль просит рассуждения — флаг CLI обязан перебить
 SILENT = "no-think-key"   # ключа нет: решает сервер, клиент ничего не подставляет
@@ -80,7 +91,7 @@ def harness(monkeypatch):
         return client
 
     monkeypatch.setattr(cli, "connect", fake_connect)
-    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: object())
+    monkeypatch.setattr(cli, "get_manager", lambda **kwargs: _SilentManager())
     monkeypatch.setattr(LlamaClient, "_request", fake_request)
     return seen
 

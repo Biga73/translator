@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import urllib.error
 import urllib.request
@@ -19,7 +20,9 @@ from translator.llm.server import (
     ServerSpec,
     _probe_health,
     _probe_props,
+    adoption_problem,
     get_manager,
+    live_from_props,
 )
 
 GGUF_NAME = "main.gguf"
@@ -802,6 +805,369 @@ def test_probe_props_returns_the_loaded_model(monkeypatch):
 def test_probe_props_is_silent_when_the_port_is_not_ours(monkeypatch, reply):
     install_http(monkeypatch, {"/props": [reply]})
     assert _probe_props("http://127.0.0.1:8081") is None
+
+
+# --- подхват живого сервера ---------------------------------------------------
+
+
+def live_props(tmp_path, **overrides) -> dict:
+    """`/props` живого b12974 ровно в том виде, в каком его отдаёт сервер.
+
+    Ключи сняты с реального процесса: `model_path` — в прямых слэшах, контекст —
+    внутри `default_generation_settings` на слот, `total_slots` — общее.
+    """
+    props = {
+        "model_alias": "translategemma-27b",
+        "model_path": (tmp_path / "models" / GGUF_NAME).as_posix(),
+        "total_slots": 3,
+        "default_generation_settings": {"n_ctx": 4096},
+        "chat_template": "placeholder",
+        "build_info": "b12974-72a780e6a",
+    }
+    props.update(overrides)
+    return props
+
+
+def adoptable_spec(tmp_path, **overrides) -> ServerSpec:
+    """Профиль, под который `live_props` годится: со своим chat-шаблоном."""
+    return make_spec(tmp_path, template_file=engine_paths(tmp_path)["template"], **overrides)
+
+
+def test_live_from_props_reads_what_b12974_reports(tmp_path):
+    live = live_from_props(live_props(tmp_path))
+
+    assert live.alias == "translategemma-27b"
+    assert live.slots == 3 and live.ctx == 4096
+    assert live.build == "b12974-72a780e6a"
+    assert live.file.endswith(GGUF_NAME)
+
+
+def test_live_from_props_of_an_empty_reply_is_all_zeros(tmp_path):
+    live = live_from_props({})
+
+    assert (live.alias, live.file, live.build, live.template) == ("", "", "", "")
+    assert live.slots == 0 and live.ctx == 0, "молчание сервера — ноль, а не «вместит всё»"
+
+
+def test_a_leftover_server_of_the_same_profile_is_adopted(tmp_path, monkeypatch):
+    """Вчерашняя блокировка: порт держит процесс из умершей студии.
+
+    Отказывать задаче из-за этого было главной причиной застоя — сервер тот же
+    самый, GGUF уже в VRAM, а перевод вставал и ждал ручного llama-stop.
+    """
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+
+    handle = harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert harness.processes == [] and "start" not in harness.events, "GGUF не перечитывается"
+    assert handle.process is None and handle.adopted is True and handle.reused is True
+    state = harness.manager.status()
+    assert state["adopted"] is True and state["running"] is True
+    assert state["build"] == "b12974-72a780e6a"
+    harness.manager.stop()
+
+
+def test_adopting_never_terminates_a_process_we_did_not_start(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    harness.manager.ensure(adoptable_spec(tmp_path))
+
+    harness.manager.stop()
+
+    assert "terminate" not in harness.events and "kill" not in harness.events
+    assert harness.manager.status() == {"running": False}, "мы лишь отпустили ссылку"
+
+
+def test_capacity_in_the_journal_comes_from_the_live_server(tmp_path, monkeypatch):
+    """Цифры прогона — те, на чём реально ехал перевод, а не те, что в YAML.
+
+    Иначе chrF с 5 слотов подписывался бы профилем на 3, а сравнение скоростей
+    сравнивало бы команду, которой не было.
+    """
+    harness = ManagerHarness(
+        monkeypatch,
+        tmp_path,
+        props=live_props(tmp_path, total_slots=5, default_generation_settings={"n_ctx": 8192}),
+    )
+    harness.manager.ensure(adoptable_spec(tmp_path))
+
+    state = harness.manager.status()
+    assert (state["ctx"], state["parallel"]) == (8192, 5)
+    assert state["draft"] is None, "/props не сообщает спекуляцию — честнее «неизвестно», чем «нет»"
+    harness.manager.stop()
+
+
+def test_an_adopted_server_is_reused_by_the_next_task(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    first = harness.manager.ensure(adoptable_spec(tmp_path))
+
+    second = harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert second is first and "start" not in harness.events
+    assert harness.clock.sleeps == [], "переиспользование не ждёт порт заново"
+    harness.manager.stop()
+
+
+@pytest.mark.parametrize(
+    "overrides, needle",
+    [
+        ({"model_alias": "gemma4-31b"}, "«gemma4-31b»"),
+        ({"model_path": "F:/llama/models/other.gguf"}, "другой GGUF"),
+        ({"total_slots": 2}, "слотов 2"),
+        ({"total_slots": 0}, "не сообщает число слотов"),
+        ({"default_generation_settings": {"n_ctx": 2048}}, "ctx на слот 2048"),
+        ({"default_generation_settings": {}}, "ctx на слот неизвестно"),
+        ({"model_alias": "", "model_path": ""}, "не сообщает, какая модель"),
+    ],
+)
+def test_a_server_that_changes_the_translation_is_refused(tmp_path, monkeypatch, overrides, needle):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path, **overrides))
+
+    with pytest.raises(LlamaError) as excinfo:
+        harness.manager.ensure(adoptable_spec(tmp_path))
+
+    message = str(excinfo.value)
+    assert needle in message, f"отказ обязан называть причину «{needle}»: {message}"
+    assert "8081" in message and "llama-stop.cmd" in message, "в отказе — порт и как его освободить"
+    assert harness.processes == [], "под чужим профилем второй процесс на порт не ставится"
+    assert harness.manager.status() == {"running": False}
+
+
+def test_a_foreign_chat_template_is_refused(tmp_path, monkeypatch):
+    """Тот же GGUF, но встроенный шаблон: разбор `[[n]]` поехал бы по чужому формату."""
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path, chat_template="{{ old }}"))
+
+    with pytest.raises(LlamaError) as excinfo:
+        harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert "chat-шаблон" in str(excinfo.value)
+
+
+def test_an_unreadable_template_refuses_instead_of_crashing(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    missing = str(tmp_path / "templates" / "absent.jinja")
+
+    with pytest.raises(LlamaError) as excinfo:
+        harness.manager.ensure(make_spec(tmp_path, template_file=missing))
+
+    assert "absent.jinja" in str(excinfo.value), "причина — в unreadable, а не в молчаливом отказе"
+    assert harness.processes == []
+
+
+def test_forward_slashes_in_props_are_the_same_gguf(tmp_path, monkeypatch):
+    """Сервер отдаёт путь в прямых слэшах, конфиг — в обратных: это одни весы."""
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    spec = make_spec(
+        tmp_path, file=str(tmp_path / "models" / GGUF_NAME), template_file=None
+    )
+
+    assert harness.manager.ensure(spec).adopted is True
+
+
+def test_a_bigger_server_needs_no_template_match_when_the_profile_has_none(tmp_path, monkeypatch):
+    """Профиль без `template` едет на встроенном шаблоне — сверять не с чем."""
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path, chat_template=""))
+    assert harness.manager.ensure(make_spec(tmp_path)).adopted is True
+
+
+def test_props_while_the_model_loads_are_waited_out_then_adopted(tmp_path, monkeypatch):
+    """Идёт загрузка GGUF: `/props` отвечает ошибкой — это «подожди», а не «чужой порт»."""
+    replies = [{"error": "model is loading"}, live_props(tmp_path)]
+    harness = ManagerHarness(
+        monkeypatch, tmp_path, health=("loading", "loading", "ok"), props=replies[0]
+    )
+    monkeypatch.setattr(
+        srv, "_probe_props", lambda url: replies.pop(0) if len(replies) > 1 else replies[0]
+    )
+
+    handle = harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert handle.adopted is True and harness.processes == []
+    assert harness.clock.sleeps, "ожидание загрузки обязано засыпать, а не долбить порт"
+    harness.manager.stop()
+
+
+def test_a_silent_port_is_still_a_free_port(tmp_path, monkeypatch):
+    """`/props` с ошибкой, а `/health` молчит: сервер умер, не успев загрузиться.
+
+    Такой порт нельзя считать занятым отказом — своё же и поднимем.
+    """
+    harness = ManagerHarness(
+        monkeypatch,
+        tmp_path,
+        health=("down", "loading", "ok"),
+        props={"error": "model is loading"},
+    )
+
+    handle = harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert handle.process is harness.processes[0] and handle.adopted is False
+
+
+# --- освобождение порта под другую модель -------------------------------------
+
+
+def test_release_for_stops_the_server_the_studio_started(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=None)
+    harness.manager.ensure(make_spec(tmp_path))
+
+    assert harness.manager.release_for(make_spec(tmp_path)) == "stopped"
+
+    assert "terminate" in harness.events
+    assert harness.manager.status() == {"running": False}
+
+
+def test_release_for_keeps_a_foreign_server_the_child_can_use(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    harness.manager.ensure(adoptable_spec(tmp_path))
+
+    assert harness.manager.release_for(adoptable_spec(tmp_path)) == "reusable"
+
+    assert "terminate" not in harness.events
+    assert harness.manager.status()["adopted"] is True, "сервер остаётся держаться на порту"
+
+
+def test_release_for_frees_the_port_for_another_model(tmp_path, monkeypatch):
+    """Этап памяти идёт gemma4-31b: оставленный 27B встал бы между студией и ребёнком."""
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    harness.manager.ensure(adoptable_spec(tmp_path))
+    killed: list = []
+    monkeypatch.setattr(
+        srv, "terminate_port_owner", lambda port, binary: killed.append((port, binary)) or True
+    )
+    other = make_spec(
+        tmp_path, alias="gemma4-31b", file=touch(tmp_path / "models" / "gemma.gguf")
+    )
+
+    assert harness.manager.release_for(other) == "released"
+
+    assert killed == [(8081, other.binary)], "остановка адресная — по PID держателя порта"
+    assert harness.manager.status() == {"running": False}
+
+
+def test_a_foreign_server_that_refuses_to_die_is_reported(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path, props=live_props(tmp_path))
+    harness.manager.ensure(adoptable_spec(tmp_path))
+    monkeypatch.setattr(srv, "terminate_port_owner", lambda port, binary: False)
+    other = make_spec(
+        tmp_path, alias="gemma4-31b", file=touch(tmp_path / "models" / "gemma.gguf")
+    )
+
+    with pytest.raises(LlamaError) as excinfo:
+        harness.manager.release_for(other)
+
+    assert "llama-stop.cmd" in str(excinfo.value)
+
+
+def test_release_for_without_a_server_changes_nothing(tmp_path, monkeypatch):
+    harness = ManagerHarness(monkeypatch, tmp_path)
+    assert harness.manager.release_for(make_spec(tmp_path)) is None
+    assert harness.events == []
+
+
+def test_stop_does_not_kill_an_ordinary_server_of_its_own(tmp_path, monkeypatch):
+    """force нужен только подхваченному процессу: свой и так уходит terminate'ом."""
+    harness = ManagerHarness(monkeypatch, tmp_path, props=None)
+    harness.manager.ensure(make_spec(tmp_path))
+    killed: list = []
+    monkeypatch.setattr(srv, "terminate_port_owner", lambda port, binary: killed.append(port) or True)
+
+    harness.manager.stop(force=True)
+
+    assert killed == [] and "terminate" in harness.events
+
+
+# --- кто держит порт ----------------------------------------------------------
+
+
+NETSTAT = "\n".join(
+    [
+        "Active Connections",
+        "  Proto  Local Address          Foreign Address        State           PID",
+        "  TCP    127.0.0.1:8081          0.0.0.0:0              LISTENING       9996",
+        "  TCP    0.0.0.0:135             0.0.0.0:0              LISTENING       1111",
+        "  TCP    127.0.0.1:8081          127.0.0.1:54321        ESTABLISHED     5555",
+        "  TCP    127.0.0.1:8765          0.0.0.0:0              LISTENING       7777",
+    ]
+)
+
+
+def install_shell(
+    monkeypatch, netstat: str = "", images: dict[str, str] | None = None
+) -> list[list[str]]:
+    """netstat/tasklist/taskkill на подставке: живые PID-ы тесту не нужны.
+
+    Имя образа отдаётся по PID из фильтра `tasklist /FI`, иначе сосед по порту
+    выглядел бы тем же процессом, что и держатель.
+    """
+    calls: list[list[str]] = []
+
+    def run(command, **kwargs):
+        calls.append(list(command))
+        if command[0] == "netstat":
+            output = netstat
+        elif command[0] == "tasklist":
+            pid = command[command.index("/FI") + 1].split()[-1]
+            image = (images or {}).get(pid, "")
+            output = f"{image}  {pid}  Console  1  1 234 K" if image else "INFO: No tasks running\n"
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(srv.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="netstat и tasklist — инструменты Windows")
+def test_port_owner_lookup_reads_the_listening_pid(monkeypatch):
+    install_shell(monkeypatch, netstat=NETSTAT)
+    assert srv._port_listeners(8081) == [9996], "только LISTENING и только запрошенный порт"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="netstat и tasklist — инструменты Windows")
+def test_a_foreign_process_on_the_port_is_not_killed(monkeypatch):
+    """Сосед по порту — не llama-server: убивать его пайплайн не вправе."""
+    calls = install_shell(
+        monkeypatch,
+        netstat="  TCP    127.0.0.1:8081          0.0.0.0:0              LISTENING       9996",
+        images={"9996": "chrome.exe"},
+    )
+
+    assert srv.terminate_port_owner(8081, "F:\\llama\\bin\\llama-server.exe") is False
+
+    assert [call[0] for call in calls] == ["netstat", "tasklist"], "taskkill не вызывался вообще"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="netstat и tasklist — инструменты Windows")
+def test_only_the_llama_process_holding_the_port_is_killed(monkeypatch):
+    """По PID, а не `taskkill /IM`: сервер на другом порту для другой работы остаётся."""
+    calls = install_shell(
+        monkeypatch,
+        netstat=(
+            "  TCP    127.0.0.1:8081          0.0.0.0:0              LISTENING       9996\n"
+            "  TCP    127.0.0.1:8081          0.0.0.0:0              LISTENING       5555"
+        ),
+        images={"9996": "llama-server.exe", "5555": "python.exe"},
+    )
+    monkeypatch.setattr(srv, "_probe_health", lambda url: "down")
+
+    assert srv.terminate_port_owner(8081, "F:\\llama\\bin\\llama-server.exe") is True
+
+    killed = [call for call in calls if call[0] == "taskkill"]
+    assert killed == [["taskkill", "/F", "/PID", "9996"]], "5555 — не llama-server, его не трогаем"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="tasklist — инструмент Windows")
+def test_only_a_process_named_after_the_binary_counts_as_llama(monkeypatch):
+    binary = "F:\\llama\\bin\\llama-server.exe"
+
+    install_shell(monkeypatch, images={"9996": "python.exe"})
+    assert srv._is_llama_process(9996, binary) is False
+
+    install_shell(monkeypatch, images={"9996": "llama-server.exe"})
+    assert srv._is_llama_process(9996, binary) is True
+
+    install_shell(monkeypatch, images={})
+    assert srv._is_llama_process(9996, binary) is False, "пустой вывод — не llama-server"
 
 
 # --- синглтон менеджера -------------------------------------------------------

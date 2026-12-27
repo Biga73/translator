@@ -564,6 +564,198 @@ def test_start_client_takes_think_from_the_profile_when_flag_is_unset(tmp_path, 
     assert job.meta["think"] is True
 
 
+def _stub_health(monkeypatch, state: str) -> None:
+    """Единственный сетевой вызов start_client — вопрос порту до connect."""
+
+    class FakeClient:
+        def __init__(self, base_url: str, **kwargs):
+            self.base_url = base_url
+
+        def health(self) -> str:
+            return state
+
+    monkeypatch.setattr(jobs, "LlamaClient", FakeClient)
+
+
+def _warm_cfg(tmp_path) -> Config:
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"gguf")
+    return Config(
+        models={"m": {"file": str(gguf), "ctx": 4096, "parallel": 3}},
+        num_ctx=4096,
+        parallel=3,
+    )
+
+
+@pytest.mark.parametrize(
+    "state, needle, absent",
+    [
+        ("down", "Запускаю llama-server", "уже отвечает"),
+        ("loading", "уже отвечает llama-server", "GGUF грузится с диска"),
+        ("ok", "уже отвечает llama-server", "GGUF грузится с диска"),
+    ],
+)
+def test_start_client_says_who_holds_the_port_before_connecting(
+    tmp_path, monkeypatch, state, needle, absent
+):
+    """Вчера задача молча вставала на занятом порту: в журнале не было ни строки про вахту.
+
+    Строка пишется до connect — при отказе менеджера это единственное, что человек
+    увидит в журнале правки или этапа памяти.
+    """
+    job = jobs.Job(id="warm", kind="translate", book_id="b", book_title="B")
+    lines_at_connect: list[int] = []
+
+    def fake_connect(spec, manager=None, **kwargs):
+        lines_at_connect.append(len(job.lines))
+        return object()
+
+    _stub_health(monkeypatch, state)
+    monkeypatch.setattr(jobs, "server_status", lambda: {"running": False})
+    monkeypatch.setattr(jobs, "llama_manager", lambda: object())
+    monkeypatch.setattr(jobs, "connect", fake_connect)
+
+    jobs.start_client(job, _warm_cfg(tmp_path), "m", think=None)
+
+    journal = _log(job)
+    assert needle in journal, journal
+    assert absent not in journal, journal
+    assert lines_at_connect == [1], "строка о порте обязана опередить connect"
+
+
+def test_start_client_records_an_adopted_server(tmp_path, monkeypatch):
+    """Подхваченный сервер — отдельная запись в meta: тюнинг профиля не проверен.
+
+    Иначе chrF прогона на чужом процессе сравнивался бы с замером того режима,
+    который студия запросила, но не получила.
+    """
+    _stub_health(monkeypatch, "ok")
+    monkeypatch.setattr(jobs, "server_status", lambda: {
+        "running": True,
+        "adopted": True,
+        "alias": "m",
+        "build": "b12974-72a780e6a",
+        "ctx": 8192,
+        "parallel": 5,
+    })
+    monkeypatch.setattr(jobs, "llama_manager", lambda: object())
+    monkeypatch.setattr(jobs, "connect", lambda spec, manager=None, **kw: object())
+    job = jobs.Job(id="adopt", kind="translate", book_id="b", book_title="B")
+
+    jobs.start_client(job, _warm_cfg(tmp_path), "m", think=None)
+
+    assert job.meta["serving"]["adopted"] == {
+        "alias": "m",
+        "build": "b12974-72a780e6a",
+        "ctx": 8192,
+        "slots": 5,
+    }
+    assert job.meta["serving"]["ctx"] == 4096, "профиль в журнале остаётся профилем"
+    journal = _log(job)
+    assert "Подхвачен сервер" in journal and "ctx на слот 8192" in journal
+    assert "не проверяется" in journal, "журнал обязан честно сказать про KV-кэш и черновик"
+
+
+def test_start_client_keeps_a_self_started_run_clean(tmp_path, monkeypatch):
+    """Свой сервер: в meta нет пометки о подхвате, в журнале — строчки про чужой процесс."""
+    _stub_health(monkeypatch, "down")
+    monkeypatch.setattr(jobs, "server_status", lambda: {"running": True, "adopted": False})
+    monkeypatch.setattr(jobs, "llama_manager", lambda: object())
+    monkeypatch.setattr(jobs, "connect", lambda spec, manager=None, **kw: object())
+    job = jobs.Job(id="own", kind="translate", book_id="b", book_title="B")
+
+    jobs.start_client(job, _warm_cfg(tmp_path), "m", think=None)
+
+    assert "adopted" not in job.meta["serving"]
+    assert "Подхвачен сервер" not in _log(job)
+
+
+class _ReleaseManager:
+    """Менеджер порта для release_server: видно, что именно просили сделать."""
+
+    def __init__(self, status: dict, outcome: str | None = None):
+        self.status_value = status
+        self.outcome = outcome
+        self.stops = 0
+        self.specs: list = []
+
+    def status(self) -> dict:
+        return dict(self.status_value)
+
+    def stop(self, *, force: bool = False) -> None:
+        self.stops += 1
+
+    def release_for(self, spec) -> str | None:
+        self.specs.append(spec)
+        return self.outcome
+
+
+def _release_case(monkeypatch, manager):
+    monkeypatch.setattr(jobs, "llama_manager", lambda: manager)
+    job = jobs.Job(id="rel", kind="fix", book_id="b", book_title="B")
+    return job
+
+
+def test_release_server_leaves_a_quiet_port_alone(monkeypatch):
+    manager = _ReleaseManager({"running": False})
+    job = _release_case(monkeypatch, manager)
+
+    jobs.release_server(job, Config(models={"m": {"file": "m.gguf"}}), "m")
+
+    assert manager.stops == 0 and manager.specs == [] and job.lines == []
+
+
+def test_release_server_stops_its_own_server_for_a_child_task(monkeypatch):
+    """Дочерний `translator` поднимает СВОЙ сервер: порт нужно освободить заранее."""
+    manager = _ReleaseManager({"running": True, "alias": "m"}, outcome="stopped")
+    job = _release_case(monkeypatch, manager)
+
+    jobs.release_server(job, Config(llama_port=8081, models={"m": {"file": "m.gguf"}}))
+
+    assert manager.stops == 1 and manager.specs == []
+    assert "Сервер остановлен" in _log(job) and "8081" in _log(job)
+
+
+def test_release_server_keeps_a_foreign_server_the_child_can_reuse(monkeypatch):
+    manager = _ReleaseManager({"running": True, "adopted": True, "alias": "m"}, outcome="reusable")
+    job = _release_case(monkeypatch, manager)
+
+    jobs.release_server(
+        job, Config(models={"m": {"file": "m.gguf", "ctx": 4096, "parallel": 3}}), "m"
+    )
+
+    assert manager.stops == 0, "чужой процесс без нужды не останавливается"
+    assert manager.specs[0].alias == "m"
+    assert "остаётся за сервером" in _log(job)
+
+
+def test_release_server_frees_the_port_for_another_model(monkeypatch):
+    """Этап памяти идёт другой моделью: оставленный сервер встал бы между процессами."""
+    manager = _ReleaseManager(
+        {"running": True, "adopted": True, "alias": "m"}, outcome="released"
+    )
+    job = _release_case(monkeypatch, manager)
+
+    jobs.release_server(
+        job,
+        Config(models={"m": {"file": "m.gguf"}, "child": {"file": "child.gguf"}}),
+        "child",
+    )
+
+    assert manager.stops == 0, "освобождение адресное — внутри release_for"
+    assert "поднятый не этой студией" in _log(job) and "child" in _log(job)
+
+
+def test_release_server_of_an_unknown_profile_stops_the_server_anyway(monkeypatch):
+    """Опечатка в --model не должна оставить порт занятым: освобождаем под дочернюю задачу."""
+    manager = _ReleaseManager({"running": True, "alias": "m"}, outcome="stopped")
+    job = _release_case(monkeypatch, manager)
+
+    jobs.release_server(job, Config(models={"m": {"file": "m.gguf"}}), "nope")
+
+    assert manager.specs == [] and manager.stops == 1
+
+
 def test_manual_fix_forwards_the_report_identity(tmp_path, monkeypatch):
     """Свой JSON выбранных замечаний несёт и следы книг: правка сверяет редакции."""
     entry = _entry("fixme", output=str(tmp_path / "fixme.ru.epub"))
@@ -693,11 +885,19 @@ class _FakeStdout:
 def _stub_cli(monkeypatch, lines, poll_value=None, wait_code=0):
     """Подменяет Popen и тяжёлые зависимости _run_cli: реальный процесс не нужен."""
     monkeypatch.setattr(jobs, "load_config", lambda: None)
-    monkeypatch.setattr(jobs, "release_server", lambda job, cfg: None)
+    released: list = []
+    monkeypatch.setattr(
+        jobs, "release_server", lambda job, cfg, for_model=None: released.append(for_model)
+    )
+
+    sink = released
 
     class FakeProcess:
         pid = 4242
         stdout = _FakeStdout(lines)
+        # Тело класса не читает объёмлющую функцию через собственное имя:
+        # `released = released` выглядело бы новым полем, а не тем же списком.
+        released = sink
 
         def poll(self):
             return poll_value
@@ -734,6 +934,36 @@ def test_run_cli_streams_output_without_stop(monkeypatch):
     assert code == 0
     text = _log(job)
     assert "line one" in text and "line two" in text
+
+
+def test_run_cli_frees_the_port_for_the_child_model(monkeypatch):
+    """Дочерняя команда поднимает свой сервер — освобождаем порт под её профиль.
+
+    Этап памяти идёт gemma4-31b, а студия сидит на translategemma-27b: без этого
+    ребёнок падал на занятом порту, и книга останавливалась на середине этапа.
+    """
+    FakeProcess = _stub_cli(monkeypatch, lines=["ok\n"], poll_value=0, wait_code=0)
+
+    jobs._run_cli(jobs.Job(id="cli3", kind="memory", book_id="b", book_title="B"),
+                  ["memory", "book.epub", "--model", "gemma4-31b"])
+
+    assert FakeProcess.released == ["gemma4-31b"]
+
+
+def test_run_cli_without_a_model_flag_still_frees_the_port(monkeypatch):
+    """Без --model ребёнок возьмёт `model` из конфига — порт всё равно нужен ему."""
+    FakeProcess = _stub_cli(monkeypatch, lines=["ok\n"], poll_value=0, wait_code=0)
+
+    jobs._run_cli(jobs.Job(id="cli4", kind="fix", book_id="b", book_title="B"),
+                  ["fix", "book.epub", "--severity", "error"])
+
+    assert FakeProcess.released == [None]
+
+
+def test_cli_model_reads_the_flag_of_a_child_command():
+    assert jobs._cli_model(["memory", "b.epub", "--model", "gemma4-31b"]) == "gemma4-31b"
+    assert jobs._cli_model(["fix", "b.epub"]) is None
+    assert jobs._cli_model(["fix", "b.epub", "--model"]) is None, "флаг без значения — не модель"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="дерево процессов проверяется на Windows")

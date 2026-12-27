@@ -199,6 +199,27 @@ def serving_record(spec: ServerSpec) -> dict:
     }
 
 
+def note_adoption(record: dict, status: dict) -> dict:
+    """Пометка в журнале: сервер поднят не этим процессом.
+
+    `serving_record` описывает профиль, а подхваченный сервер мог быть запущен с
+    другим KV-кэшем, flash-attn и без черновика — `/props` об этом молчит. Без
+    пометки chrF и tok/s сравнивались бы с прогоном, которого не было; ёмкость
+    берётся живая, потому что слоты и окно у чужого процесса свои.
+    """
+    if not status.get("adopted"):
+        return record
+    record["adopted"] = {
+        "alias": status.get("alias") or "",
+        "build": status.get("build") or "",
+        "ctx": status.get("ctx"),
+        # Ёмкость сервера, а не число нитей прогона: нитей всегда столько, сколько
+        # запросил профиль.
+        "slots": status.get("parallel"),
+    }
+    return record
+
+
 def used_models(cfg: Config) -> list[str]:
     """Профили, без которых программа не работает: перевод и классификация глоссария.
 

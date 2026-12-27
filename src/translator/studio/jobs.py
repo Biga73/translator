@@ -22,7 +22,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import Config, PROJECT_ROOT, load_config, model_profile, resolve_path, server_spec, serving_record
+from ..config import (
+    Config,
+    PROJECT_ROOT,
+    load_config,
+    model_profile,
+    note_adoption,
+    resolve_path,
+    server_spec,
+    serving_record,
+)
 from ..cli import run_fix
 from ..documents.loader import load_document, output_suffix
 from ..glossary.loader import default_glossary_path, load_glossary, load_pair_glossary
@@ -439,40 +448,86 @@ def start_client(job: Job, cfg: Config, model: str, *, think: bool | None) -> Ll
         think = model_profile(cfg, model).get("think")
     # Разрешённый think — в meta: баг-репорт собирает команду только из meta.
     job.meta["think"] = think
-    status = server_status()
-    if status.get("running"):
-        job.emit(f"llama-server уже работает: модель «{status.get('alias') or model}»")
-    else:
-        job.emit(f"Запускаю llama-server под модель «{model}»: GGUF грузится с диска")
     spec = server_spec(cfg, model)
     # Записываем именно тот режим, под который сервер поднят, а не пересчитываем
     # потом: иначе журнал правки и прогона расходятся при любой оверрайд-ветке.
+    # Сервер может и не подняться — журнал правки обязан остаться сравнимым,
+    # поэтому запись до connect, а пометка о подхвате добавляется после.
     job.meta["serving"] = serving_record(spec)
-    # Чанков в полёте — ровно столько, сколько слотов у сервера (инвариант 16):
-    # лишние клиенты просто ждали бы освобождения слота, а меньше слотов, чем нитей,
-    # быть не может вовсе. Значение берёт профиль модели, как и в CLI.
-    cfg.parallel = max(1, int(spec.parallel or 1))
-    return connect(
+    # Свой процесс студия видит через менеджер, а сервер, оставшийся от прежнего
+    # запуска или поднятый вручную, — нет: сначала честный вопрос к порту.
+    if LlamaClient(base_url=spec.url).health() == "down":
+        job.emit(f"Запускаю llama-server под модель «{model}»: GGUF грузится с диска")
+    else:
+        job.emit(
+            f"На порту {spec.port} уже отвечает llama-server: подхвачу его, если совпадут"
+            " веса, chat-шаблон и ёмкость"
+        )
+    client = connect(
         spec,
         llama_manager(),
         temperature=cfg.temperature,
         timeout=cfg.timeout,
         think=think,
     )
+    state = server_status()
+    # Чанков в полёте — ровно столько, сколько слотов у сервера (инвариант 16):
+    # лишние клиенты просто ждали бы освобождения слота, а меньше слотов, чем нитей,
+    # быть не может вовсе. Значение берёт профиль модели, как и в CLI.
+    cfg.parallel = max(1, int(spec.parallel or 1))
+    job.meta["serving"] = note_adoption(job.meta["serving"], state)
+    if state.get("adopted"):
+        job.emit(
+            f"Подхвачен сервер «{state.get('alias')}», стоявший на порту "
+            f"({state.get('build') or 'сборка неизвестна'}): слотов "
+            f"{state.get('parallel')}, ctx на слот {state.get('ctx')}. Тюнинг профиля"
+            " (KV-кэш, flash-attn, черновик) у чужого процесса не проверяется"
+        )
+    return client
 
 
-def release_server(job: Job, cfg: Config) -> None:
+def release_server(job: Job, cfg: Config, for_model: str | None = None) -> None:
     """Освободить порт перед дочерним процессом `translator`.
 
-    Правка и глоссарий идут отдельным процессом, и он поднимает СВОЙ
-    llama-server: два процесса на одном порту — это ошибка, а не второй слот.
+    Правка и глоссарий идут отдельным процессом, и он поднимает СВОЙ llama-server:
+    два процесса на одном порту — это ошибка, а не второй слот. Подхваченный сервер
+    (его подняла не эта студия) остаётся на порту, если дочерней задаче годится
+    именно он; под другую модель порт освобождается — иначе вахта от прежнего
+    запуска висела бы до ручного `scripts\\llama-stop.cmd`, а дочерняя задача
+    отказывалась стартовать.
     """
-    if not server_status().get("running"):
+    manager = llama_manager()
+    status = manager.status()
+    if not status.get("running"):
         return
-    llama_manager().stop()
-    job.emit(
-        f"Сервер остановлен: освобождаю порт {cfg.llama_port} — его поднимет дочерняя задача"
-    )
+    alias = str(status.get("alias") or "")
+    spec = None
+    if for_model:
+        try:
+            spec = server_spec(cfg, for_model)
+        except ValueError:
+            spec = None
+    if spec is None:
+        manager.stop()
+        job.emit(
+            f"Сервер остановлен: освобождаю порт {cfg.llama_port} — его поднимет дочерняя задача"
+        )
+        return
+    outcome = manager.release_for(spec)
+    if outcome == "reusable":
+        job.emit(
+            f"Порт {cfg.llama_port} остаётся за сервером «{alias}»: дочерняя задача под "
+            f"модель «{for_model}» будет работать с ним"
+        )
+    elif outcome == "released":
+        job.emit(
+            f"Останавливаю сервер «{alias}», поднятый не этой студией: порт нужен модели "
+            f"«{for_model}»"
+        )
+    else:
+        job.emit(
+            f"Сервер остановлен: освобождаю порт {cfg.llama_port} — его поднимет дочерняя задача"
+        )
 
 
 def _last_jsonl(path: Path | None) -> dict[str, Any]:
@@ -700,13 +755,25 @@ def _kill_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
+def _cli_model(args: list[str]) -> str | None:
+    """Модель из аргументов дочерней команды: тот же профиль увидит `translator`.
+
+    Порт освобождается под неё, а не под то, на чём сидит студия, — иначе этап
+    памяти с gemma4-31b встал бы из-за оставленного translategemma-27b.
+    """
+    if "--model" not in args:
+        return None
+    index = args.index("--model") + 1
+    return args[index] if index < len(args) else None
+
+
 def _run_cli(job: Job, args: list[str]) -> int:
     command = [sys.executable, "-m", "translator", *args]
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     # Дочерний `translator` сам поднимает llama-server, и порт у него один.
-    release_server(job, load_config())
+    release_server(job, load_config(), _cli_model(args))
     src = str(PROJECT_ROOT / "src")
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
