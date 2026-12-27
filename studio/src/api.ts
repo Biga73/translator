@@ -85,13 +85,14 @@ export type Finding = {
   target: string
 }
 
+// Поля совпадают с `asdict(GlossaryStat)`: `missed` в пайплайне — свойство, а не
+// поле dataclass'а, поэтому в JSON его нет и число выводится из двух счётчиков.
 export type GlossaryStat = {
   original: string
   translation: string
   kind: string
   mentioned: number
   matched: number
-  missed: number
 }
 
 export type AuditReport = {

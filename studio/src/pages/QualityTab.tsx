@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
-import { api, AuditReport, BookDetail, Bootstrap, errText, Finding, Job, LlamaState, ModelInfo, modelRunnable } from '../api'
+import { api, AuditReport, BookDetail, Bootstrap, errText, Finding, GlossaryStat, Job, LlamaState, ModelInfo, modelRunnable } from '../api'
 import { JobLog } from '../components/JobLog'
 import { IconAlertCircle, IconCheck, IconCheckCircle, IconRefresh, IconSearch, IconShield, IconWand } from '../icons'
 import { IconFilter, IconStopCircle } from '../components/icons-extra'
@@ -29,6 +29,8 @@ type Group = {
   kinds: string[]
   findings: Finding[]
 }
+
+type TermRow = GlossaryStat & { missed: number }
 
 type FixBody = {
   keys: string[]
@@ -192,6 +194,14 @@ export default function QualityTab({
       return next
     })
   }
+
+  // Клик по термину — тот же поиск по списку замечаний: исходник термина стоит
+  // в формулировке пропуска, поэтому фильтр остаётся видимым и правится руками.
+  // Повторный клик снимает его.
+  const pickTerm = useCallback((original: string) => {
+    setQuery((current) => (current.trim() === original ? '' : original))
+    setSeverity((current) => (current === 'error' ? 'all' : current))
+  }, [])
 
   const startFix = () =>
     onFix({
@@ -502,6 +512,12 @@ export default function QualityTab({
           </div>
         </Card>
 
+        {/* Пустой `glossary` — термины не проверялись вовсе (книга без памяти и без
+            файла имён): карточка про «промахов нет» врала бы о не сделанной проверке. */}
+        {report && report.glossary.length > 0 && (
+          <GlossaryCard report={report} picked={query.trim()} onPick={pickTerm} />
+        )}
+
         {report && (
           <Card title={t('structureTitle')} subtitle={t('structureSubtitle')}>
             <div className="space-y-2.5">
@@ -649,6 +665,160 @@ const FindingRow = memo(function FindingRow({
     </div>
   )
 })
+
+// Семь строк — сколько влезает в окно 400px без прокрутки: предпросмотр виден
+// целиком, а разворачивание уже листает длинный список.
+const TERM_PREVIEW = 7
+
+// Таблица по терминам — противовес флуду: аудит намеренно пишет пропуск на каждое
+// место (инвариант 27), и в Mazywood это 460 строк из 7 терминов. Здесь те же
+// данные агрегированы: `_GlossaryIndex.stats` уже отдаёт строки «худшие первыми»,
+// поэтому пересортировка сверху только разошлась бы с CLI-таблицей.
+function GlossaryCard({
+  report,
+  picked,
+  onPick,
+}: {
+  report: AuditReport
+  picked: string
+  onPick: (original: string) => void
+}) {
+  const t = useT('quality')
+  const formatNumber = useNumberFormatter()
+  const [onlyMissed, setOnlyMissed] = useState(true)
+  const [expanded, setExpanded] = useState(false)
+
+  // `missed` — свойство dataclass'а, в JSON его нет: выводится из счётчиков.
+  const rows = useMemo<TermRow[]>(
+    () =>
+      report.glossary.map((stat) => ({
+        ...stat,
+        missed: Math.max(stat.mentioned - stat.matched, 0),
+      })),
+    [report],
+  )
+  const mentioned = rows.reduce((sum, row) => sum + row.mentioned, 0)
+  const missed = rows.reduce((sum, row) => sum + row.missed, 0)
+  const visible = useMemo(
+    () => (onlyMissed ? rows.filter((row) => row.missed) : rows),
+    [rows, onlyMissed],
+  )
+  const shown = expanded ? visible : visible.slice(0, TERM_PREVIEW)
+  const needle = picked.toLowerCase()
+
+  return (
+    <Card
+      title={t('termsTitle')}
+      subtitle={t('termsSubtitle', {
+        missed: formatNumber(missed),
+        mentioned: formatNumber(mentioned),
+      })}
+      right={
+        <Btn
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            setOnlyMissed((value) => !value)
+            setExpanded(false)
+          }}
+        >
+          <IconFilter className="h-3.5 w-3.5" />
+          {onlyMissed ? t('termsShowClean') : t('termsOnlyMissed')}
+        </Btn>
+      }
+    >
+      {visible.length === 0 ? (
+        <p className="text-[11px] leading-relaxed text-emerald-300/75">{t('termsCleanNote')}</p>
+      ) : (
+        <div className="space-y-1">
+          <div className="max-h-[400px] space-y-1 overflow-y-auto pr-0.5">
+            {shown.map((row) => (
+              <TermRowView
+                key={row.original}
+                row={row}
+                active={row.original.toLowerCase() === needle}
+                onPick={onPick}
+              />
+            ))}
+          </div>
+          {visible.length > shown.length ? (
+            <button
+              onClick={() => setExpanded(true)}
+              className="w-full rounded-lg py-1 text-[11px] text-slate-500 transition hover:bg-white/5 hover:text-slate-300"
+            >
+              {t('termsShowRest', { n: visible.length - shown.length })}
+            </button>
+          ) : (
+            expanded && (
+              <button
+                onClick={() => setExpanded(false)}
+                className="w-full rounded-lg py-1 text-[11px] text-slate-500 transition hover:bg-white/5 hover:text-slate-300"
+              >
+                {t('termsCollapse')}
+              </button>
+            )
+          )}
+          <p className="pt-0.5 text-[10.5px] leading-relaxed text-slate-600">{t('termsHint')}</p>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function TermRowView({
+  row,
+  active,
+  onPick,
+}: {
+  row: TermRow
+  active: boolean
+  onPick: (original: string) => void
+}) {
+  const t = useT('quality')
+  const ratio = row.mentioned > 0 ? row.matched / row.mentioned : 1
+  const tone = ratio < 0.5 ? 'red' : ratio < 0.8 ? 'amber' : 'green'
+  return (
+    <button
+      onClick={() => onPick(row.original)}
+      title={t('termRowHint')}
+      className={cx(
+        'block w-full rounded-lg border px-2.5 py-1.5 text-left transition',
+        active
+          ? 'border-violet-400/40 bg-violet-500/[0.08]'
+          : 'border-transparent hover:border-white/[0.07] hover:bg-white/[0.03]',
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+          <span className="truncate text-[11.5px] text-slate-200">{row.original}</span>
+          <span className="shrink-0 text-[11px] text-slate-600">→</span>
+          <span className="truncate text-[11.5px] text-amber-100/75">«{row.translation}»</span>
+        </div>
+        <span className="shrink-0 text-[9.5px] uppercase tracking-[0.08em] text-slate-600">
+          {row.kind}
+        </span>
+        <span className="shrink-0 tabular-nums text-[11px] text-slate-400">
+          {row.matched}/{row.mentioned}
+        </span>
+        {row.missed > 0 ? (
+          <span
+            className={cx(
+              'shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] tabular-nums',
+              tone === 'red'
+                ? 'border-rose-400/25 bg-rose-400/[0.07] text-rose-300/85'
+                : 'border-amber-400/25 bg-amber-400/[0.07] text-amber-200/80',
+            )}
+          >
+            −{row.missed}
+          </span>
+        ) : (
+          <IconCheck className="h-3 w-3 shrink-0 text-emerald-400/60" />
+        )}
+      </div>
+      <Bar value={row.matched} max={row.mentioned} tone={tone} className="mt-1.5 h-1" />
+    </button>
+  )
+}
 
 function Compare({ label, a, b }: { label: string; a: number; b: number }) {
   const tone = a === b ? 'text-slate-400' : 'text-amber-300'
